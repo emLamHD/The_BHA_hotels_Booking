@@ -111,7 +111,7 @@ public sealed class DirectReservationMigrationTests(ITestOutputHelper output) : 
         Assert.Contains("FK_BookingPromotionApplications_Reservations_ReservationId|FOREIGN KEY (\"ReservationId\") REFERENCES \"Reservations\"(\"Id\") ON DELETE RESTRICT", catalog);
 
         // C2 once a Direct row exists: only Hold-sourced rows can be orphans.
-        await using (var seed = CreateContext())
+        await using (var seed = FolioTestSupport.BeforeCheckIn(CreateContext()))
         {
             seed.Reservations.Add(Reservation.CreateDirect(
                 Id(0x40), "BHA-DIRECT-0001", PropertyId, null, "Direct Guest", "direct@example.com", "+84 900 000 777",
@@ -230,7 +230,7 @@ public sealed class DirectReservationMigrationTests(ITestOutputHelper output) : 
 
     private async Task SeedDirectWithPromotionAsync()
     {
-        await using var seed = CreateContext();
+        await using var seed = FolioTestSupport.BeforeCheckIn(CreateContext());
         seed.Reservations.Add(Reservation.CreateDirect(
             Id(0x41), "BHA-DIRECT-0002", PropertyId, null, "Direct Guest", "direct@example.com", "+84 900 000 777",
             new DateOnly(2026, 12, 20), new DateOnly(2026, 12, 21), 1, 0, "VND", DateTimeOffset.Parse("2026-11-22T00:00:00Z"), new string('e', 64),

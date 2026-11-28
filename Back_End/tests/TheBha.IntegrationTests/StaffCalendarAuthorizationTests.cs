@@ -57,11 +57,11 @@ public sealed class StaffCalendarAuthorizationTests(PostgreSqlWebApplicationFact
     {
         var all = Enum.GetValues<StaffPermission>();
         Assert.Equal(
-            [StaffPermission.BoardRead, StaffPermission.AssignmentWrite, StaffPermission.BlockWrite, StaffPermission.AssignmentCrossRoomType, StaffPermission.PromotionManage, StaffPermission.BookingNotificationManage],
+            [StaffPermission.BoardRead, StaffPermission.AssignmentWrite, StaffPermission.BlockWrite, StaffPermission.AssignmentCrossRoomType, StaffPermission.PromotionManage, StaffPermission.BookingNotificationManage, StaffPermission.ReservationCheckIn],
             all);
         // ADR 0009: promotions and (PR04) booking-notification recipients are the Manager's alone; FrontDesk never gets PromotionManage or BookingNotificationManage (the next assertion is the whole FrontDesk set).
         Assert.Equal(
-            [StaffPermission.BoardRead, StaffPermission.AssignmentWrite, StaffPermission.BlockWrite],
+            [StaffPermission.BoardRead, StaffPermission.AssignmentWrite, StaffPermission.BlockWrite, StaffPermission.ReservationCheckIn], // PR10A (ADR 0007 amendment): check-in for FrontDesk and Manager
             all.Where(permission => StaffPermissions.RoleGrants(StaffRole.FrontDesk, permission)).ToArray());
         Assert.Equal(all, all.Where(permission => StaffPermissions.RoleGrants(StaffRole.Manager, permission)).ToArray());
         foreach (var role in new[] { "Viewer", "frontdesk", "MANAGER", "", " Manager", null })

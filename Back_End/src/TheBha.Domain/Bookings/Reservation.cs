@@ -153,6 +153,12 @@ public sealed class Reservation
     public DateTimeOffset? CancelledAtUtc { get; private set; }
     public string? CancellationReason { get; private set; }
     public string? GuestAccessTokenHash { get; private set; }
+
+    /// <summary>BHA-CHECKOUT-001-PR10A.1: when Staff recorded the guest's arrival (server clock, UTC); <c>null</c> for every Reservation that predates the column. Nothing writes it yet: the check-in command is PR10A.2. <see cref="Status"/> stays Confirmed.</summary>
+    public DateTimeOffset? CheckedInAtUtc { get; private set; }
+
+    /// <summary>The Staff member who recorded the check-in (the audit actor); set exactly when <see cref="CheckedInAtUtc"/> is. Never published by the read route.</summary>
+    public Guid? CheckedInByStaffId { get; private set; }
     public IReadOnlyList<ReservationUnit> Units => _units.AsReadOnly();
 
     /// <summary>The promotion snapshot: copied from the source Hold, or (Direct) saved with the Reservation's own prices; <c>null</c> when no promotion applied.</summary>

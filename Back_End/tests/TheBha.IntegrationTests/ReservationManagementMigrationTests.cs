@@ -66,9 +66,8 @@ public sealed class ReservationManagementMigrationTests(ITestOutputHelper output
             Assert.Equal(0, await ScalarAsync<long>($"SELECT count(*) FROM \"{table}\"")); // no link, session or arrival is invented for a reservation that already exists
         }
 
-        Assert.False(context.Database.HasPendingModelChanges()); // the whole chain and today's model agree
         Assert.Contains(PrMigration, await context.Database.GetAppliedMigrationsAsync());
-        Assert.Empty(await context.Database.GetPendingMigrationsAsync());
+        Assert.Equal(["20261128160749_AddReservationCheckIn"], await context.Database.GetPendingMigrationsAsync()); // only the migration PR10A added after this one (the whole-chain model check lives in ReservationCheckInMigrationTests)
     }
 
     [Fact]

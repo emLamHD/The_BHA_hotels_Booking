@@ -59,6 +59,12 @@ internal sealed class ReservationConfiguration : IEntityTypeConfiguration<Reserv
                 "(\"Status\" = 'Cancelled' AND \"CancelledAtUtc\" IS NOT NULL AND " +
                 "\"CancelledAtUtc\" >= \"ConfirmedAtUtc\" AND " +
                 "\"CancellationReason\" IS NOT NULL AND btrim(\"CancellationReason\") <> '')");
+            // PR10A: check-in is operational data beside the commercial status (which stays Confirmed). Both columns or neither; never on a cancelled row.
+            table.HasCheckConstraint(
+                "CK_Reservations_CheckIn",
+                "(\"CheckedInAtUtc\" IS NULL AND \"CheckedInByStaffId\" IS NULL) OR " +
+                "(\"CheckedInAtUtc\" IS NOT NULL AND \"CheckedInByStaffId\" IS NOT NULL AND " +
+                "\"CheckedInByStaffId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"Status\" = 'Confirmed')");
         });
 
         builder.HasKey(reservation => reservation.Id);
@@ -94,6 +100,8 @@ internal sealed class ReservationConfiguration : IEntityTypeConfiguration<Reserv
         builder.Property(reservation => reservation.ConfirmedAtUtc)
             .HasColumnType("timestamp with time zone");
         builder.Property(reservation => reservation.CancelledAtUtc)
+            .HasColumnType("timestamp with time zone");
+        builder.Property(reservation => reservation.CheckedInAtUtc)
             .HasColumnType("timestamp with time zone");
         builder.Property(reservation => reservation.CancellationReason)
             .HasMaxLength(BookingFieldLimits.CancellationReason);
