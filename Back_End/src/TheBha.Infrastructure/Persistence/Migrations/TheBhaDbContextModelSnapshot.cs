@@ -1098,6 +1098,12 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                     b.Property<DateOnly>("CheckOut")
                         .HasColumnType("date");
 
+                    b.Property<DateTimeOffset?>("CheckedInAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CheckedInByStaffId")
+                        .HasColumnType("uuid");
+
                     b.Property<int>("Children")
                         .HasColumnType("integer");
 
@@ -1175,6 +1181,8 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                     b.ToTable("Reservations", null, t =>
                         {
                             t.HasCheckConstraint("CK_Reservations_Cancellation", "(\"Status\" = 'Confirmed' AND \"CancelledAtUtc\" IS NULL AND \"CancellationReason\" IS NULL) OR (\"Status\" = 'Cancelled' AND \"CancelledAtUtc\" IS NOT NULL AND \"CancelledAtUtc\" >= \"ConfirmedAtUtc\" AND \"CancellationReason\" IS NOT NULL AND btrim(\"CancellationReason\") <> '')");
+
+                            t.HasCheckConstraint("CK_Reservations_CheckIn", "(\"CheckedInAtUtc\" IS NULL AND \"CheckedInByStaffId\" IS NULL) OR (\"CheckedInAtUtc\" IS NOT NULL AND \"CheckedInByStaffId\" IS NOT NULL AND \"CheckedInByStaffId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"Status\" = 'Confirmed')");
 
                             t.HasCheckConstraint("CK_Reservations_ConfirmationNumber", "\"ConfirmationNumber\" ~ '^[A-Z0-9-]+$'");
 
