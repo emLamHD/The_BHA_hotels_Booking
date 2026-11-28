@@ -290,17 +290,25 @@ public sealed class AdminPromotionsApiTests(PostgreSqlWebApplicationFactory fact
         Assert.Equal(0, await ScalarAsync<int>("""SELECT count(*) FROM "Promotions" """));
     }
 
-    [Fact]
-    public async Task A_discount_that_would_take_a_night_below_the_smallest_price_is_refused_against_the_real_rates()
+    // The shared clock is left at whatever value the previous test class set, and a Staff session lasts 8 hours from the clock of its login: a session issued more than 8 hours before
+    // "Now" is expired when the clock is pinned to "Now", and the first request answers 401 before the price check. The cases are the leftover values that proved it: a July date, exactly
+    // 8 hours before Now (the session ends at that instant), and a date after Now. The clock is pinned BEFORE the fixture signs in, so the case no longer depends on what ran before it.
+    [Theory]
+    [InlineData("2026-07-22T18:30:00Z")]
+    [InlineData("2026-10-14T16:00:00Z")]
+    [InlineData("2026-11-29T00:00:00Z")]
+    public async Task A_discount_that_would_take_a_night_below_the_smallest_price_is_refused_against_the_real_rates(string leftoverClock)
     {
-        using var f = await StartFixtureAsync();
-
-        // The rate check reads rates from "today" onward and the fixture's rates end 40 days after Now, so a real clock past that
-        // makes it find none and accept anything. Pin the shared clock to the fixture's date for this case only, then put it back.
-        var before = Factory.Clock.UtcNow;
-        Factory.Clock.UtcNow = Now;
+        var initial = Factory.Clock.UtcNow;
         try
         {
+            Factory.Clock.UtcNow = DateTimeOffset.Parse(leftoverClock);
+
+            // The rate check reads rates from "today" onward and the fixture's rates end 40 days after Now, so a real clock past that makes it find none and accept anything.
+            // Pin the shared clock to the fixture's date for this case only (restored below), before the Manager signs in.
+            Factory.Clock.UtcNow = Now;
+            using var f = await StartFixtureAsync();
+
             // The lowest rate of Room A is 1,000,000: a fixed 1,000,000 would leave 0; 999,999 leaves 1 (the smallest valid price).
             var tooMuch = Body(f, b => { b["kind"] = "FixedAmount"; b["currencyCode"] = "VND"; b["value"] = 1_000_000; });
             var refused = await AssertStatusAsync(HttpStatusCode.BadRequest, Send(f, Create(f, tooMuch, f.ManagerCookie)));
@@ -311,7 +319,7 @@ public sealed class AdminPromotionsApiTests(PostgreSqlWebApplicationFactory fact
         }
         finally
         {
-            Factory.Clock.UtcNow = before;
+            Factory.Clock.UtcNow = initial;
         }
     }
 
