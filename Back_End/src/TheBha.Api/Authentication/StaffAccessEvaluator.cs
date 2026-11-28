@@ -18,7 +18,7 @@ public enum StaffPermission
     /// <summary>BHA-CHECKOUT-001-PR04: read and change who receives the booking notifications of the Property (Staff addresses and the fallback). Manager only; never a chain-wide right.</summary>
     BookingNotificationManage,
 
-    /// <summary>BHA-CHECKOUT-001-PR10A.1 (ADR 0007 amendment): read the check-in state of a Reservation at the Property; PR10A.2 adds the check-in command under the same permission. FrontDesk and Manager. Covers check-in only; no-show and cancellation by Staff are decided in their own work items.</summary>
+    /// <summary>BHA-CHECKOUT-001-PR10A.1 (ADR 0007 amendment): read the check-in state of a Reservation at the Property and record its check-in (PR10A.2). FrontDesk and Manager. Covers check-in only; no-show and cancellation by Staff are decided in their own work items.</summary>
     ReservationCheckIn
 }
 

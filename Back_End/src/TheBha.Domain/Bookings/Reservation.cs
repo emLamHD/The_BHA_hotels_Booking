@@ -154,7 +154,7 @@ public sealed class Reservation
     public string? CancellationReason { get; private set; }
     public string? GuestAccessTokenHash { get; private set; }
 
-    /// <summary>BHA-CHECKOUT-001-PR10A.1: when Staff recorded the guest's arrival (server clock, UTC); <c>null</c> for every Reservation that predates the column. Nothing writes it yet: the check-in command is PR10A.2. <see cref="Status"/> stays Confirmed.</summary>
+    /// <summary>BHA-CHECKOUT-001-PR10A: when Staff recorded the guest's arrival (server clock, UTC); <c>null</c> until then, and for every Reservation that predates the column. <see cref="Status"/> stays Confirmed.</summary>
     public DateTimeOffset? CheckedInAtUtc { get; private set; }
 
     /// <summary>The Staff member who recorded the check-in (the audit actor); set exactly when <see cref="CheckedInAtUtc"/> is. Never published by the read route.</summary>
@@ -222,6 +222,32 @@ public sealed class Reservation
         return reservation;
     }
 
+    /// <summary>
+    /// Records the guest's arrival (PR10A.2). Only a Confirmed Reservation that is not yet checked in; the stay dates, Units, nights and folio are untouched. The time window is the caller's
+    /// (<see cref="ReservationCheckInRules"/>); <paramref name="utcNow"/> must be server-derived.
+    /// </summary>
+    public void RecordCheckIn(Guid staffId, DateTimeOffset utcNow)
+    {
+        if (Status != ReservationStatus.Confirmed)
+        {
+            throw new DomainException("Only a Confirmed Reservation can be checked in.");
+        }
+
+        if (CheckedInAtUtc is not null)
+        {
+            throw new DomainException("The Reservation is already checked in.");
+        }
+
+        var at = BookingGuard.RequireUtc(utcNow, nameof(utcNow));
+        if (at < ConfirmedAtUtc)
+        {
+            throw new DomainException("checkedInAtUtc cannot be earlier than confirmedAtUtc.");
+        }
+
+        CheckedInByStaffId = DomainGuard.RequiredId(staffId, nameof(staffId));
+        CheckedInAtUtc = at;
+    }
+
     internal void AttachPromotionApplication(BookingPromotionApplication application)
     {
         PromotionApplication = application;
@@ -250,6 +276,11 @@ public sealed class Reservation
         if (Status != ReservationStatus.Confirmed)
         {
             throw new DomainException("Only a Confirmed Reservation can be cancelled.");
+        }
+
+        if (CheckedInAtUtc is not null)
+        {
+            throw new DomainException("The guest has already checked in.");
         }
 
         BookingGuard.RequireUtc(utcNow, nameof(utcNow));
