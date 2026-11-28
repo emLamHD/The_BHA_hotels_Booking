@@ -16,7 +16,10 @@ public enum StaffPermission
     PromotionManage,
 
     /// <summary>BHA-CHECKOUT-001-PR04: read and change who receives the booking notifications of the Property (Staff addresses and the fallback). Manager only; never a chain-wide right.</summary>
-    BookingNotificationManage
+    BookingNotificationManage,
+
+    /// <summary>BHA-CHECKOUT-001-PR10A (ADR 0007 amendment): record a guest's check-in at the Property. FrontDesk and Manager. Covers check-in only; no-show and cancellation by Staff are decided in their own work items.</summary>
+    ReservationCheckIn
 }
 
 /// <summary>
@@ -48,13 +51,15 @@ public static class StaffPermissions
     {
         StaffRole.FrontDesk => permission is StaffPermission.BoardRead
             or StaffPermission.AssignmentWrite
-            or StaffPermission.BlockWrite,
+            or StaffPermission.BlockWrite
+            or StaffPermission.ReservationCheckIn,
         StaffRole.Manager => permission is StaffPermission.BoardRead
             or StaffPermission.AssignmentWrite
             or StaffPermission.BlockWrite
             or StaffPermission.AssignmentCrossRoomType
             or StaffPermission.PromotionManage
-            or StaffPermission.BookingNotificationManage,
+            or StaffPermission.BookingNotificationManage
+            or StaffPermission.ReservationCheckIn,
         _ => false
     };
 

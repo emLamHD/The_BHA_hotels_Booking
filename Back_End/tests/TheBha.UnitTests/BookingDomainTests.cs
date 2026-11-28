@@ -735,6 +735,55 @@ public sealed class BookingDomainTests
             nightPlan ?? ValidNightPlan());
     }
 
+    [Fact]
+    public void Reservation_check_in_records_staff_and_time_keeps_the_status_and_blocks_a_later_cancel()
+    {
+        var reservation = CreateReservation();
+        var staff = Guid.NewGuid();
+        var at = CreatedAt.AddDays(8);
+
+        reservation.RecordCheckIn(staff, at);
+
+        Assert.Equal(ReservationStatus.Confirmed, reservation.Status);
+        Assert.Equal(at, reservation.CheckedInAtUtc);
+        Assert.Equal(staff, reservation.CheckedInByStaffId);
+        Assert.All(reservation.Units, unit => Assert.Equal(CommitmentStatus.Committed, unit.CommitmentStatus));
+        var cancel = Assert.Throws<DomainException>(() => reservation.Cancel("changed plans", CreatedAt.AddDays(9), CheckIn.AddDays(-1)));
+        Assert.Contains("already checked in", cancel.Message);
+        Assert.Equal(ReservationStatus.Confirmed, reservation.Status);
+        Assert.Throws<DomainException>(() => reservation.RecordCheckIn(staff, at)); // a second check-in is the caller's replay, never a second write
+    }
+
+    [Fact]
+    public void Reservation_check_in_refuses_a_cancelled_reservation_an_empty_staff_id_and_a_time_before_confirmation()
+    {
+        var cancelled = CreateReservation();
+        cancelled.Cancel("changed plans", CreatedAt.AddHours(1), CheckIn.AddDays(-1));
+        Assert.Throws<DomainException>(() => cancelled.RecordCheckIn(Guid.NewGuid(), CreatedAt.AddDays(8)));
+        Assert.Throws<DomainException>(() => CreateReservation().RecordCheckIn(Guid.Empty, CreatedAt.AddDays(8)));
+        Assert.Throws<DomainException>(() => CreateReservation().RecordCheckIn(Guid.NewGuid(), CreatedAt.AddMinutes(-1)));
+        Assert.Throws<DomainException>(() => CreateReservation().RecordCheckIn(Guid.NewGuid(), new DateTimeOffset(CreatedAt.DateTime, TimeSpan.FromHours(7))));
+    }
+
+    [Theory]
+    [InlineData("2026-08-01T13:59:59", CheckInWindow.TooEarly)] // check-in date, a second before 14:00
+    [InlineData("2026-07-31T23:59:00", CheckInWindow.TooEarly)] // the day before
+    [InlineData("2026-08-01T14:00:00", CheckInWindow.Open)] // exactly the standard time
+    [InlineData("2026-08-02T00:30:00", CheckInWindow.Open)] // after midnight, original dates still apply
+    [InlineData("2026-08-02T23:59:00", CheckInWindow.Open)]
+    [InlineData("2026-08-03T11:59:59", CheckInWindow.Open)] // a second before check-out time of the check-out date
+    [InlineData("2026-08-03T12:00:00", CheckInWindow.Past)] // exactly the check-out time
+    [InlineData("2026-08-09T00:00:00", CheckInWindow.Past)]
+    public void The_check_in_window_is_half_open_on_the_property_clock(string localNow, CheckInWindow expected) =>
+        Assert.Equal(expected, ReservationCheckInRules.Evaluate(CheckIn, CheckOut, new TimeOnly(14, 0), new TimeOnly(12, 0), DateTime.Parse(localNow)));
+
+    [Fact]
+    public void A_one_night_stay_checked_in_at_00_30_of_the_check_out_date_is_still_open()
+    {
+        Assert.Equal(CheckInWindow.Open, ReservationCheckInRules.Evaluate(CheckIn, CheckIn.AddDays(1), new TimeOnly(14, 0), new TimeOnly(12, 0), DateTime.Parse("2026-08-02T00:30:00")));
+        Assert.Equal(CheckInWindow.Past, ReservationCheckInRules.Evaluate(CheckIn, CheckIn.AddDays(1), new TimeOnly(14, 0), new TimeOnly(12, 0), DateTime.Parse("2026-08-02T12:00:00")));
+    }
+
     private static Reservation CreateReservation(
         Guid? id = null,
         string? confirmationNumber = "bha-guest-0001",

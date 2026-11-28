@@ -1,4 +1,6 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Npgsql;
 using TheBha.Domain.Bookings;
 using TheBha.Domain.Properties;
@@ -16,9 +18,32 @@ internal static class FolioTestSupport
     private static readonly DateOnly CheckIn = new(2026, 12, 20);
     private static readonly DateOnly CheckOut = new(2026, 12, 22);
 
+    /// <summary>
+    /// A context on the same database whose model leaves out the two check-in columns of PR10A, for seeding a schema older than that migration (an INSERT of today's model would name columns that do not exist yet).
+    /// Everything else in the model is the real one.
+    /// </summary>
+    internal static TheBhaDbContext BeforeCheckIn(TheBhaDbContext template)
+    {
+        var connectionString = template.Database.GetConnectionString()!;
+        template.Dispose();
+        return new TheBhaDbContext(new DbContextOptionsBuilder<TheBhaDbContext>()
+            .UseNpgsql(connectionString, npgsql => npgsql.MigrationsAssembly("TheBha.Infrastructure"))
+            .ReplaceService<IModelCustomizer, WithoutCheckInColumns>()
+            .Options);
+    }
+
+    private sealed class WithoutCheckInColumns(ModelCustomizerDependencies dependencies) : RelationalModelCustomizer(dependencies)
+    {
+        public override void Customize(ModelBuilder modelBuilder, DbContext context)
+        {
+            base.Customize(modelBuilder, context);
+            modelBuilder.Entity<Reservation>().Ignore(reservation => reservation.CheckedInAtUtc).Ignore(reservation => reservation.CheckedInByStaffId);
+        }
+    }
+
     public static async Task<FolioSeed> SeedAsync(Func<TheBhaDbContext> createContext)
     {
-        await using var context = createContext();
+        await using var context = BeforeCheckIn(createContext());
         var (property, roomType, ratePlan) = Catalog(context, "Folio Hotel");
         var (other, otherRoomType, otherRatePlan) = Catalog(context, "Other Folio Hotel");
         var staff = new StaffAccount

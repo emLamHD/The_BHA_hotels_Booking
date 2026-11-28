@@ -70,6 +70,7 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddScoped<IBookingHoldCancellationStore, BookingHoldCancellationStore>();
         services.AddScoped<IBookingHoldCancellation, BookingHoldCancellation>();
         services.AddScoped<IReservationCancellationStore, ReservationCancellationStore>();
+        services.AddScoped<IReservationCheckInStore, ReservationCheckInStore>();
         services.AddScoped<IReservationCancellation, ReservationCancellation>();
         services.AddSingleton<IGuestAccessTokenGenerator, CryptographicGuestAccessTokenGenerator>();
         services.AddScoped<IFolioPosting, FolioPostingStore>();
