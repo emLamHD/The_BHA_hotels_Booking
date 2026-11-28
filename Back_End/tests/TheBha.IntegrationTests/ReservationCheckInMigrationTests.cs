@@ -109,13 +109,22 @@ public sealed class ReservationCheckInMigrationTests(ITestOutputHelper output) :
         await using var transaction = await writer.BeginTransactionAsync();
         await using (var update = new NpgsqlCommand(Set(seed.DirectId, "now()", $"'{Guid.NewGuid()}'"), writer, transaction)) await update.ExecuteNonQueryAsync();
 
+        // Other connections still see the old row, so this baseline is stable while the writer is open.
+        var schema = await CatalogAsync();
+        var data = await DigestAsync();
         var blocked = await Assert.ThrowsAsync<PostgresException>(() => Migrator(context).MigrateAsync(PreMigration));
         Assert.Equal(PostgresErrorCodes.LockNotAvailable, blocked.SqlState);
         Assert.Contains(PrMigration, await context.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(schema, await CatalogAsync());
+        Assert.Equal(data, await DigestAsync());
 
         await transaction.CommitAsync();
+        var committed = await DigestAsync();
         var refused = await Assert.ThrowsAsync<PostgresException>(() => Migrator(context).MigrateAsync(PreMigration));
         Assert.Contains("1 checked-in Reservation(s)", refused.MessageText);
+        Assert.Contains(PrMigration, await context.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(schema, await CatalogAsync());
+        Assert.Equal(committed, await DigestAsync());
     }
 
     private static string Set(Guid reservationId, string at, string staff) =>

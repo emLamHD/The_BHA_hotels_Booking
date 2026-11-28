@@ -134,7 +134,7 @@ public sealed class ReservationCheckInTests(PostgreSqlWebApplicationFactory fact
     private async Task<string> WrittenStateAsync()
     {
         var parts = new List<string>();
-        foreach (var table in new[] { "Reservations", "ReservationUnits", "ReservationUnitNights", "RoomOccupancySegments", "FolioEntries", "InventoryHolds", "AdminActivities", "EmailOutboxEvents" })
+        foreach (var table in new[] { "Reservations", "ReservationUnits", "ReservationUnitNights", "RoomOccupancySegments", "FolioEntries", "InventoryHolds", "AdminActivities", "EmailOutboxEvents", "StaffAccounts" })
         {
             parts.Add($"{table}={await ScalarAsync<string>($"""SELECT count(*) || ':' || coalesce(md5(string_agg(to_jsonb(t)::text || t.xmin::text, '|' ORDER BY to_jsonb(t)::text)), '') AS "Value" FROM "{table}" t""")}");
         }
@@ -150,11 +150,11 @@ public sealed class ReservationCheckInTests(PostgreSqlWebApplicationFactory fact
         using var rig = await StartAsync();
         var direct = await DirectAsync(rig, "read-direct");
         var hold = await HoldReservationAsync(rig, "read-hold");
+        var cookies = new[] { await Login(rig, Desk), await Login(rig, Manager) }; // signing in writes the Staff row, so it is done before the fingerprint
         var before = await WrittenStateAsync();
 
-        foreach (var email in new[] { Desk, Manager })
+        foreach (var cookie in cookies)
         {
-            var cookie = await Login(rig, email);
             foreach (var (id, source) in new[] { (direct, "Direct"), (hold, "Hold") })
             {
                 var response = await ReadAsync(rig, id, cookie);
