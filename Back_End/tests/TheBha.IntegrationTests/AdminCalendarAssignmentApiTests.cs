@@ -582,6 +582,8 @@ public sealed class AdminCalendarAssignmentApiTests(PostgreSqlWebApplicationFact
                 path.Name != "/api/admin/v1/properties/{propertyId}/reservations/{reservationId}/check-in" &&
                 // BHA-CHECKOUT-001-PR10B: the one Staff no-show write (its behaviour is covered by ReservationNoShowTests).
                 path.Name != "/api/admin/v1/properties/{propertyId}/reservations/{reservationId}/no-show" &&
+                // BHA-CHECKOUT-001-PR10C: the Staff cancellation write (its behaviour is covered by ReservationStaffCancellationTests).
+                path.Name != "/api/admin/v1/properties/{propertyId}/reservations/{reservationId}/cancel" &&
                 !PromotionMutationPaths.Contains(path.Name) &&
                 !BookingNotificationMutationPaths.Contains(path.Name) &&
                 !BlogMutationPaths.Contains(path.Name) &&
