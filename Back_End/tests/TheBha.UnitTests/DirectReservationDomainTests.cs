@@ -121,6 +121,124 @@ public sealed class DirectReservationDomainTests
         Assert.False(hold.IsCoherentReservation(Direct(guestHash: GuestHash, units: [Unit(100m)])));
     }
 
+    private static readonly TimeZoneInfo Hcm = TimeZoneInfo.FindSystemTimeZoneById("Asia/Ho_Chi_Minh");
+    private static readonly DateTimeOffset Cutoff = DateTimeOffset.Parse("2026-08-01T07:00:00Z"); // 14:00 on the check-in date, +07:00
+
+    [Fact]
+    public void The_cancellation_cutoff_is_14_00_on_the_check_in_date_on_the_property_clock()
+    {
+        Assert.Equal(Cutoff, ReservationCancellationRules.CutoffUtc(CheckIn, Hcm));
+        Assert.Equal(DateTimeOffset.Parse("2026-08-01T18:00:00Z"), ReservationCancellationRules.CutoffUtc(CheckIn, TimeZoneInfo.FindSystemTimeZoneById("America/New_York"))); // 14:00 EDT
+        Assert.Equal(TimeSpan.Zero, ReservationCancellationRules.CutoffUtc(CheckIn, Hcm).Offset);
+    }
+
+    [Fact]
+    public void A_cancellation_cutoff_is_saved_once_only_for_a_Direct_reservation_and_only_as_UTC()
+    {
+        var direct = Direct(guestHash: GuestHash);
+        Assert.Null(direct.CancellationCutoffUtc);
+        Assert.Throws<DomainException>(() => direct.SnapshotCancellationCutoff(Cutoff.ToOffset(TimeSpan.FromHours(7))));
+        Assert.Null(direct.CancellationCutoffUtc);
+
+        direct.SnapshotCancellationCutoff(Cutoff);
+        Assert.Equal(Cutoff, direct.CancellationCutoffUtc);
+        Assert.Throws<DomainException>(() => direct.SnapshotCancellationCutoff(Cutoff.AddHours(1)));
+        Assert.Equal(Cutoff, direct.CancellationCutoffUtc);
+
+        var hold = new InventoryHold(
+            Guid.NewGuid(), PropertyId, RoomTypeId, 1, null, "Guest", "guest@example.com", "+84 900 000 000", CheckIn, CheckOut, 2, 0, "VND", Now,
+            new string('c', 64), new string('d', 64), GuestHash, Nights(100m));
+        Assert.Throws<DomainException>(() => hold.Confirm(Guid.NewGuid(), "BHA-HOLD-0003", Now).SnapshotCancellationCutoff(Cutoff));
+    }
+
+    [Fact]
+    public void A_snapshotted_reservation_is_cancellable_strictly_before_its_cutoff_even_on_the_check_in_day_and_an_unsnapshotted_one_is_not()
+    {
+        var snapshotted = Direct(guestHash: GuestHash);
+        snapshotted.SnapshotCancellationCutoff(Cutoff);
+        var plain = Direct(guestHash: GuestHash);
+
+        snapshotted.Cancel("changed plans", Cutoff.AddTicks(-1), CheckIn); // on the check-in day, a tick before 14:00: the cutoff replaces the date rule
+        Assert.Equal(ReservationStatus.Cancelled, snapshotted.Status);
+        Assert.Equal(Cutoff.AddTicks(-1), snapshotted.CancelledAtUtc);
+        Assert.Throws<DomainException>(() => plain.Cancel("changed plans", Cutoff.AddTicks(-1), CheckIn)); // the old rule: not on the check-in date
+        Assert.Equal(ReservationStatus.Confirmed, plain.Status);
+        plain.Cancel("changed plans", Cutoff.AddDays(-1), CheckIn.AddDays(-1)); // the evening before is still fine
+        Assert.Equal(ReservationStatus.Cancelled, plain.Status);
+
+        foreach (var at in new[] { Cutoff, Cutoff.AddTicks(1), Cutoff.AddDays(1) })
+        {
+            var late = Direct(guestHash: GuestHash);
+            late.SnapshotCancellationCutoff(Cutoff);
+            Assert.Throws<DomainException>(() => late.Cancel("changed plans", at, CheckIn.AddDays(-1))); // exactly at the cutoff and after: refused whatever the date says
+            Assert.Equal(ReservationStatus.Confirmed, late.Status);
+            Assert.All(late.Units, unit => Assert.Equal(CommitmentStatus.Committed, unit.CommitmentStatus));
+        }
+
+        var booked = Direct(guestHash: GuestHash); // booked after its own cutoff: the stored cutoff is already past
+        booked.SnapshotCancellationCutoff(Now.AddDays(-1));
+        Assert.Throws<DomainException>(() => booked.Cancel("changed plans", Now, CheckIn.AddDays(-5)));
+    }
+
+    [Fact]
+    public void A_Staff_cancellation_ends_the_commitment_with_a_fixed_public_reason_follows_the_same_window_and_refuses_what_it_must()
+    {
+        var staff = Guid.NewGuid();
+        var reservation = Direct(guestHash: GuestHash, units: [Unit(100m), Unit(100m)]);
+        reservation.SnapshotCancellationCutoff(Cutoff);
+        var prices = reservation.Units.SelectMany(unit => unit.Nights.Select(night => night.UnitAmount)).ToList();
+
+        void RefusedAndUnchanged(Reservation target, Action act)
+        {
+            var units = target.Units.Select(unit => unit.CommitmentStatus).ToList();
+            var status = target.Status;
+            Assert.Throws<DomainException>(act);
+            Assert.Equal(status, target.Status);
+            Assert.Equal(units, target.Units.Select(unit => unit.CommitmentStatus).ToList());
+            Assert.Null(target.CancelledByStaffId);
+            Assert.Null(target.StaffCancellationReason);
+        }
+
+        RefusedAndUnchanged(reservation, () => reservation.CancelByStaff(staff, "guest asked", Cutoff, CheckIn)); // at the cutoff: no override
+        RefusedAndUnchanged(reservation, () => reservation.CancelByStaff(staff, "   ", Cutoff.AddMinutes(-1), CheckIn));
+        RefusedAndUnchanged(reservation, () => reservation.CancelByStaff(staff, new string('x', BookingFieldLimits.CancellationReason + 1), Cutoff.AddMinutes(-1), CheckIn));
+        RefusedAndUnchanged(reservation, () => reservation.CancelByStaff(Guid.Empty, "guest asked", Cutoff.AddMinutes(-1), CheckIn));
+        RefusedAndUnchanged(reservation, () => reservation.CancelByStaff(staff, "guest asked", Cutoff.AddMinutes(-1).ToOffset(TimeSpan.FromHours(7)), CheckIn)); // not UTC
+        RefusedAndUnchanged(reservation, () => reservation.CancelByStaff(staff, "guest asked", Now.AddMinutes(-1), CheckIn)); // before it was confirmed
+
+        reservation.CancelByStaff(staff, "  guest asked by phone  ", Cutoff.AddMinutes(-1), CheckIn);
+
+        Assert.Equal(ReservationStatus.Cancelled, reservation.Status);
+        Assert.Equal(Cutoff.AddMinutes(-1), reservation.CancelledAtUtc);
+        Assert.Equal(Reservation.StaffCancellationPublicReason, reservation.CancellationReason); // what a guest-facing contract can show
+        Assert.Equal("guest asked by phone", reservation.StaffCancellationReason);
+        Assert.DoesNotContain("phone", reservation.CancellationReason);
+        Assert.Equal(staff, reservation.CancelledByStaffId);
+        Assert.Null(reservation.NoShowAtUtc);
+        Assert.All(reservation.Units, unit => Assert.Equal(CommitmentStatus.Cancelled, unit.CommitmentStatus));
+        Assert.Equal(prices, reservation.Units.SelectMany(unit => unit.Nights.Select(night => night.UnitAmount)).ToList()); // nights and prices are kept
+        Assert.Throws<DomainException>(() => reservation.CancelByStaff(staff, "again", Cutoff.AddMinutes(-1), CheckIn)); // a second one is the caller's replay
+
+        var withoutSnapshot = Direct(guestHash: GuestHash); // no snapshot: the check-in date rule, same as the guest's
+        RefusedAndUnchanged(withoutSnapshot, () => withoutSnapshot.CancelByStaff(staff, "guest asked", Now, CheckIn));
+        withoutSnapshot.CancelByStaff(staff, "guest asked", Now, CheckIn.AddDays(-1));
+        Assert.Equal(staff, withoutSnapshot.CancelledByStaffId);
+
+        var checkedIn = Direct(guestHash: GuestHash);
+        checkedIn.RecordCheckIn(staff, Now.AddDays(1));
+        RefusedAndUnchanged(checkedIn, () => checkedIn.CancelByStaff(staff, "guest asked", Now, CheckIn.AddDays(-5)));
+
+        var noShow = Direct(guestHash: GuestHash);
+        noShow.RecordNoShow(staff, "did not come", ReservationNoShowRules.DeadlineUtc(CheckIn, Hcm, null), ReservationNoShowRules.DeadlineUtc(CheckIn, Hcm, null));
+        Assert.Throws<DomainException>(() => noShow.CancelByStaff(staff, "guest asked", Now, CheckIn.AddDays(-5))); // already ended by another path
+        Assert.Null(noShow.CancelledByStaffId);
+
+        var guestCancelled = Direct(guestHash: GuestHash);
+        guestCancelled.Cancel("changed plans", Now, CheckIn.AddDays(-5));
+        Assert.Throws<DomainException>(() => guestCancelled.CancelByStaff(staff, "guest asked", Now, CheckIn.AddDays(-5)));
+        Assert.Null(guestCancelled.CancelledByStaffId);
+    }
+
     private static ReservationUnitPlan Unit(decimal nightly) => new(null, RoomTypeId, Nights(nightly));
 
     private static NightlyCommitmentSnapshot[] Nights(decimal unitAmount, decimal? list = null) =>
