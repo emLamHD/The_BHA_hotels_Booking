@@ -65,6 +65,14 @@ internal sealed class ReservationConfiguration : IEntityTypeConfiguration<Reserv
                 "(\"CheckedInAtUtc\" IS NULL AND \"CheckedInByStaffId\" IS NULL) OR " +
                 "(\"CheckedInAtUtc\" IS NOT NULL AND \"CheckedInByStaffId\" IS NOT NULL AND " +
                 "\"CheckedInByStaffId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"Status\" = 'Confirmed')");
+            // PR10B: a no-show is a Cancelled row (the commercial status set is unchanged) whose four no-show columns are set together, at or after the deadline that applied, and never on a checked-in row.
+            table.HasCheckConstraint(
+                "CK_Reservations_NoShow",
+                "(\"NoShowAtUtc\" IS NULL AND \"NoShowByStaffId\" IS NULL AND \"NoShowReason\" IS NULL AND \"NoShowDeadlineUtc\" IS NULL) OR " +
+                "(\"NoShowAtUtc\" IS NOT NULL AND \"NoShowByStaffId\" IS NOT NULL AND " +
+                "\"NoShowByStaffId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND " +
+                "\"NoShowReason\" IS NOT NULL AND btrim(\"NoShowReason\") <> '' AND \"NoShowDeadlineUtc\" IS NOT NULL AND " +
+                "\"NoShowAtUtc\" >= \"NoShowDeadlineUtc\" AND \"Status\" = 'Cancelled' AND \"CancelledAtUtc\" = \"NoShowAtUtc\" AND \"CheckedInAtUtc\" IS NULL)");
         });
 
         builder.HasKey(reservation => reservation.Id);
@@ -105,6 +113,10 @@ internal sealed class ReservationConfiguration : IEntityTypeConfiguration<Reserv
             .HasColumnType("timestamp with time zone");
         builder.Property(reservation => reservation.CancellationReason)
             .HasMaxLength(BookingFieldLimits.CancellationReason);
+        builder.Property(reservation => reservation.NoShowAtUtc).HasColumnType("timestamp with time zone");
+        builder.Property(reservation => reservation.NoShowDeadlineUtc).HasColumnType("timestamp with time zone");
+        builder.Property(reservation => reservation.ArrivalDeadlineExtendedUntilUtc).HasColumnType("timestamp with time zone");
+        builder.Property(reservation => reservation.NoShowReason).HasMaxLength(BookingFieldLimits.NoShowReason);
         builder.Property(reservation => reservation.GuestAccessTokenHash)
             .HasMaxLength(BookingFieldLimits.Sha256Hash)
             .IsFixedLength();

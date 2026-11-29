@@ -159,6 +159,24 @@ public sealed class Reservation
 
     /// <summary>The Staff member who recorded the check-in (the audit actor); set exactly when <see cref="CheckedInAtUtc"/> is. Never published by the read route.</summary>
     public Guid? CheckedInByStaffId { get; private set; }
+
+    /// <summary>BHA-CHECKOUT-001-PR10B: the fixed text a no-show puts in <see cref="CancellationReason"/>, because guest-facing contracts return that field. The Staff reason never goes there.</summary>
+    public const string NoShowPublicReason = "The guest did not arrive.";
+
+    /// <summary>When Staff confirmed the no-show (server clock, UTC; equals <see cref="CancelledAtUtc"/>); <c>null</c> for every other Reservation. A no-show is a Cancelled Reservation with these columns set: the commercial status set is unchanged.</summary>
+    public DateTimeOffset? NoShowAtUtc { get; private set; }
+
+    /// <summary>The Staff member who confirmed the no-show (the audit actor); set exactly when <see cref="NoShowAtUtc"/> is.</summary>
+    public Guid? NoShowByStaffId { get; private set; }
+
+    /// <summary>Why Staff confirmed it. Internal audit data: never published to a guest-facing contract.</summary>
+    public string? NoShowReason { get; private set; }
+
+    /// <summary>The deadline that applied at the moment of the no-show (<see cref="ReservationNoShowRules"/>), kept so a replay and an audit can show it.</summary>
+    public DateTimeOffset? NoShowDeadlineUtc { get; private set; }
+
+    /// <summary>The latest arrival deadline a Staff member approved (PR12 writes it, PR10B only reads it); <c>null</c> = none, the standard cut-off applies.</summary>
+    public DateTimeOffset? ArrivalDeadlineExtendedUntilUtc { get; private set; }
     public IReadOnlyList<ReservationUnit> Units => _units.AsReadOnly();
 
     /// <summary>The promotion snapshot: copied from the source Hold, or (Direct) saved with the Reservation's own prices; <c>null</c> when no promotion applied.</summary>
@@ -246,6 +264,50 @@ public sealed class Reservation
 
         CheckedInByStaffId = DomainGuard.RequiredId(staffId, nameof(staffId));
         CheckedInAtUtc = at;
+    }
+
+    /// <summary>
+    /// Ends the commitment of a guest who did not arrive (PR10B): the same demand-removal as <see cref="Cancel"/> (every Unit leaves Committed, nothing is deleted), without its date cut-off, and only for a
+    /// Confirmed Reservation that has not checked in, once <paramref name="deadlineUtc"/> has been reached. <paramref name="utcNow"/> must be server-derived and <paramref name="deadlineUtc"/> must come from
+    /// <see cref="ReservationNoShowRules"/>; neither is request data.
+    /// </summary>
+    public void RecordNoShow(Guid staffId, string reason, DateTimeOffset utcNow, DateTimeOffset deadlineUtc)
+    {
+        if (Status != ReservationStatus.Confirmed)
+        {
+            throw new DomainException("Only a Confirmed Reservation can be marked as a no-show.");
+        }
+
+        if (CheckedInAtUtc is not null)
+        {
+            throw new DomainException("The guest has already checked in.");
+        }
+
+        var at = BookingGuard.RequireUtc(utcNow, nameof(utcNow));
+        if (at < ConfirmedAtUtc)
+        {
+            throw new DomainException("noShowAtUtc cannot be earlier than confirmedAtUtc.");
+        }
+
+        if (at < deadlineUtc)
+        {
+            throw new DomainException("The no-show deadline has not been reached.");
+        }
+
+        var normalized = DomainGuard.Required(reason, nameof(reason), BookingFieldLimits.NoShowReason);
+        var actor = DomainGuard.RequiredId(staffId, nameof(staffId)); // every input is checked before anything changes
+        foreach (var unit in _units)
+        {
+            unit.Cancel();
+        }
+
+        Status = ReservationStatus.Cancelled;
+        CancelledAtUtc = at;
+        CancellationReason = NoShowPublicReason;
+        NoShowAtUtc = at;
+        NoShowByStaffId = actor;
+        NoShowReason = normalized;
+        NoShowDeadlineUtc = deadlineUtc;
     }
 
     internal void AttachPromotionApplication(BookingPromotionApplication application)

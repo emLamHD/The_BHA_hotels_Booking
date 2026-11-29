@@ -777,6 +777,59 @@ public sealed class BookingDomainTests
     public void The_check_in_window_is_half_open_on_the_property_clock(string localNow, CheckInWindow expected) =>
         Assert.Equal(expected, ReservationCheckInRules.Evaluate(CheckIn, CheckOut, new TimeOnly(14, 0), new TimeOnly(12, 0), DateTime.Parse(localNow)));
 
+    [Theory]
+    [InlineData("Asia/Ho_Chi_Minh", "2026-08-01T21:59:59", false, null)] // a second before 22:00 local
+    [InlineData("Asia/Ho_Chi_Minh", "2026-08-01T22:00:00", true, null)]
+    [InlineData("Asia/Ho_Chi_Minh", "2026-08-02T00:30:00", true, null)] // later is still due
+    [InlineData("Asia/Ho_Chi_Minh", "2026-08-02T00:59:59", false, "2026-08-02T01:00:00")] // an approved time past midnight
+    [InlineData("Asia/Ho_Chi_Minh", "2026-08-02T01:00:00", true, "2026-08-02T01:00:00")]
+    [InlineData("Asia/Ho_Chi_Minh", "2026-08-01T22:00:00", true, "2026-08-01T21:00:00")] // an earlier approval never shortens the cut-off
+    public void The_no_show_deadline_is_the_later_of_22_00_local_and_the_approved_time(string zone, string localNow, bool due, string? approvedLocal)
+    {
+        var tz = TimeZoneInfo.FindSystemTimeZoneById(zone);
+        DateTimeOffset? approved = approvedLocal is null ? null : new DateTimeOffset(DateTime.Parse(approvedLocal), tz.GetUtcOffset(DateTime.Parse(approvedLocal)));
+        var now = new DateTimeOffset(DateTime.Parse(localNow), tz.GetUtcOffset(DateTime.Parse(localNow)));
+
+        Assert.Equal(due, now >= ReservationNoShowRules.DeadlineUtc(CheckIn, tz, approved));
+    }
+
+    [Fact]
+    public void The_no_show_cut_off_moves_past_a_clock_gap_and_uses_the_offset_of_its_own_date()
+    {
+        var newYork = TimeZoneInfo.FindSystemTimeZoneById("America/New_York");
+        Assert.Equal(DateTimeOffset.Parse("2026-07-02T02:00:00Z"), ReservationNoShowRules.DeadlineUtc(new DateOnly(2026, 7, 1), newYork, null)); // 22:00 EDT
+        Assert.Equal(DateTimeOffset.Parse("2026-01-02T03:00:00Z"), ReservationNoShowRules.DeadlineUtc(new DateOnly(2026, 1, 1), newYork, null)); // 22:00 EST
+        Assert.Equal(DateTimeOffset.Parse("2026-03-08T07:30:00Z"), ReservationNoShowRules.DeadlineUtc(new DateOnly(2026, 3, 8), newYork, null, new TimeOnly(2, 30))); // 02:30 does not exist that day: 03:30 EDT
+    }
+
+    [Fact]
+    public void Reservation_no_show_ends_the_commitment_with_a_fixed_public_reason_and_refuses_what_it_must()
+    {
+        var staff = Guid.NewGuid();
+        var deadline = CreatedAt.AddDays(8);
+        var reservation = CreateReservation();
+
+        Assert.Throws<DomainException>(() => reservation.RecordNoShow(staff, "no answer", deadline.AddMinutes(-1), deadline)); // not due
+        Assert.Throws<DomainException>(() => reservation.RecordNoShow(staff, "   ", deadline, deadline));
+        Assert.Throws<DomainException>(() => reservation.RecordNoShow(Guid.Empty, "no answer", deadline, deadline));
+        Assert.Equal(ReservationStatus.Confirmed, reservation.Status); // every refusal left it alone
+
+        reservation.RecordNoShow(staff, "  no answer  ", deadline, deadline);
+
+        Assert.Equal(ReservationStatus.Cancelled, reservation.Status);
+        Assert.Equal(deadline, reservation.CancelledAtUtc);
+        Assert.Equal(Reservation.NoShowPublicReason, reservation.CancellationReason);
+        Assert.Equal("no answer", reservation.NoShowReason);
+        Assert.Equal((staff, deadline, deadline), (reservation.NoShowByStaffId, reservation.NoShowAtUtc, reservation.NoShowDeadlineUtc));
+        Assert.All(reservation.Units, unit => Assert.Equal(CommitmentStatus.Cancelled, unit.CommitmentStatus));
+        Assert.Throws<DomainException>(() => reservation.RecordNoShow(staff, "again", deadline, deadline)); // a second one is the caller's replay
+
+        var checkedIn = CreateReservation();
+        checkedIn.RecordCheckIn(staff, deadline);
+        Assert.Throws<DomainException>(() => checkedIn.RecordNoShow(staff, "no answer", deadline, deadline));
+        Assert.Equal(ReservationStatus.Confirmed, checkedIn.Status);
+    }
+
     private static Reservation CreateReservation(
         Guid? id = null,
         string? confirmationNumber = "bha-guest-0001",
