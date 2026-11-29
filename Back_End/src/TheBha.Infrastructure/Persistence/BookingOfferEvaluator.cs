@@ -27,7 +27,7 @@ internal enum BookingOfferFailure
 }
 
 /// <summary>What the guest would pay now: the priced stay, the rate plan's currency, and the per-night snapshot the commitment stores.</summary>
-internal sealed record BookingOffer(PricedStay Priced, string CurrencyCode, NightlyCommitmentSnapshot[] NightPlan)
+internal sealed record BookingOffer(PricedStay Priced, string CurrencyCode, NightlyCommitmentSnapshot[] NightPlan, string TimeZoneId)
 {
     public PriceQuoteDto ToQuote() => new(
         CurrencyCode,
@@ -242,7 +242,7 @@ internal static class BookingOfferEvaluator
                     night.FinalAmount,
                     night.ListAmount))
                 .ToArray();
-            return BookingOfferResult.Of(new BookingOffer(priced, ratePlan.CurrencyCode, nightPlan));
+            return BookingOfferResult.Of(new BookingOffer(priced, ratePlan.CurrencyCode, nightPlan, property.TimeZone));
         }
         catch (OverflowException)
         {

@@ -30,7 +30,8 @@ internal sealed class DirectReservationCreationStore(
     IEmailOutbox emailOutbox,
     IAdminActivityRecorder recorder,
     IAdminActivityHint hint,
-    BookingIntake intake) : IDirectReservationCreationStore
+    BookingIntake intake,
+    CancellationPilot cancellationPilot) : IDirectReservationCreationStore
 {
     private const string IdempotencyConflictMessage = "The Idempotency-Key was already used for a different booking request.";
     private const string InitialChargeKey = "charge:initial";
@@ -132,6 +133,13 @@ internal sealed class DirectReservationCreationStore(
             if (reservation.TotalAmount != offer.Priced.FinalTotal)
             {
                 throw new InvalidOperationException("The Reservation total differs from the price that was confirmed.");
+            }
+
+            if (cancellationPilot.Allows(request.PropertyId))
+            {
+                // PR10C: saved once, from the Property's time zone read by this same evaluation; never recalculated (a Hold-sourced Reservation and a Direct one outside the pilot keep no snapshot). PayAtProperty is the only
+                // payment method a Direct request accepts, so every pilot Direct booking gets one.
+                reservation.SnapshotCancellationCutoff(ReservationCancellationRules.CutoffUtc(request.CheckIn, TimeZoneInfo.FindSystemTimeZoneById(offer.TimeZoneId)));
             }
 
             dbContext.Reservations.Add(reservation);

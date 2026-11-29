@@ -72,8 +72,11 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddScoped<IReservationCancellationStore, ReservationCancellationStore>();
         services.AddScoped<IReservationCheckInStore, ReservationCheckInStore>();
         services.AddScoped<IReservationNoShowStore, ReservationNoShowStore>();
+        services.AddScoped<IReservationStaffCancellationStore, ReservationStaffCancellationStore>();
         // BHA-CHECKOUT-001-PR10B: the no-show pilot list (Booking:NoShow:PropertyIds), empty = off everywhere; independent of the Direct sale switch above.
         services.AddSingleton((configuration.GetSection(NoShowPilotOptions.SectionName).Get<NoShowPilotOptions>() ?? new NoShowPilotOptions()).Build());
+        // BHA-CHECKOUT-001-PR10C: the cancellation pilot list (Booking:Cancellation:PropertyIds), empty = off everywhere; independent of the Direct sale switch and of the no-show pilot.
+        services.AddSingleton((configuration.GetSection(CancellationPilotOptions.SectionName).Get<CancellationPilotOptions>() ?? new CancellationPilotOptions()).Build());
         services.AddScoped<IReservationCancellation, ReservationCancellation>();
         services.AddSingleton<IGuestAccessTokenGenerator, CryptographicGuestAccessTokenGenerator>();
         services.AddScoped<IFolioPosting, FolioPostingStore>();
