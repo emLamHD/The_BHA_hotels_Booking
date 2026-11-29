@@ -378,6 +378,64 @@ public sealed partial class ReservationCheckInTests
         }
     }
 
+    [Fact]
+    public async Task A_no_show_holding_the_actual_RoomType_scope_makes_a_Direct_booking_for_that_type_wait_and_the_booking_then_takes_the_room_exactly_once()
+    {
+        using var rig = await StartAsync();
+        // The only FAMILY room is held by a DELUXE booking's cross-type assignment: FAMILY shows 0 while the booking was sold as DELUXE.
+        var (id, _) = await BookingAsync(rig, false, "inv-1");
+        var unit = await ScalarAsync<Guid>($"""SELECT "Id" AS "Value" FROM "ReservationUnits" WHERE "ReservationId" = '{id}'""");
+        var manager = await Login(rig, Manager);
+        var family = await ScalarAsync<Guid>($"""SELECT "Id" AS "Value" FROM "PhysicalRooms" WHERE "RoomTypeId" = '{FamilyId}' AND "PropertyId" = '{PropertyId}'""");
+        Assert.Equal(HttpStatusCode.Created, (await rig.Staff.SendAsync(Req(HttpMethod.Post, $"/api/admin/v1/properties/{PropertyId}/reservation-assignments",
+            new { reservationUnitId = unit, physicalRoomId = family, startDate = CheckIn, endDate = CheckIn.AddDays(1), confirmCrossRoomType = true, reason = "upgrade" }, manager))).StatusCode);
+        var version = await VersionAsync(rig, id, await Login(rig, Desk));
+        Assert.Equal(0, await AvailableRoomsAsync(rig.Guest, "FAMILY"));
+        using var noShowHost = ManageHost(
+            builder => builder.ConfigureServices(services => services.AddSingleton<TimeProvider>(new FixedTime(Local(CheckIn, "22:30")))),
+            (AdminCalendarAccess.ModeKey, nameof(AdminCalendarAccessMode.Staff)), ("StaffAuthentication:LoginRateLimiting:PermitLimit", "10000"), (NoShowPilotKey, PropertyId.ToString()));
+        using var staffClient = noShowHost.CreateClient(new WebApplicationFactoryClientOptions { BaseAddress = new Uri("https://localhost"), AllowAutoRedirect = false, HandleCookies = false });
+        var noShowManager = await LoginOnAsync(staffClient, Manager);
+        var scope = BookingAdvisoryLockKeys.ForRoomTypeInventoryScope(PropertyId, FamilyId); // taken before every inventory key, by the booking and by the release
+        var inventory = BookingAdvisoryLockKeys.ForInventory(PropertyId, FamilyId, CheckIn); // the actual RoomType and the night the assignment holds
+
+        await using var blocker = await HoldAdvisoryAsync(inventory); // a test connection holds exactly that inventory key
+        try
+        {
+            var noShow = NoShowAsync(staffClient, id, version, noShowManager);
+            await WaitForWaitersAsync(inventory, 1); // PostgreSQL reports the no-show waiting on the FAMILY inventory key of that night: it locks the actual type, not only the sold one
+            Assert.Equal(1, await AdvisoryAsync(scope, granted: true)); // and by then it holds the FAMILY scope, which the booking needs first
+            var booking = PostAsync(rig.Guest, "inv-2", Body(FamilyId, total: 2_200_000m), NewToken());
+            await WaitForWaitersAsync(scope, 1); // the booking waits for the FAMILY scope held by the no-show
+            Assert.False(noShow.IsCompleted);
+            Assert.False(booking.IsCompleted);
+            Assert.Equal(1, await AdvisoryAsync(inventory, granted: false)); // only the no-show waits on the inventory key
+            Assert.Equal(1, await EffectiveSegmentsAsync()); // nothing has been released or sold yet
+            Assert.Equal(1, await CountAsync("Reservations"));
+
+            await ReleaseAsync(blocker, inventory);
+            var responses = await Task.WhenAll(noShow, booking).WaitAsync(Limit);
+
+            Assert.Equal(HttpStatusCode.OK, responses[0].StatusCode);
+            Assert.Equal(HttpStatusCode.Created, responses[1].StatusCode); // it read FAMILY after the release: the room was free
+        }
+        finally
+        {
+            await ReleaseAsync(blocker, inventory); // idempotent: a failed assertion must not leave the key held
+        }
+
+        // Exactly one booking took the freed room, within capacity; the old assignment ended with one audit.
+        Assert.Equal(2, await CountAsync("Reservations"));
+        Assert.Equal(1, await ScalarAsync<long>($"""SELECT count(*) AS "Value" FROM "ReservationUnitNights" n JOIN "ReservationUnits" u ON u."Id" = n."ReservationUnitId" WHERE u."CommitmentStatus" = 'Committed' AND n."StayDate" = '{CheckIn:yyyy-MM-dd}' AND u."ReservationId" <> '{id}'"""));
+        Assert.Equal(0, await AvailableRoomsAsync(rig.Guest, "FAMILY"));
+        Assert.Equal(HttpStatusCode.Conflict, (await PostAsync(rig.Guest, "inv-3", Body(FamilyId, total: 2_200_000m), NewToken())).StatusCode); // no second one fits
+        Assert.Equal(0, await EffectiveSegmentsAsync());
+        Assert.Equal("Cancelled", await ScalarAsync<string>($"""SELECT "Status" AS "Value" FROM "RoomOccupancySegments" WHERE "ReservationUnitId" = '{unit}'"""));
+        Assert.Equal(1, await ScalarAsync<long>($"""SELECT count(*) AS "Value" FROM "RoomOccupancySegmentAudits" WHERE "EventType" = 'Cancelled' AND "ActorReference" LIKE 'staff:%' AND "Reason" = 'No-show'"""));
+        Assert.Equal(1, await NoShowCountAsync());
+        Assert.Equal("Cancelled", await StatusAsync(id));
+    }
+
     // ---- availability, the Calendar, what stays, and atomicity ------------------------------------------------------------------------------
 
     [Fact]
