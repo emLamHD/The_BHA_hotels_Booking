@@ -10,4 +10,5 @@ public static class BookingFieldLimits
     public const int CancellationReason = 500;
     public const int PostingKey = 128;
     public const int FolioReason = CancellationReason;
+    public const int NoShowReason = CancellationReason;
 }

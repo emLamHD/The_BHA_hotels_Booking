@@ -63,7 +63,7 @@ public sealed class WebsiteSettingsMigrationTests : IAsyncLifetime
         await using var context = CreateContext();
         await context.Database.MigrateAsync();
 
-        Assert.Equal(34, (await context.Database.GetAppliedMigrationsAsync()).Count());
+        Assert.Equal(35, (await context.Database.GetAppliedMigrationsAsync()).Count());
         Assert.Empty(await context.Database.GetPendingMigrationsAsync());
 
         // Languages: Vietnamese is the active default, English exists for the operator but is off; each has its format and currency.
@@ -272,7 +272,7 @@ public sealed class WebsiteSettingsMigrationTests : IAsyncLifetime
         await context.Database.MigrateAsync();
         await context.Database.MigrateAsync();
 
-        Assert.Equal(34, (await context.Database.GetAppliedMigrationsAsync()).Count());
+        Assert.Equal(35, (await context.Database.GetAppliedMigrationsAsync()).Count());
         Assert.Equal(
             before.Order(StringComparer.Ordinal).ToArray(),
             (await RowsAsync("""SELECT 'L' || "NormalizedCode" || "DisplayName" || "Version"::text || "IsActive"::text FROM "WebsiteLanguages" UNION ALL SELECT 'T' || "Key" || "Value" || "Version"::text FROM "WebsiteTranslations" UNION ALL SELECT 'C' || "Code" || "Name" || COALESCE("VndPerUnit"::text,'-') || "Version"::text FROM "WebsiteCurrencies" """))
@@ -414,11 +414,11 @@ public sealed class WebsiteSettingsMigrationTests : IAsyncLifetime
             CheckIn, CheckOut, 2, 0, "VND", Now, Hash("idempotency"), Hash("fingerprint"), Hash("guest"), nights);
         context.Add(hold);
         context.Add(hold.Confirm(Guid.NewGuid(), "BHA-EXISTING-1", Now));
-        // Today's model writes ListUnitAmount (migration 17) and Reservations.Source (migration 28) and the PR10A check-in columns (migration 34), which the V9 schema does not have: add them for this seeding only and
+        // Today's model writes ListUnitAmount (migration 17) and Reservations.Source (migration 28) and the PR10A/PR10B check-in and no-show columns (migrations 34, 35), which the V9 schema does not have: add them for this seeding only and
         // drop them again, so the upgrade under test still has to add and backfill it.
-        await ExecuteAsync("ALTER TABLE \"InventoryHoldItemNights\" ADD COLUMN \"ListUnitAmount\" numeric(18,2); ALTER TABLE \"ReservationUnitNights\" ADD COLUMN \"ListUnitAmount\" numeric(18,2); ALTER TABLE \"Reservations\" ADD COLUMN \"Source\" varchar(20) NOT NULL DEFAULT 'Hold', ADD COLUMN \"CheckedInAtUtc\" timestamptz, ADD COLUMN \"CheckedInByStaffId\" uuid;");
+        await ExecuteAsync("ALTER TABLE \"InventoryHoldItemNights\" ADD COLUMN \"ListUnitAmount\" numeric(18,2); ALTER TABLE \"ReservationUnitNights\" ADD COLUMN \"ListUnitAmount\" numeric(18,2); ALTER TABLE \"Reservations\" ADD COLUMN \"Source\" varchar(20) NOT NULL DEFAULT 'Hold', ADD COLUMN \"CheckedInAtUtc\" timestamptz, ADD COLUMN \"CheckedInByStaffId\" uuid, ADD COLUMN \"NoShowAtUtc\" timestamptz, ADD COLUMN \"NoShowByStaffId\" uuid, ADD COLUMN \"NoShowReason\" varchar(500), ADD COLUMN \"NoShowDeadlineUtc\" timestamptz, ADD COLUMN \"ArrivalDeadlineExtendedUntilUtc\" timestamptz;");
         await context.SaveChangesAsync();
-        await ExecuteAsync("ALTER TABLE \"InventoryHoldItemNights\" DROP COLUMN \"ListUnitAmount\"; ALTER TABLE \"ReservationUnitNights\" DROP COLUMN \"ListUnitAmount\"; ALTER TABLE \"Reservations\" DROP COLUMN \"Source\", DROP COLUMN \"CheckedInAtUtc\", DROP COLUMN \"CheckedInByStaffId\";");
+        await ExecuteAsync("ALTER TABLE \"InventoryHoldItemNights\" DROP COLUMN \"ListUnitAmount\"; ALTER TABLE \"ReservationUnitNights\" DROP COLUMN \"ListUnitAmount\"; ALTER TABLE \"Reservations\" DROP COLUMN \"Source\", DROP COLUMN \"CheckedInAtUtc\", DROP COLUMN \"CheckedInByStaffId\", DROP COLUMN \"NoShowAtUtc\", DROP COLUMN \"NoShowByStaffId\", DROP COLUMN \"NoShowReason\", DROP COLUMN \"NoShowDeadlineUtc\", DROP COLUMN \"ArrivalDeadlineExtendedUntilUtc\";");
 
         await ExecuteAsync(
             $"""
@@ -449,7 +449,7 @@ public sealed class WebsiteSettingsMigrationTests : IAsyncLifetime
                 "Properties" => "(to_jsonb(t) - 'ContentVersion' - 'ContentUpdatedByStaffId')::text",
                 "RoomTypes" => "(to_jsonb(t) - 'ContentVersion' - 'ContentUpdatedByStaffId' - 'AreaSquareMeters' - 'Bedrooms' - 'BedDescription')::text",
                 "PropertyMedia" or "RoomTypeMedia" => "(to_jsonb(t) - 'AltTextOverride')::text",
-                "Reservations" => "(to_jsonb(t) - 'Source' - 'CheckedInAtUtc' - 'CheckedInByStaffId')::text",
+                "Reservations" => "(to_jsonb(t) - 'Source' - 'CheckedInAtUtc' - 'CheckedInByStaffId' - 'NoShowAtUtc' - 'NoShowByStaffId' - 'NoShowReason' - 'NoShowDeadlineUtc' - 'ArrivalDeadlineExtendedUntilUtc')::text",
                 "InventoryHoldItemNights" or "ReservationUnitNights" => "(to_jsonb(t) - 'ListUnitAmount')::text",
                 _ => "t::text"
             };

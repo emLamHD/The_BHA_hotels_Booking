@@ -14,7 +14,7 @@ namespace TheBha.IntegrationTests;
 /// columns, which are NULL: "not checked in") and every other table byte for byte; the database refuses a half-written or cancelled check-in; Down is refused while any Reservation is checked in (and leaves the schema and
 /// data untouched), and succeeds when none is. One disposable database per test (the server version is written to the test output).
 /// </summary>
-public sealed class ReservationCheckInMigrationTests(ITestOutputHelper output) : IAsyncLifetime
+public sealed partial class ReservationCheckInMigrationTests(ITestOutputHelper output) : IAsyncLifetime
 {
     private const string PreMigration = "20261124045303_AddReservationManagementAccess";
     private const string PrMigration = "20261128160749_AddReservationCheckIn";
@@ -50,15 +50,14 @@ public sealed class ReservationCheckInMigrationTests(ITestOutputHelper output) :
 
         Assert.Equal(before, await DigestAsync()); // every row, the two new columns aside
         Assert.Equal(rows, await ScalarAsync<long>("""SELECT count(*) FROM "Reservations" WHERE "CheckedInAtUtc" IS NULL AND "CheckedInByStaffId" IS NULL"""));
-        Assert.False(context.Database.HasPendingModelChanges()); // the whole chain and today's model agree
-        Assert.Empty(await context.Database.GetPendingMigrationsAsync());
+        Assert.Equal([NoShowMigration], await context.Database.GetPendingMigrationsAsync()); // only the later PR10B migration is left; the whole chain and today's model are checked in its own test
     }
 
     [Fact]
     public async Task The_database_refuses_a_half_written_a_nil_staff_and_a_cancelled_check_in()
     {
         await using var context = CreateContext();
-        await context.Database.MigrateAsync();
+        await Migrator(context).MigrateAsync(PrMigration); // this class is about migration 34: the later one is applied in the partial file
         var seed = await SeedAsync(CreateContext);
         var staff = Guid.NewGuid();
 
@@ -75,7 +74,7 @@ public sealed class ReservationCheckInMigrationTests(ITestOutputHelper output) :
     public async Task Down_is_refused_while_a_reservation_is_checked_in_leaving_everything_as_it_was_and_succeeds_when_none_is()
     {
         await using var context = CreateContext();
-        await context.Database.MigrateAsync();
+        await Migrator(context).MigrateAsync(PrMigration); // this class is about migration 34: the later one is applied in the partial file
         var seed = await SeedAsync(CreateContext);
         Assert.Null(await RawAsync(_connectionString, Set(seed.DirectId, "now()", $"'{Guid.NewGuid()}'")));
         var schema = await CatalogAsync();
@@ -101,7 +100,7 @@ public sealed class ReservationCheckInMigrationTests(ITestOutputHelper output) :
     public async Task Down_cannot_pass_a_writer_that_has_not_committed_yet_and_then_sees_its_row()
     {
         await using var context = CreateContext();
-        await context.Database.MigrateAsync();
+        await Migrator(context).MigrateAsync(PrMigration); // this class is about migration 34: the later one is applied in the partial file
         var seed = await SeedAsync(CreateContext);
 
         await using var writer = new NpgsqlConnection(_connectionString);
