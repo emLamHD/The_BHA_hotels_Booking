@@ -141,7 +141,7 @@ internal sealed class ReservationManagementStore(
         now = ReservationManagementRules.TruncateToMicroseconds(timeProvider.GetUtcNow());
         var reservation = await Accessible(reservationId, caller, now)
             .AsNoTracking()
-            .Select(item => new { item.PropertyId, item.CheckIn, item.Status })
+            .Select(item => new { item.PropertyId, item.CheckIn, item.Status, item.CheckedInAtUtc })
             .SingleOrDefaultAsync(cancellationToken);
         if (reservation is null)
         {
@@ -153,6 +153,13 @@ internal sealed class ReservationManagementStore(
         {
             await transaction.RollbackAsync(cancellationToken);
             return ReservationManagementResult.Conflict("The arrival of a cancelled Reservation cannot be changed.");
+        }
+
+        // PR10A.2: the guest has arrived, so an estimate is moot. Same lock as the check-in, so the answer is the latest committed state.
+        if (reservation.CheckedInAtUtc is not null)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return ReservationManagementResult.Conflict("The arrival of a Reservation that has checked in cannot be changed.");
         }
 
         var timeZoneId = await dbContext.Properties
