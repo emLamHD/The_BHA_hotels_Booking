@@ -1,4 +1,6 @@
 using System.Net;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using TheBha.Infrastructure.Persistence;
 
 namespace TheBha.IntegrationTests;
@@ -146,5 +148,37 @@ public sealed partial class ReservationCheckInTests
         }
 
         Assert.Equal("Confirmed", await StatusAsync(id));
+    }
+
+    [Fact]
+    public async Task A_public_cancel_whose_time_zone_lookup_is_held_across_14_00_is_judged_at_the_clock_read_after_it()
+    {
+        var gate = new TimeZoneLookupGate();
+        using var rig = await StartAsync(cancellationPilot: true, services: services => services.AddScoped(_ => new TheBhaDbContext(
+            new DbContextOptionsBuilder<TheBhaDbContext>().UseNpgsql(Factory.ConnectionString).AddInterceptors(gate).Options)));
+        var (id, token) = await OpenBookingAsync(rig, false, "tz-pub-1"); // Direct: the 14:00 snapshot and both rooms assigned (Effective)
+        Factory.Clock.UtcNow = Local(CheckIn, "13:59:59");
+        var before = await WrittenStateAsync();
+        _hints.Clear();
+        gate.Arm();
+
+        var cancel = GuestCancelAsync(rig.Guest, id, token);
+        try
+        {
+            await gate.Reached.WaitAsync(Limit); // the request holds every lock and has not read the clock yet
+            Factory.Clock.UtcNow = Local(CheckIn, "14:00:00");
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        var response = await cancel.WaitAsync(Limit);
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode); // judged at 14:00, not at the 13:59:59 it started
+        Assert.Contains("cut-off", await response.Content.ReadAsStringAsync());
+        Assert.Equal("Confirmed", await StatusAsync(id));
+        Assert.Equal(before, await WrittenStateAsync()); // version, demand, assignments, audits and activity are as they were
+        Assert.Equal(2, await EffectiveSegmentsAsync());
+        Assert.Empty(_hints);
     }
 }
