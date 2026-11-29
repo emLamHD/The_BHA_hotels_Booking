@@ -1,7 +1,7 @@
 namespace TheBha.Application.Bookings;
 
 /// <summary>
-/// BHA-CHECKOUT-001-PR10C: the Properties where a newly confirmed Direct booking saves its cancellation cutoff and where Staff may cancel for a guest, bound from <c>Booking:Cancellation:PropertyIds</c> (default empty
+/// BHA-CHECKOUT-001-PR10C: the Properties where a newly confirmed Direct booking saves its cancellation cutoff, bound from <c>Booking:Cancellation:PropertyIds</c> (default empty
 /// = off everywhere). Plain configuration frozen at start-up and independent of <see cref="BookingIntakeOptions"/> and <see cref="NoShowPilotOptions"/>. Turning it off stops new snapshots; a booking that already
 /// has one keeps its stored cutoff. The real list is the Owner's.
 /// </summary>

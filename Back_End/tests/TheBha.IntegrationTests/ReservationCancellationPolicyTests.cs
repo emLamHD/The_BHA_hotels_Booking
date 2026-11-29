@@ -93,7 +93,7 @@ public sealed partial class ReservationCheckInTests
 
         Factory.Clock.UtcNow = Local(CheckIn, "10:00");
         Assert.Equal(HttpStatusCode.Conflict, (await GuestCancelAsync(rig.Guest, hold, holdToken)).StatusCode); // no snapshot: not on the check-in date
-        Assert.Equal(HttpStatusCode.Conflict, (await GuestCancelAsync(offGuest, outside, outsideToken)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await GuestCancelAsync(rig.Guest, outside, outsideToken)).StatusCode); // an old Direct (created while the pilot was off) judged on a host where it is ON: still no snapshot, still the date rule
         Assert.Equal(HttpStatusCode.OK, (await GuestCancelAsync(offGuest, snapshotted, snapshotToken)).StatusCode); // with the pilot off, the stored cutoff still applies (the date rule alone would refuse)
 
         Factory.Clock.UtcNow = Local(CheckIn.AddDays(-1), "20:00");
