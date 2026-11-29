@@ -178,10 +178,13 @@ public sealed class Reservation
     /// <summary>The latest arrival deadline a Staff member approved (PR12 writes it, PR10B only reads it); <c>null</c> = none, the standard cut-off applies.</summary>
     public DateTimeOffset? ArrivalDeadlineExtendedUntilUtc { get; private set; }
 
+    /// <summary>BHA-CHECKOUT-001-PR10C: the fixed text a Staff cancellation puts in <see cref="CancellationReason"/>, because guest-facing contracts return that field. The Staff reason never goes there.</summary>
+    public const string StaffCancellationPublicReason = "The booking was cancelled by the property.";
+
     /// <summary>The instant from which this booking can no longer be cancelled (<see cref="ReservationCancellationRules"/>), saved when a Direct Reservation was confirmed at a Property in the cancellation pilot; <c>null</c> = no snapshot, the check-in date rule applies. Never recalculated.</summary>
     public DateTimeOffset? CancellationCutoffUtc { get; private set; }
 
-    /// <summary>The Staff member who cancelled it for the guest (the audit actor); set exactly when <see cref="StaffCancellationReason"/> is. Schema only for now: nothing writes it until the Staff cancel (PR10C slice 2).</summary>
+    /// <summary>The Staff member who cancelled it for the guest (the audit actor); set exactly when <see cref="StaffCancellationReason"/> is.</summary>
     public Guid? CancelledByStaffId { get; private set; }
 
     /// <summary>Why Staff cancelled it. Internal audit data: never published to a guest-facing contract.</summary>
@@ -358,6 +361,44 @@ public sealed class Reservation
             throw new DomainException(
                 "The Reservation cannot be cancelled on or after the Property-local check-in date.");
         }
+    }
+
+    /// <summary>
+    /// A Staff member cancels for the guest (PR10C): the same demand-removal and the same window as <see cref="Cancel"/> (no override), for a Confirmed Reservation that has not checked in. Throws when it is already
+    /// cancelled (the caller decides a replay from the stored facts). <see cref="CancellationReason"/> is the fixed public text; the Staff reason and actor live only in <see cref="StaffCancellationReason"/> and
+    /// <see cref="CancelledByStaffId"/>. Every input is checked before anything changes.
+    /// </summary>
+    public void CancelByStaff(Guid staffId, string reason, DateTimeOffset utcNow, DateOnly propertyLocalDate)
+    {
+        if (Status != ReservationStatus.Confirmed)
+        {
+            throw new DomainException("Only a Confirmed Reservation can be cancelled.");
+        }
+
+        if (CheckedInAtUtc is not null)
+        {
+            throw new DomainException("The guest has already checked in.");
+        }
+
+        var at = BookingGuard.RequireUtc(utcNow, nameof(utcNow));
+        if (at < ConfirmedAtUtc)
+        {
+            throw new DomainException("cancelledAtUtc cannot be earlier than confirmedAtUtc.");
+        }
+
+        RequireWithinCancellationWindow(at, propertyLocalDate);
+        var normalized = DomainGuard.Required(reason, nameof(reason), BookingFieldLimits.CancellationReason);
+        var actor = DomainGuard.RequiredId(staffId, nameof(staffId));
+        foreach (var unit in _units)
+        {
+            unit.Cancel();
+        }
+
+        Status = ReservationStatus.Cancelled;
+        CancelledAtUtc = at;
+        CancellationReason = StaffCancellationPublicReason;
+        CancelledByStaffId = actor;
+        StaffCancellationReason = normalized;
     }
 
     /// <summary>
