@@ -19,7 +19,7 @@ internal static class FolioTestSupport
     private static readonly DateOnly CheckOut = new(2026, 12, 22);
 
     /// <summary>
-    /// A context on the same database whose model leaves out the check-in columns of PR10A and the no-show columns of PR10B, for seeding a schema older than that migration (an INSERT of today's model would name columns that do not exist yet).
+    /// A context on the same database whose model leaves out the check-in columns of PR10A and the no-show and cancellation columns of PR10B and PR10C, for seeding a schema older than that migration (an INSERT of today's model would name columns that do not exist yet).
     /// Everything else in the model is the real one.
     /// </summary>
     internal static TheBhaDbContext BeforeCheckIn(TheBhaDbContext template)
@@ -39,7 +39,8 @@ internal static class FolioTestSupport
             base.Customize(modelBuilder, context);
             modelBuilder.Entity<Reservation>().Ignore(reservation => reservation.CheckedInAtUtc).Ignore(reservation => reservation.CheckedInByStaffId)
                 .Ignore(reservation => reservation.NoShowAtUtc).Ignore(reservation => reservation.NoShowByStaffId).Ignore(reservation => reservation.NoShowReason)
-                .Ignore(reservation => reservation.NoShowDeadlineUtc).Ignore(reservation => reservation.ArrivalDeadlineExtendedUntilUtc);
+                .Ignore(reservation => reservation.NoShowDeadlineUtc).Ignore(reservation => reservation.ArrivalDeadlineExtendedUntilUtc)
+                .Ignore(reservation => reservation.CancellationCutoffUtc).Ignore(reservation => reservation.CancelledByStaffId).Ignore(reservation => reservation.StaffCancellationReason);
         }
     }
 

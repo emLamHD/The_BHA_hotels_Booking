@@ -11,24 +11,7 @@ public sealed class NoShowPilotOptions
     public string[] PropertyIds { get; set; } = [];
 
     /// <summary>Throws <see cref="InvalidOperationException"/> naming the setting when a value cannot work, so a bad value stops the host before it listens.</summary>
-    public NoShowPilot Build()
-    {
-        var ids = new HashSet<Guid>();
-        foreach (var raw in PropertyIds ?? [])
-        {
-            if (!Guid.TryParse(raw?.Trim(), out var id) || id == Guid.Empty)
-            {
-                throw new InvalidOperationException("Booking:NoShow:PropertyIds must contain only non-empty Property ids (GUIDs).");
-            }
-
-            if (!ids.Add(id))
-            {
-                throw new InvalidOperationException("Booking:NoShow:PropertyIds lists the same Property twice.");
-            }
-        }
-
-        return new NoShowPilot(ids);
-    }
+    public NoShowPilot Build() => new(PropertyAllowlist.Parse(PropertyIds, "Booking:NoShow:PropertyIds"));
 }
 
 /// <summary>The validated, immutable form of <see cref="NoShowPilotOptions"/>.</summary>

@@ -12,6 +12,7 @@ namespace TheBha.IntegrationTests;
 public sealed partial class ReservationCheckInMigrationTests
 {
     private const string NoShowMigration = "20261129020406_AddReservationNoShow";
+    private const string CancellationMigration = "20261129112117_AddReservationCancellationPolicy";
     private const string ConfirmedPlusMinute = "\"ConfirmedAtUtc\" + interval '1 minute'";
 
     private static string EndedByNoShow(Guid id, string status = "'Cancelled'", string at = ConfirmedPlusMinute, string cancelledAt = ConfirmedPlusMinute, string staff = "'7f1c0000-0000-4000-8000-000000000001'", string reason = "'guest unreachable'", string deadline = "\"ConfirmedAtUtc\"") =>
@@ -56,8 +57,7 @@ public sealed partial class ReservationCheckInMigrationTests
         Assert.Contains("Cancelled:false:true", shape); // Hold-sourced and cancelled
         Assert.Contains("Confirmed:true:false", shape); // Direct and checked in
         Assert.Equal(await ScalarAsync<long>("""SELECT count(*) FROM "Reservations" """), await ScalarAsync<long>("""SELECT count(*) FROM "Reservations" WHERE "NoShowAtUtc" IS NULL AND "NoShowByStaffId" IS NULL AND "NoShowReason" IS NULL AND "NoShowDeadlineUtc" IS NULL AND "ArrivalDeadlineExtendedUntilUtc" IS NULL"""));
-        Assert.False(context.Database.HasPendingModelChanges()); // the whole chain and today's model agree
-        Assert.Empty(await context.Database.GetPendingMigrationsAsync());
+        Assert.Equal([CancellationMigration], await context.Database.GetPendingMigrationsAsync()); // only the later PR10C migration is left; the whole chain and today's model are checked in its own test
     }
 
     [Fact]
@@ -90,7 +90,7 @@ public sealed partial class ReservationCheckInMigrationTests
     public async Task No_show_Down_is_refused_while_a_no_show_or_an_approved_deadline_exists_and_cannot_pass_an_open_writer()
     {
         await using var context = CreateContext();
-        await context.Database.MigrateAsync();
+        await Migrator(context).MigrateAsync(NoShowMigration); // this test is about migration 35: the later one is applied in its own partial file
         var seed = await SeedAsync(CreateContext);
         Assert.Null(await RawAsync(_connectionString, EndedByNoShow(seed.DirectId)));
         var schema = await CatalogAsync();
