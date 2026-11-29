@@ -83,13 +83,14 @@ internal sealed class ReservationCancellationStore(
 
         var effectiveSegments = await ReservationCommitmentRelease.LockAndLoadAssignmentsAsync(dbContext, reservation, cancellationToken);
 
-        var utcNow = timeProvider.GetUtcNow().ToUniversalTime();
+        // After every lock and every read that can wait: the window is judged at this one instant, read with no I/O between it and the domain decision.
         var timeZoneId = await dbContext.Properties
             .AsNoTracking()
             .Where(property => property.Id == reservation.PropertyId)
             .Select(property => property.TimeZone)
             .SingleAsync(cancellationToken);
         var timeZone = TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
+        var utcNow = timeProvider.GetUtcNow().ToUniversalTime();
         var propertyLocalDate = DateOnly.FromDateTime(
             TimeZoneInfo.ConvertTime(utcNow, timeZone).DateTime);
 
