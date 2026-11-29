@@ -818,6 +818,12 @@ public sealed class ReservationCancellationApiTests(PostgreSqlWebApplicationFact
         await using var read = factory.CreateDbContext();
         Assert.Equal(TheBha.Domain.Scheduling.RoomOccupancySegmentStatus.Cancelled, (await read.RoomOccupancySegments.SingleAsync(segment => segment.Id == segmentId)).Status);
         Assert.Equal(1, await read.RoomOccupancySegmentAudits.CountAsync(audit => audit.SegmentId == segmentId && audit.EventType == TheBha.Domain.Scheduling.RoomOccupancySegmentAuditEventType.Cancelled));
+        // BHA-CHECKOUT-001-PR10B-B: the audit row the cleanup appends is pinned too (it moved into ReservationCommitmentRelease): the system actor, the guest's reason, the cancellation's own instant, and no Staff evidence.
+        var audit = await read.RoomOccupancySegmentAudits.SingleAsync(row => row.SegmentId == segmentId && row.EventType == TheBha.Domain.Scheduling.RoomOccupancySegmentAuditEventType.Cancelled);
+        var cancelledAt = (await read.Reservations.SingleAsync(item => item.Id == reservationId)).CancelledAtUtc;
+        Assert.Equal(("system:reservation-cancellation", "Reason", cancelledAt, (string?)null), (audit.ActorReference, audit.Reason, (DateTimeOffset?)audit.OccurredAtUtc, audit.AuthorizationEvidence));
+        Assert.Equal(PropertyId, audit.PropertyId);
+        Assert.NotEqual(Guid.Empty, audit.MutationGroupId);
     }
 
     [Fact]
