@@ -20,7 +20,7 @@ namespace TheBha.IntegrationTests;
 /// starting <see cref="DirectReservationTestSupport.CheckIn"/>. A read writes nothing; the first group of tests is the 10A.1 read, unchanged.
 /// </summary>
 [Collection(PostgreSqlCollection.Name)]
-public sealed class ReservationCheckInTests(PostgreSqlWebApplicationFactory factory) : ReservationManagementTestSupport(factory), IAsyncLifetime
+public sealed partial class ReservationCheckInTests(PostgreSqlWebApplicationFactory factory) : ReservationManagementTestSupport(factory), IAsyncLifetime
 {
     private const string Desk = "desk@example.com";
     private const string Manager = "manager@example.com";
@@ -58,7 +58,7 @@ public sealed class ReservationCheckInTests(PostgreSqlWebApplicationFactory fact
     private async Task<Rig> StartAsync(AdminCalendarAccessMode mode = AdminCalendarAccessMode.Staff)
     {
         await SeedAsync();
-        var host = ManageHost(null, (AdminCalendarAccess.ModeKey, mode.ToString()), ("StaffAuthentication:LoginRateLimiting:PermitLimit", "10000"));
+        var host = ManageHost(null, (AdminCalendarAccess.ModeKey, mode.ToString()), ("StaffAuthentication:LoginRateLimiting:PermitLimit", "10000"), (NoShowPilotKey, PropertyId.ToString()));
         var other = new Property(Guid.NewGuid(), "Other Hotel", "other-hotel-pr10a2", null, "2 Street", "Hue", "Vietnam", "Asia/Ho_Chi_Minh", new TimeOnly(14, 0), new TimeOnly(12, 0), true, FixedUtc);
         await using (var context = Factory.CreateDbContext())
         {
@@ -228,7 +228,7 @@ public sealed class ReservationCheckInTests(PostgreSqlWebApplicationFactory fact
     private async Task<string> WrittenStateAsync()
     {
         var parts = new List<string>();
-        foreach (var table in new[] { "Reservations", "ReservationUnits", "ReservationUnitNights", "RoomOccupancySegments", "FolioEntries", "InventoryHolds", "AdminActivities", "EmailOutboxEvents", "StaffAccounts" })
+        foreach (var table in new[] { "Reservations", "ReservationUnits", "ReservationUnitNights", "RoomOccupancySegments", "RoomOccupancySegmentAudits", "DailyInventoryControls", "FolioEntries", "InventoryHolds", "AdminActivities", "MenuActivityStreams", "EmailOutboxEvents", "StaffAccounts" })
         {
             parts.Add($"{table}={await ScalarAsync<string>($"""SELECT count(*) || ':' || coalesce(md5(string_agg(to_jsonb(t)::text || t.xmin::text, '|' ORDER BY to_jsonb(t)::text)), '') AS "Value" FROM "{table}" t""")}");
         }

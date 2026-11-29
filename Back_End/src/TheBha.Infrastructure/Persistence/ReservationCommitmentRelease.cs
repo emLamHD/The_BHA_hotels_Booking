@@ -72,7 +72,8 @@ internal static class ReservationCommitmentRelease
         // Cancellation is a demand-removal, not a transfer (blueprint §7 rules 19, 27,
         // 30): every Effective assignment referencing one of this Reservation's Units
         // is atomically cancelled/superseded in the same transaction, with append-only
-        // audit evidence recording the system (not a human) as the actor.
+        // audit evidence naming the actor the caller passes: the system for a public cancellation, the Staff
+        // member for a no-show.
         var mutationGroupId = Guid.NewGuid();
         foreach (var segment in segments)
         {

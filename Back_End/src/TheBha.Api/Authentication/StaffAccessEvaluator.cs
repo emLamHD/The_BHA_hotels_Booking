@@ -19,7 +19,10 @@ public enum StaffPermission
     BookingNotificationManage,
 
     /// <summary>BHA-CHECKOUT-001-PR10A.1 (ADR 0007 amendment): read the check-in state of a Reservation at the Property and record its check-in (PR10A.2). FrontDesk and Manager. Covers check-in only; no-show and cancellation by Staff are decided in their own work items.</summary>
-    ReservationCheckIn
+    ReservationCheckIn,
+
+    /// <summary>BHA-CHECKOUT-001-PR10B (ADR 0007 amendment): confirm that a guest did not arrive, which ends the booking's commitment and frees its rooms. Manager only, at a Property the Owner listed in <c>Booking:NoShow:PropertyIds</c>; FrontDesk keeps check-in and gets 403 here.</summary>
+    ReservationNoShow
 }
 
 /// <summary>
@@ -59,7 +62,8 @@ public static class StaffPermissions
             or StaffPermission.AssignmentCrossRoomType
             or StaffPermission.PromotionManage
             or StaffPermission.BookingNotificationManage
-            or StaffPermission.ReservationCheckIn,
+            or StaffPermission.ReservationCheckIn
+            or StaffPermission.ReservationNoShow,
         _ => false
     };
 
