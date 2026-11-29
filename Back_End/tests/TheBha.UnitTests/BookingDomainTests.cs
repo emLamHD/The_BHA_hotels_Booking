@@ -777,6 +777,106 @@ public sealed class BookingDomainTests
     public void The_check_in_window_is_half_open_on_the_property_clock(string localNow, CheckInWindow expected) =>
         Assert.Equal(expected, ReservationCheckInRules.Evaluate(CheckIn, CheckOut, new TimeOnly(14, 0), new TimeOnly(12, 0), DateTime.Parse(localNow)));
 
+    [Theory]
+    [InlineData("Asia/Ho_Chi_Minh", "2026-08-01T21:59:59", false, null)] // a second before 22:00 local
+    [InlineData("Asia/Ho_Chi_Minh", "2026-08-01T22:00:00", true, null)]
+    [InlineData("Asia/Ho_Chi_Minh", "2026-08-02T00:30:00", true, null)] // later is still due
+    [InlineData("Asia/Ho_Chi_Minh", "2026-08-02T00:59:59", false, "2026-08-02T01:00:00")] // an approved time past midnight
+    [InlineData("Asia/Ho_Chi_Minh", "2026-08-02T01:00:00", true, "2026-08-02T01:00:00")]
+    [InlineData("Asia/Ho_Chi_Minh", "2026-08-01T22:00:00", true, "2026-08-01T21:00:00")] // an earlier approval never shortens the cut-off
+    public void The_no_show_deadline_is_the_later_of_22_00_local_and_the_approved_time(string zone, string localNow, bool due, string? approvedLocal)
+    {
+        var tz = TimeZoneInfo.FindSystemTimeZoneById(zone);
+        DateTimeOffset? approved = approvedLocal is null ? null : new DateTimeOffset(DateTime.Parse(approvedLocal), tz.GetUtcOffset(DateTime.Parse(approvedLocal)));
+        var now = new DateTimeOffset(DateTime.Parse(localNow), tz.GetUtcOffset(DateTime.Parse(localNow)));
+
+        Assert.Equal(due, now >= ReservationNoShowRules.DeadlineUtc(CheckIn, tz, approved));
+    }
+
+    [Fact]
+    public void The_no_show_cut_off_is_22_00_on_the_wall_clock_of_its_own_date_across_DST_changes()
+    {
+        var newYork = TimeZoneInfo.FindSystemTimeZoneById("America/New_York");
+        Assert.Equal(DateTimeOffset.Parse("2026-07-02T02:00:00Z"), ReservationNoShowRules.DeadlineUtc(new DateOnly(2026, 7, 1), newYork, null)); // 22:00 EDT
+        Assert.Equal(DateTimeOffset.Parse("2026-01-02T03:00:00Z"), ReservationNoShowRules.DeadlineUtc(new DateOnly(2026, 1, 1), newYork, null)); // 22:00 EST
+        Assert.Equal(DateTimeOffset.Parse("2026-03-09T02:00:00Z"), ReservationNoShowRules.DeadlineUtc(new DateOnly(2026, 3, 8), newYork, null)); // spring-forward day: 22:00 EDT
+        Assert.Equal(DateTimeOffset.Parse("2026-11-02T03:00:00Z"), ReservationNoShowRules.DeadlineUtc(new DateOnly(2026, 11, 1), newYork, null)); // fall-back day: 22:00 EST
+    }
+
+    [Fact]
+    public void The_no_show_deadline_equal_to_the_approved_time_is_due_and_a_non_UTC_approval_is_compared_as_an_instant()
+    {
+        var tz = TimeZoneInfo.FindSystemTimeZoneById("Asia/Ho_Chi_Minh");
+        var standard = ReservationNoShowRules.DeadlineUtc(CheckIn, tz, null);
+        Assert.Equal(DateTimeOffset.Parse("2026-08-01T15:00:00Z"), standard); // 22:00 +07:00
+        Assert.Equal(standard, ReservationNoShowRules.DeadlineUtc(CheckIn, tz, standard)); // equal: the same instant
+        var later = new DateTimeOffset(2026, 8, 2, 8, 0, 0, TimeSpan.FromHours(7)); // 01:00Z the next day, given with an offset
+        Assert.Equal(DateTimeOffset.Parse("2026-08-02T01:00:00Z"), ReservationNoShowRules.DeadlineUtc(CheckIn, tz, later));
+        Assert.Equal(TimeSpan.Zero, ReservationNoShowRules.DeadlineUtc(CheckIn, tz, later).Offset);
+    }
+
+    [Fact]
+    public void Reservation_no_show_ends_the_commitment_with_a_fixed_public_reason_and_refuses_what_it_must()
+    {
+        var staff = Guid.NewGuid();
+        var deadline = CreatedAt.AddDays(8);
+        var reservation = CreateReservation();
+        var nights = reservation.Units.Select(unit => unit.Nights.Count).ToList();
+        var prices = reservation.Units.SelectMany(unit => unit.Nights.Select(night => night.UnitAmount)).ToList();
+
+        void RefusedAndUnchanged(Reservation target, Action act)
+        {
+            var units = target.Units.Select(unit => unit.CommitmentStatus).ToList();
+            var status = target.Status;
+            var cancelledAt = target.CancelledAtUtc;
+            Assert.Throws<DomainException>(act);
+            Assert.Equal(status, target.Status);
+            Assert.Equal(cancelledAt, target.CancelledAtUtc);
+            Assert.Equal(units, target.Units.Select(unit => unit.CommitmentStatus).ToList());
+            Assert.Null(target.NoShowAtUtc);
+            Assert.Null(target.NoShowByStaffId);
+            Assert.Null(target.NoShowReason);
+            Assert.Null(target.NoShowDeadlineUtc);
+        }
+
+        RefusedAndUnchanged(reservation, () => reservation.RecordNoShow(staff, "no answer", deadline.AddTicks(-1), deadline)); // not due
+        RefusedAndUnchanged(reservation, () => reservation.RecordNoShow(staff, "   ", deadline, deadline));
+        RefusedAndUnchanged(reservation, () => reservation.RecordNoShow(staff, new string('x', BookingFieldLimits.NoShowReason + 1), deadline, deadline));
+        RefusedAndUnchanged(reservation, () => reservation.RecordNoShow(Guid.Empty, "no answer", deadline, deadline));
+        RefusedAndUnchanged(reservation, () => reservation.RecordNoShow(staff, "no answer", deadline.ToOffset(TimeSpan.FromHours(7)), deadline)); // the time is not UTC
+        RefusedAndUnchanged(reservation, () => reservation.RecordNoShow(staff, "no answer", deadline, deadline.ToOffset(TimeSpan.FromHours(7)))); // the deadline is not UTC
+        RefusedAndUnchanged(reservation, () => reservation.RecordNoShow(staff, "no answer", CreatedAt.AddMinutes(-1), CreatedAt.AddMinutes(-2))); // before it was confirmed
+
+        reservation.RecordNoShow(staff, "  no answer  ", deadline.AddMinutes(5), deadline); // after the deadline is due too
+
+        Assert.Equal(ReservationStatus.Cancelled, reservation.Status);
+        Assert.Equal(deadline.AddMinutes(5), reservation.CancelledAtUtc);
+        Assert.Equal(Reservation.NoShowPublicReason, reservation.CancellationReason); // what a guest-facing contract can show
+        Assert.Equal("no answer", reservation.NoShowReason); // the Staff reason lives only here
+        Assert.DoesNotContain("no answer", reservation.CancellationReason);
+        Assert.Equal((staff, deadline.AddMinutes(5), deadline), (reservation.NoShowByStaffId, reservation.NoShowAtUtc, reservation.NoShowDeadlineUtc));
+        Assert.All(reservation.Units, unit => Assert.Equal(CommitmentStatus.Cancelled, unit.CommitmentStatus));
+        Assert.Equal(nights, reservation.Units.Select(unit => unit.Nights.Count).ToList()); // nights and prices are kept
+        Assert.Equal(prices, reservation.Units.SelectMany(unit => unit.Nights.Select(night => night.UnitAmount)).ToList());
+        Assert.Throws<DomainException>(() => reservation.RecordNoShow(staff, "again", deadline, deadline)); // a second one is the caller's replay
+
+        var exactly = CreateReservation();
+        exactly.RecordNoShow(staff, "no answer", deadline, deadline); // exactly at the deadline
+        Assert.Equal(deadline, exactly.NoShowAtUtc);
+
+        var checkedIn = CreateReservation();
+        checkedIn.RecordCheckIn(staff, deadline);
+        RefusedAndUnchanged(checkedIn, () => checkedIn.RecordNoShow(staff, "no answer", deadline, deadline));
+        Assert.NotNull(checkedIn.CheckedInAtUtc);
+
+        var cancelled = CreateReservation();
+        cancelled.Cancel("changed plans", CreatedAt.AddDays(1), new DateOnly(2026, 7, 1));
+        var cancelledReason = cancelled.CancellationReason;
+        Assert.Throws<DomainException>(() => cancelled.RecordNoShow(staff, "no answer", deadline, deadline));
+        Assert.Equal(cancelledReason, cancelled.CancellationReason);
+        Assert.Null(cancelled.NoShowAtUtc);
+    }
+
     private static Reservation CreateReservation(
         Guid? id = null,
         string? confirmationNumber = "bha-guest-0001",

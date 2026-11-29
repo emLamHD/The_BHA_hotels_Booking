@@ -1085,6 +1085,9 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                     b.Property<int>("Adults")
                         .HasColumnType("integer");
 
+                    b.Property<DateTimeOffset?>("ArrivalDeadlineExtendedUntilUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("CancellationReason")
                         .HasMaxLength(500)
                         .HasColumnType("character varying(500)");
@@ -1137,6 +1140,19 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("character(64)")
                         .IsFixedLength();
+
+                    b.Property<DateTimeOffset?>("NoShowAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("NoShowByStaffId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset?>("NoShowDeadlineUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("NoShowReason")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
 
                     b.Property<string>("Phone")
                         .IsRequired()
@@ -1193,6 +1209,8 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                             t.HasCheckConstraint("CK_Reservations_Hash", "\"GuestAccessTokenHash\" IS NULL OR \"GuestAccessTokenHash\" ~ '^[0-9a-f]{64}$'");
 
                             t.HasCheckConstraint("CK_Reservations_Ids", "\"Id\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"SourceHoldId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"PropertyId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND (\"CustomerAccountId\" IS NULL OR \"CustomerAccountId\" <> '00000000-0000-0000-0000-000000000000'::uuid)");
+
+                            t.HasCheckConstraint("CK_Reservations_NoShow", "(\"NoShowAtUtc\" IS NULL AND \"NoShowByStaffId\" IS NULL AND \"NoShowReason\" IS NULL AND \"NoShowDeadlineUtc\" IS NULL) OR (\"NoShowAtUtc\" IS NOT NULL AND \"NoShowByStaffId\" IS NOT NULL AND \"NoShowByStaffId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"NoShowReason\" IS NOT NULL AND btrim(\"NoShowReason\") <> '' AND \"NoShowDeadlineUtc\" IS NOT NULL AND \"NoShowAtUtc\" >= \"NoShowDeadlineUtc\" AND \"Status\" = 'Cancelled' AND \"CancelledAtUtc\" = \"NoShowAtUtc\" AND \"CheckedInAtUtc\" IS NULL)");
 
                             t.HasCheckConstraint("CK_Reservations_Occupancy", "\"Adults\" >= 1 AND \"Children\" >= 0");
 
