@@ -22,7 +22,10 @@ public enum StaffPermission
     ReservationCheckIn,
 
     /// <summary>BHA-CHECKOUT-001-PR10B (ADR 0007 amendment): confirm that a guest did not arrive, which ends the booking's commitment and frees its rooms. Manager only, at a Property the Owner listed in <c>Booking:NoShow:PropertyIds</c>; FrontDesk keeps check-in and gets 403 here.</summary>
-    ReservationNoShow
+    ReservationNoShow,
+
+    /// <summary>BHA-CHECKOUT-001-PR10C (ADR 0007 amendment): cancel a booking for the guest under the booking's own cutoff, with no override. Manager only, at a Property the Owner listed in <c>Booking:Cancellation:PropertyIds</c>; FrontDesk gets 403 here.</summary>
+    ReservationCancel
 }
 
 /// <summary>
@@ -63,7 +66,8 @@ public static class StaffPermissions
             or StaffPermission.PromotionManage
             or StaffPermission.BookingNotificationManage
             or StaffPermission.ReservationCheckIn
-            or StaffPermission.ReservationNoShow,
+            or StaffPermission.ReservationNoShow
+            or StaffPermission.ReservationCancel,
         _ => false
     };
 
