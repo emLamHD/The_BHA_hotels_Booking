@@ -82,10 +82,11 @@ internal sealed class ReservationStaffCancellationStore(
             .SingleAsync(item => item.Id == reservationId && item.PropertyId == propertyId, cancellationToken);
         var segments = await ReservationCommitmentRelease.LockAndLoadAssignmentsAsync(dbContext, reservation, cancellationToken);
 
-        // After every lock that can delay the write: the window is judged at this instant.
-        var now = ReservationManagementRules.TruncateToMicroseconds(timeProvider.GetUtcNow());
+        // After every lock and every read that can wait: the window is judged at this one instant, read with no I/O between it and the domain decision.
         var timeZoneId = await dbContext.Properties.AsNoTracking().Where(item => item.Id == propertyId).Select(item => item.TimeZone).SingleAsync(cancellationToken);
-        var propertyLocalDate = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(now, TimeZoneInfo.FindSystemTimeZoneById(timeZoneId)).DateTime);
+        var timeZone = TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
+        var now = ReservationManagementRules.TruncateToMicroseconds(timeProvider.GetUtcNow());
+        var propertyLocalDate = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(now, timeZone).DateTime);
 
         // The units the board shows: only a Committed unit leaves it with this cancellation.
         var removedUnits = reservation.Units.Where(unit => unit.CommitmentStatus == CommitmentStatus.Committed).OrderBy(unit => unit.Id).ToList();

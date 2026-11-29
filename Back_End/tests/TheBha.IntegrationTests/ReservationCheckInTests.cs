@@ -55,7 +55,7 @@ public sealed partial class ReservationCheckInTests(PostgreSqlWebApplicationFact
         }
     }
 
-    private async Task<Rig> StartAsync(AdminCalendarAccessMode mode = AdminCalendarAccessMode.Staff, bool cancellationPilot = false)
+    private async Task<Rig> StartAsync(AdminCalendarAccessMode mode = AdminCalendarAccessMode.Staff, bool cancellationPilot = false, Action<IServiceCollection>? services = null)
     {
         await SeedAsync();
         var settings = new List<(string Key, string Value)> { (AdminCalendarAccess.ModeKey, mode.ToString()), ("StaffAuthentication:LoginRateLimiting:PermitLimit", "10000"), (NoShowPilotKey, PropertyId.ToString()) };
@@ -64,7 +64,7 @@ public sealed partial class ReservationCheckInTests(PostgreSqlWebApplicationFact
             settings.Add((CancelPilotKey, PropertyId.ToString()));
         }
 
-        var host = ManageHost(SpyOnHints, [.. settings]);
+        var host = ManageHost(builder => { SpyOnHints(builder); if (services is not null) builder.ConfigureServices(services); }, [.. settings]);
         var other = new Property(Guid.NewGuid(), "Other Hotel", "other-hotel-pr10a2", null, "2 Street", "Hue", "Vietnam", "Asia/Ho_Chi_Minh", new TimeOnly(14, 0), new TimeOnly(12, 0), true, FixedUtc);
         await using (var context = Factory.CreateDbContext())
         {

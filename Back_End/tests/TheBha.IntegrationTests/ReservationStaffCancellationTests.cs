@@ -1,10 +1,13 @@
 using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using TheBha.Api;
@@ -50,6 +53,31 @@ public sealed partial class ReservationCheckInTests
         {
             sent.Enqueue((menuKey, propertyId));
             return inner.PublishAsync(menuKey, propertyId, cancellationToken);
+        }
+    }
+
+    /// <summary>Holds, once and only after it is armed, the Property time-zone lookup of a request that is inside its transaction, before PostgreSQL runs it: the one statement between the last lock and the domain decision.</summary>
+    private sealed class TimeZoneLookupGate : DbCommandInterceptor
+    {
+        private readonly TaskCompletionSource _reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private volatile bool _armed;
+        private int _tripped;
+
+        public Task Reached => _reached.Task;
+        public void Arm() => _armed = true;
+        public void Release() => _released.TrySetResult();
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (_armed && eventData.Context?.Database.CurrentTransaction is not null && command.CommandText.Contains("\"TimeZone\"", StringComparison.Ordinal) && command.CommandText.Contains("\"Properties\"", StringComparison.Ordinal)
+                && Interlocked.Exchange(ref _tripped, 1) == 0)
+            {
+                _reached.TrySetResult();
+                await _released.Task.WaitAsync(Limit, cancellationToken);
+            }
+
+            return result;
         }
     }
 
@@ -291,6 +319,40 @@ public sealed partial class ReservationCheckInTests
         Assert.Equal("Confirmed", await StatusAsync(id));
         Assert.Equal(0, await StaffCancelCountAsync());
         Assert.Equal(before, await WrittenStateAsync()); // no actor, audit, activity or demand change
+        Assert.Empty(_hints);
+    }
+
+    [Fact]
+    public async Task A_Staff_cancel_whose_time_zone_lookup_is_held_across_14_00_is_judged_at_the_clock_read_after_it()
+    {
+        var gate = new TimeZoneLookupGate();
+        using var rig = await StartAsync(cancellationPilot: true, services: services => services.AddScoped(_ => new TheBhaDbContext(
+            new DbContextOptionsBuilder<TheBhaDbContext>().UseNpgsql(Factory.ConnectionString).AddInterceptors(gate).Options)));
+        var (id, _) = await OpenBookingAsync(rig, false, "tz-1"); // Direct: the 14:00 snapshot and both rooms assigned (Effective)
+        Factory.Clock.UtcNow = Local(CheckIn, "13:59:59");
+        var manager = await Login(rig, Manager);
+        var version = await VersionAsync(rig, id, manager);
+        var before = await WrittenStateAsync();
+        _hints.Clear();
+        gate.Arm();
+
+        var cancel = StaffCancelAsync(rig.Staff, id, version, manager);
+        try
+        {
+            await gate.Reached.WaitAsync(Limit); // the request holds every lock and has not read the clock yet
+            Factory.Clock.UtcNow = Local(CheckIn, "14:00:00");
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        var response = await cancel.WaitAsync(Limit);
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode); // judged at 14:00, not at the 13:59:59 it started
+        Assert.Contains("cut-off", await response.Content.ReadAsStringAsync());
+        Assert.Equal("Confirmed", await StatusAsync(id));
+        Assert.Equal(before, await WrittenStateAsync()); // version, demand, assignments, audits and activity are as they were
+        Assert.Equal(2, await EffectiveSegmentsAsync());
         Assert.Empty(_hints);
     }
 
