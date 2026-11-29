@@ -1088,12 +1088,18 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                     b.Property<DateTimeOffset?>("ArrivalDeadlineExtendedUntilUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<DateTimeOffset?>("CancellationCutoffUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("CancellationReason")
                         .HasMaxLength(500)
                         .HasColumnType("character varying(500)");
 
                     b.Property<DateTimeOffset?>("CancelledAtUtc")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CancelledByStaffId")
+                        .HasColumnType("uuid");
 
                     b.Property<DateOnly>("CheckIn")
                         .HasColumnType("date");
@@ -1172,6 +1178,10 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                     b.Property<Guid?>("SourceHoldId")
                         .HasColumnType("uuid");
 
+                    b.Property<string>("StaffCancellationReason")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasMaxLength(20)
@@ -1198,6 +1208,8 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         {
                             t.HasCheckConstraint("CK_Reservations_Cancellation", "(\"Status\" = 'Confirmed' AND \"CancelledAtUtc\" IS NULL AND \"CancellationReason\" IS NULL) OR (\"Status\" = 'Cancelled' AND \"CancelledAtUtc\" IS NOT NULL AND \"CancelledAtUtc\" >= \"ConfirmedAtUtc\" AND \"CancellationReason\" IS NOT NULL AND btrim(\"CancellationReason\") <> '')");
 
+                            t.HasCheckConstraint("CK_Reservations_CancellationCutoff", "\"CancellationCutoffUtc\" IS NULL OR \"Source\" = 'Direct'");
+
                             t.HasCheckConstraint("CK_Reservations_CheckIn", "(\"CheckedInAtUtc\" IS NULL AND \"CheckedInByStaffId\" IS NULL) OR (\"CheckedInAtUtc\" IS NOT NULL AND \"CheckedInByStaffId\" IS NOT NULL AND \"CheckedInByStaffId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"Status\" = 'Confirmed')");
 
                             t.HasCheckConstraint("CK_Reservations_ConfirmationNumber", "\"ConfirmationNumber\" ~ '^[A-Z0-9-]+$'");
@@ -1217,6 +1229,8 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                             t.HasCheckConstraint("CK_Reservations_Ownership", "(\"CustomerAccountId\" IS NOT NULL AND \"GuestAccessTokenHash\" IS NULL) OR (\"CustomerAccountId\" IS NULL AND \"GuestAccessTokenHash\" IS NOT NULL)");
 
                             t.HasCheckConstraint("CK_Reservations_Source", "(\"Source\" = 'Hold' AND \"SourceHoldId\" IS NOT NULL) OR (\"Source\" = 'Direct' AND \"SourceHoldId\" IS NULL)");
+
+                            t.HasCheckConstraint("CK_Reservations_StaffCancellation", "(\"CancelledByStaffId\" IS NULL AND \"StaffCancellationReason\" IS NULL) OR (\"CancelledByStaffId\" IS NOT NULL AND \"CancelledByStaffId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"StaffCancellationReason\" IS NOT NULL AND btrim(\"StaffCancellationReason\") <> '' AND \"Status\" = 'Cancelled' AND \"CancelledAtUtc\" IS NOT NULL AND \"NoShowAtUtc\" IS NULL AND \"CheckedInAtUtc\" IS NULL)");
 
                             t.HasCheckConstraint("CK_Reservations_Status", "\"Status\" IN ('Confirmed', 'Cancelled')");
 

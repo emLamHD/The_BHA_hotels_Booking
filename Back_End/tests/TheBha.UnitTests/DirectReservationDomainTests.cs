@@ -121,6 +121,65 @@ public sealed class DirectReservationDomainTests
         Assert.False(hold.IsCoherentReservation(Direct(guestHash: GuestHash, units: [Unit(100m)])));
     }
 
+    private static readonly TimeZoneInfo Hcm = TimeZoneInfo.FindSystemTimeZoneById("Asia/Ho_Chi_Minh");
+    private static readonly DateTimeOffset Cutoff = DateTimeOffset.Parse("2026-08-01T07:00:00Z"); // 14:00 on the check-in date, +07:00
+
+    [Fact]
+    public void The_cancellation_cutoff_is_14_00_on_the_check_in_date_on_the_property_clock()
+    {
+        Assert.Equal(Cutoff, ReservationCancellationRules.CutoffUtc(CheckIn, Hcm));
+        Assert.Equal(DateTimeOffset.Parse("2026-08-01T18:00:00Z"), ReservationCancellationRules.CutoffUtc(CheckIn, TimeZoneInfo.FindSystemTimeZoneById("America/New_York"))); // 14:00 EDT
+        Assert.Equal(TimeSpan.Zero, ReservationCancellationRules.CutoffUtc(CheckIn, Hcm).Offset);
+    }
+
+    [Fact]
+    public void A_cancellation_cutoff_is_saved_once_only_for_a_Direct_reservation_and_only_as_UTC()
+    {
+        var direct = Direct(guestHash: GuestHash);
+        Assert.Null(direct.CancellationCutoffUtc);
+        Assert.Throws<DomainException>(() => direct.SnapshotCancellationCutoff(Cutoff.ToOffset(TimeSpan.FromHours(7))));
+        Assert.Null(direct.CancellationCutoffUtc);
+
+        direct.SnapshotCancellationCutoff(Cutoff);
+        Assert.Equal(Cutoff, direct.CancellationCutoffUtc);
+        Assert.Throws<DomainException>(() => direct.SnapshotCancellationCutoff(Cutoff.AddHours(1)));
+        Assert.Equal(Cutoff, direct.CancellationCutoffUtc);
+
+        var hold = new InventoryHold(
+            Guid.NewGuid(), PropertyId, RoomTypeId, 1, null, "Guest", "guest@example.com", "+84 900 000 000", CheckIn, CheckOut, 2, 0, "VND", Now,
+            new string('c', 64), new string('d', 64), GuestHash, Nights(100m));
+        Assert.Throws<DomainException>(() => hold.Confirm(Guid.NewGuid(), "BHA-HOLD-0003", Now).SnapshotCancellationCutoff(Cutoff));
+    }
+
+    [Fact]
+    public void A_snapshotted_reservation_is_cancellable_strictly_before_its_cutoff_even_on_the_check_in_day_and_an_unsnapshotted_one_is_not()
+    {
+        var snapshotted = Direct(guestHash: GuestHash);
+        snapshotted.SnapshotCancellationCutoff(Cutoff);
+        var plain = Direct(guestHash: GuestHash);
+
+        snapshotted.Cancel("changed plans", Cutoff.AddTicks(-1), CheckIn); // on the check-in day, a tick before 14:00: the cutoff replaces the date rule
+        Assert.Equal(ReservationStatus.Cancelled, snapshotted.Status);
+        Assert.Equal(Cutoff.AddTicks(-1), snapshotted.CancelledAtUtc);
+        Assert.Throws<DomainException>(() => plain.Cancel("changed plans", Cutoff.AddTicks(-1), CheckIn)); // the old rule: not on the check-in date
+        Assert.Equal(ReservationStatus.Confirmed, plain.Status);
+        plain.Cancel("changed plans", Cutoff.AddDays(-1), CheckIn.AddDays(-1)); // the evening before is still fine
+        Assert.Equal(ReservationStatus.Cancelled, plain.Status);
+
+        foreach (var at in new[] { Cutoff, Cutoff.AddTicks(1), Cutoff.AddDays(1) })
+        {
+            var late = Direct(guestHash: GuestHash);
+            late.SnapshotCancellationCutoff(Cutoff);
+            Assert.Throws<DomainException>(() => late.Cancel("changed plans", at, CheckIn.AddDays(-1))); // exactly at the cutoff and after: refused whatever the date says
+            Assert.Equal(ReservationStatus.Confirmed, late.Status);
+            Assert.All(late.Units, unit => Assert.Equal(CommitmentStatus.Committed, unit.CommitmentStatus));
+        }
+
+        var booked = Direct(guestHash: GuestHash); // booked after its own cutoff: the stored cutoff is already past
+        booked.SnapshotCancellationCutoff(Now.AddDays(-1));
+        Assert.Throws<DomainException>(() => booked.Cancel("changed plans", Now, CheckIn.AddDays(-5)));
+    }
+
     private static ReservationUnitPlan Unit(decimal nightly) => new(null, RoomTypeId, Nights(nightly));
 
     private static NightlyCommitmentSnapshot[] Nights(decimal unitAmount, decimal? list = null) =>

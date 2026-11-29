@@ -73,6 +73,15 @@ internal sealed class ReservationConfiguration : IEntityTypeConfiguration<Reserv
                 "\"NoShowByStaffId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND " +
                 "\"NoShowReason\" IS NOT NULL AND btrim(\"NoShowReason\") <> '' AND \"NoShowDeadlineUtc\" IS NOT NULL AND " +
                 "\"NoShowAtUtc\" >= \"NoShowDeadlineUtc\" AND \"Status\" = 'Cancelled' AND \"CancelledAtUtc\" = \"NoShowAtUtc\" AND \"CheckedInAtUtc\" IS NULL)");
+            // PR10C: a cancellation cutoff is only ever saved on a Direct Reservation (a Hold-sourced one keeps the check-in date rule); a booking has no cutoff or a cutoff that was already past when it was booked.
+            table.HasCheckConstraint("CK_Reservations_CancellationCutoff", "\"CancellationCutoffUtc\" IS NULL OR \"Source\" = 'Direct'");
+            // PR10C: a Staff cancellation is a Cancelled row whose actor and internal reason are set together; it is never a no-show or a check-in.
+            table.HasCheckConstraint(
+                "CK_Reservations_StaffCancellation",
+                "(\"CancelledByStaffId\" IS NULL AND \"StaffCancellationReason\" IS NULL) OR " +
+                "(\"CancelledByStaffId\" IS NOT NULL AND \"CancelledByStaffId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND " +
+                "\"StaffCancellationReason\" IS NOT NULL AND btrim(\"StaffCancellationReason\") <> '' AND \"Status\" = 'Cancelled' AND \"CancelledAtUtc\" IS NOT NULL AND " +
+                "\"NoShowAtUtc\" IS NULL AND \"CheckedInAtUtc\" IS NULL)");
         });
 
         builder.HasKey(reservation => reservation.Id);
@@ -117,6 +126,8 @@ internal sealed class ReservationConfiguration : IEntityTypeConfiguration<Reserv
         builder.Property(reservation => reservation.NoShowDeadlineUtc).HasColumnType("timestamp with time zone");
         builder.Property(reservation => reservation.ArrivalDeadlineExtendedUntilUtc).HasColumnType("timestamp with time zone");
         builder.Property(reservation => reservation.NoShowReason).HasMaxLength(BookingFieldLimits.NoShowReason);
+        builder.Property(reservation => reservation.CancellationCutoffUtc).HasColumnType("timestamp with time zone");
+        builder.Property(reservation => reservation.StaffCancellationReason).HasMaxLength(BookingFieldLimits.CancellationReason);
         builder.Property(reservation => reservation.GuestAccessTokenHash)
             .HasMaxLength(BookingFieldLimits.Sha256Hash)
             .IsFixedLength();

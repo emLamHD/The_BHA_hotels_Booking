@@ -177,6 +177,15 @@ public sealed class Reservation
 
     /// <summary>The latest arrival deadline a Staff member approved (PR12 writes it, PR10B only reads it); <c>null</c> = none, the standard cut-off applies.</summary>
     public DateTimeOffset? ArrivalDeadlineExtendedUntilUtc { get; private set; }
+
+    /// <summary>The instant from which this booking can no longer be cancelled (<see cref="ReservationCancellationRules"/>), saved when a Direct Reservation was confirmed at a Property in the cancellation pilot; <c>null</c> = no snapshot, the check-in date rule applies. Never recalculated.</summary>
+    public DateTimeOffset? CancellationCutoffUtc { get; private set; }
+
+    /// <summary>The Staff member who cancelled it for the guest (the audit actor); set exactly when <see cref="StaffCancellationReason"/> is. Schema only for now: nothing writes it until the Staff cancel (PR10C slice 2).</summary>
+    public Guid? CancelledByStaffId { get; private set; }
+
+    /// <summary>Why Staff cancelled it. Internal audit data: never published to a guest-facing contract.</summary>
+    public string? StaffCancellationReason { get; private set; }
     public IReadOnlyList<ReservationUnit> Units => _units.AsReadOnly();
 
     /// <summary>The promotion snapshot: copied from the source Hold, or (Direct) saved with the Reservation's own prices; <c>null</c> when no promotion applied.</summary>
@@ -316,6 +325,41 @@ public sealed class Reservation
         PromotionApplication = application;
     }
 
+    /// <summary>Saves the cancellation cutoff of a Direct Reservation, once, at creation (PR10C). <paramref name="cutoffUtc"/> comes from <see cref="ReservationCancellationRules"/>; it may already be past (booked after it).</summary>
+    public void SnapshotCancellationCutoff(DateTimeOffset cutoffUtc)
+    {
+        if (Source != ReservationSource.Direct)
+        {
+            throw new DomainException("Only a Direct Reservation carries a cancellation cutoff.");
+        }
+
+        if (CancellationCutoffUtc is not null)
+        {
+            throw new DomainException("The cancellation cutoff is already saved.");
+        }
+
+        CancellationCutoffUtc = BookingGuard.RequireUtc(cutoffUtc, nameof(cutoffUtc));
+    }
+
+    private void RequireWithinCancellationWindow(DateTimeOffset utcNow, DateOnly propertyLocalDate)
+    {
+        if (CancellationCutoffUtc is { } cutoff)
+        {
+            if (utcNow >= cutoff)
+            {
+                throw new DomainException("The cancellation cut-off of this Reservation has passed.");
+            }
+
+            return;
+        }
+
+        if (propertyLocalDate >= CheckIn)
+        {
+            throw new DomainException(
+                "The Reservation cannot be cancelled on or after the Property-local check-in date.");
+        }
+    }
+
     /// <summary>
     /// Transitions this Reservation from <see cref="ReservationStatus.Confirmed"/> to
     /// <see cref="ReservationStatus.Cancelled"/>, enforced strictly before the Property-local
@@ -327,7 +371,9 @@ public sealed class Reservation
     /// no-op that preserves the original <see cref="CancelledAtUtc"/> and
     /// <see cref="CancellationReason"/> even if called again at or after the check-in cutoff.
     /// <paramref name="utcNow"/> and <paramref name="propertyLocalDate"/> must be
-    /// server-derived; this method never accepts client time.
+    /// server-derived; this method never accepts client time. PR10C: a Reservation that carries a
+    /// <see cref="CancellationCutoffUtc"/> is cancellable strictly before that instant INSTEAD of by the
+    /// check-in date rule (it can be cancelled on its check-in day until the cutoff).
     /// </summary>
     public void Cancel(string reason, DateTimeOffset utcNow, DateOnly propertyLocalDate)
     {
@@ -352,11 +398,7 @@ public sealed class Reservation
             throw new DomainException("cancelledAtUtc cannot be earlier than confirmedAtUtc.");
         }
 
-        if (propertyLocalDate >= CheckIn)
-        {
-            throw new DomainException(
-                "The Reservation cannot be cancelled on or after the Property-local check-in date.");
-        }
+        RequireWithinCancellationWindow(utcNow, propertyLocalDate);
 
         var normalizedReason = DomainGuard.Required(
             reason,
