@@ -53,6 +53,8 @@ const navItems: NavItem[] = [
     subItems: [{ name: "Ecommerce", path: "/", pro: false }],
   },
   { icon: <CalenderIcon />, ...menuEntry("calendar") },
+  // BHA-CHECKOUT-001-PR11C: today's and yesterday's expected arrivals (read only). Not a badge menu; a link is not authorization, the page asks the server (FrontDesk or Manager of the Property, and the pilot).
+  { icon: <ListIcon />, name: "Khách đến", path: "/arrivals", staffOnly: true },
   // BHA-ADMIN-BADGE-001-PR05: the activity history is for any Staff, with or without a number; the page asks the server for every scope it shows.
   { icon: <TimeIcon />, name: "Lịch sử hoạt động", path: "/activity", staffOnly: true },
   {

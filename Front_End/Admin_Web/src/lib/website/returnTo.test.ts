@@ -83,7 +83,7 @@ describe("the activity history (BHA-ADMIN-BADGE-001-PR05-C2)", () => {
     expect(resolveReturnTo(["/activity", "https://evil.example"])).toBe(DEFAULT_RETURN_TO);
   });
   it("leaves the pages that were already allowed exactly as they were", () => {
-    for (const page of ["/calendar", "/products", "/promotions", "/booking-notifications", ...WEBSITE_PAGES]) expect(resolveReturnTo(page)).toBe(page);
+    for (const page of ["/calendar", "/products", "/promotions", "/booking-notifications", "/arrivals", ...WEBSITE_PAGES]) expect(resolveReturnTo(page)).toBe(page);
     expect(resolveReturnTo("/profile")).toBe(DEFAULT_RETURN_TO);
   });
 });
@@ -95,5 +95,27 @@ describe("the Newsletter page (BHA-NEWSLETTER-001-C2)", () => {
       expect(resolveReturnTo(other)).toBe(DEFAULT_RETURN_TO);
       expect(signInUrlFor(other)).toBe("/signin");
     }
+  });
+});
+
+describe("the Arrivals page (BHA-CHECKOUT-001-PR11C, OC-approved)", () => {
+  it("is a sign-in destination, matched exactly, and the sign-in link carries it", () => {
+    expect(resolveReturnTo("/arrivals")).toBe("/arrivals");
+    expect(signInUrlFor("/arrivals")).toBe("/signin?returnTo=%2Farrivals");
+  });
+  it("only that exact path: no query, fragment, trailing slash, case, sub-path, encoded or off-site variant, so no Property or guest data rides through it", () => {
+    for (const other of ["/arrivals/", "/arrivals?propertyId=p-1", "/arrivals?x=1", "/arrivals#top", "/Arrivals", "/arrivals/today", "/arrivals/../signup", "%2Farrivals", "%252Farrivals", "/arrivals%2F", "//arrivals", "https://evil.example/arrivals", "https://evil.example", "javascript:alert(1)"]) {
+      expect(resolveReturnTo(other)).toBe(DEFAULT_RETURN_TO);
+      expect(signInUrlFor(other)).toBe("/signin");
+    }
+    expect(resolveReturnTo(["/arrivals", "https://evil.example"])).toBe(DEFAULT_RETURN_TO);
+    expect(resolveReturnTo(null)).toBe(DEFAULT_RETURN_TO);
+    expect(resolveReturnTo(undefined)).toBe(DEFAULT_RETURN_TO);
+  });
+  it("leaves the default and every other destination exactly as before", () => {
+    expect(DEFAULT_RETURN_TO).toBe("/calendar");
+    expect(signInUrlFor("/calendar")).toBe("/signin");
+    expect(signInUrlFor("/booking-notifications")).toBe("/signin?returnTo=%2Fbooking-notifications");
+    expect(resolveReturnTo("/profile")).toBe(DEFAULT_RETURN_TO);
   });
 });
