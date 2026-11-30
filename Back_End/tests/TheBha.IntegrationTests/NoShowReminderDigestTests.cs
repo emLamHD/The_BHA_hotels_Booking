@@ -755,6 +755,40 @@ public sealed class NoShowReminderDigestTests(PostgreSqlWebApplicationFactory fa
     }
 
     [Fact]
+    public async Task Many_bookings_due_together_across_several_pages_are_still_one_digest_and_one_mail_per_recipient_with_the_whole_count()
+    {
+        var (host, stub, template) = await DueAsync("many-1"); // one real booking and its source, created at 15:00
+        using var _ = host;
+        await ExecuteAsync(
+            $"""
+            INSERT INTO "Reservations"
+            SELECT (jsonb_populate_record(NULL::"Reservations", to_jsonb(t) || jsonb_build_object('Id', gen_random_uuid(), 'ConfirmationNumber', 'BHAMANY' || lpad(g::text, 6, '0'), 'GuestAccessTokenHash', md5(random()::text) || md5(random()::text)))).*
+            FROM "Reservations" t, generate_series(1, 101) g WHERE t."Id" = '{template}'
+            """);
+        var clones = (await ScalarAsync<string>("""SELECT string_agg("Id"::text, ',') AS "Value" FROM "Reservations" WHERE "ConfirmationNumber" LIKE 'BHAMANY%'""")).Split(',').Select(Guid.Parse).ToArray();
+        Assert.Equal(101, clones.Length);
+        foreach (var clone in clones) await InsertSourceAsync(clone, Standard); // each a valid source with its own derived id, older than the first
+        Factory.Clock.UtcNow = Closed;
+
+        var result = await CollectAsync(host); // 102 candidates: two pages of 100 and 2
+
+        Assert.Equal((1, 102, 0, 102), (result.Digests, result.Gathered, result.Malformed, result.Sources));
+        Assert.Equal(1, await EventsAsync(DigestType));
+        Assert.Equal(102, await CountAsync("NoShowReminderDigestMembers"));
+        Assert.Equal(102, await ScalarAsync<long>($"""SELECT count(DISTINCT "ReservationId") AS "Value" FROM "NoShowReminderDigestMembers" WHERE "DigestEventId" = '{DigestId(Standard)}'"""));
+        Assert.Equal(0, await ScalarAsync<long>($"""SELECT count(*) AS "Value" FROM "EmailOutboxEvents" WHERE "EventType" = '{SourceType}' AND "Status" = 'Pending'"""));
+        Factory.Clock.UtcNow = Closed.AddMinutes(1);
+        Assert.Equal((0, 1), ((await CollectAsync(host)).Digests, 1)); // a second pass inside the slot adds nothing
+        Assert.Equal(1, await EventsAsync(DigestType));
+
+        await RunAsync(host); // the handler and the guard re-check all 102 members
+
+        Assert.Equal(2, stub.CallList.Count); // ONE digest: one mail per recipient, not 102
+        Assert.All(stub.CallList, call => Assert.Contains("Có 102 đơn", Text(call)));
+        Assert.Equal(2, (await DeliveryRowsAsync()).Length);
+    }
+
+    [Fact]
     public async Task Two_properties_are_independent_each_gets_its_own_digest_and_only_its_own_recipients()
     {
         await SeedAsync();
@@ -1676,7 +1710,7 @@ public sealed class NoShowReminderDigestTests(PostgreSqlWebApplicationFactory fa
     public async Task A_collector_held_after_its_source_update_a_producer_rescan_a_second_collector_and_a_dispatcher_all_finish_with_no_lock_cycle()
     {
         var probe = new Probe();
-        var (collectorHost, stub, _) = await DueAsync("lock-order", probe: probe);
+        var (collectorHost, stub, bookingId) = await DueAsync("lock-order", probe: probe);
         using var _1 = collectorHost;
         using var producerHost = Stack(stub);
         using var secondCollector = Stack(stub);
@@ -1709,6 +1743,9 @@ public sealed class NoShowReminderDigestTests(PostgreSqlWebApplicationFactory fa
 
         // The producer waits for the collector's transaction (never the other way round), the second collector waits for the collector lock, the dispatcher waits for nothing, and nobody waits on a booking lock.
         Assert.Equal("advisory:collector-lock,transactionid:producer-enqueue", waiting);
+        Assert.Equal(1, await AdvisoryAsync(BookingAdvisoryLockKeys.ForNoShowReminderDigest(PropertyId), granted: false)); // exactly one waits for the collector lock (the second collector)...
+        Assert.Equal(0, await AdvisoryAsync(BookingAdvisoryLockKeys.ForReservationTransition(bookingId), granted: false)); // ...and nobody waits on the booking's transition lock (the producer holds it)
+        Assert.Equal(1, await AdvisoryAsync(BookingAdvisoryLockKeys.ForReservationTransition(bookingId), granted: true));
         Assert.False(collecting.IsCompleted);
         release.SetResult();
         var results = await Task.WhenAll(collecting, second).WaitAsync(TimeSpan.FromSeconds(60)); // a lock cycle would hang or be killed by PostgreSQL (40P01 would fault a task)
