@@ -25,7 +25,10 @@ public enum StaffPermission
     ReservationNoShow,
 
     /// <summary>BHA-CHECKOUT-001-PR10C (ADR 0007 amendment): cancel a booking for the guest under the booking's own cutoff, with no override. Manager only, at a Property the Owner listed in <c>Booking:Cancellation:PropertyIds</c>; FrontDesk gets 403 here.</summary>
-    ReservationCancel
+    ReservationCancel,
+
+    /// <summary>BHA-CHECKOUT-001-PR11B (ADR 0007 amendment): read the Arrivals list of the Property (confirmed bookings due today or yesterday, not yet checked in). Read only. FrontDesk and Manager, at a Property the Owner listed in <c>Booking:Arrivals:PropertyIds</c>.</summary>
+    ReservationArrivalsRead
 }
 
 /// <summary>
@@ -58,7 +61,8 @@ public static class StaffPermissions
         StaffRole.FrontDesk => permission is StaffPermission.BoardRead
             or StaffPermission.AssignmentWrite
             or StaffPermission.BlockWrite
-            or StaffPermission.ReservationCheckIn,
+            or StaffPermission.ReservationCheckIn
+            or StaffPermission.ReservationArrivalsRead,
         StaffRole.Manager => permission is StaffPermission.BoardRead
             or StaffPermission.AssignmentWrite
             or StaffPermission.BlockWrite
@@ -67,7 +71,8 @@ public static class StaffPermissions
             or StaffPermission.BookingNotificationManage
             or StaffPermission.ReservationCheckIn
             or StaffPermission.ReservationNoShow
-            or StaffPermission.ReservationCancel,
+            or StaffPermission.ReservationCancel
+            or StaffPermission.ReservationArrivalsRead,
         _ => false
     };
 
