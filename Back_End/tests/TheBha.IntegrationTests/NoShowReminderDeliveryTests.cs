@@ -510,6 +510,7 @@ public sealed class NoShowReminderDeliveryTests(PostgreSqlWebApplicationFactory 
     [InlineData("window-closed")]
     [InlineData("property-inactive")]
     [InlineData("cancelled")]
+    [InlineData("time-zone-unavailable")]
     public async Task A_valid_event_that_is_no_longer_true_completes_with_no_mail(string change)
     {
         await SeedAsync();
@@ -530,6 +531,7 @@ public sealed class NoShowReminderDeliveryTests(PostgreSqlWebApplicationFactory 
             case "checked-in": await CheckInAsync(reservation); break;
             case "extended-later": await SetExtensionAsync(reservation, Local(CheckIn.AddDays(1), "01:30")); break; // the deadline in force is no longer the event's
             case "property-inactive": await ExecuteAsync($"""UPDATE "Properties" SET "IsActive" = false WHERE "Id" = '{PropertyId}'"""); break;
+            case "time-zone-unavailable": await ExecuteAsync($"""UPDATE "Properties" SET "TimeZone" = 'Not/AZone' WHERE "Id" = '{PropertyId}'"""); break; // no zone is guessed: the event closes with a code
         }
 
         await RunAsync(host);
@@ -589,6 +591,7 @@ public sealed class NoShowReminderDeliveryTests(PostgreSqlWebApplicationFactory 
     [InlineData("deadline-format")]
     [InlineData("event-id-mismatch")]
     [InlineData("unknown-reservation")]
+    [InlineData("other-property")]
     public async Task An_event_that_is_not_the_contract_is_refused_with_a_safe_code_and_nothing_is_queued_or_sent(string defect)
     {
         await SeedAsync();
@@ -598,6 +601,7 @@ public sealed class NoShowReminderDeliveryTests(PostgreSqlWebApplicationFactory 
         var reservation = await BookAsync(host, "bad-" + defect);
         var good = new Dictionary<string, object> { ["reservationId"] = reservation.ToString("D"), ["deadlineUtc"] = BookingEmailEvents.DeadlineText(Standard) };
         var eventId = BookingEmailEvents.NoShowReviewDueEventId(PropertyId, reservation, Standard);
+        var eventProperty = PropertyId;
         var code = "payload-invalid";
         switch (defect)
         {
@@ -608,6 +612,12 @@ public sealed class NoShowReminderDeliveryTests(PostgreSqlWebApplicationFactory 
             case "uppercase-guid": good["reservationId"] = reservation.ToString("D").ToUpperInvariant(); break;
             case "deadline-format": good["deadlineUtc"] = "2026-07-26T15:00:00Z"; break;
             case "event-id-mismatch": eventId = Guid.NewGuid(); code = "event-id-mismatch"; break;
+            case "other-property": // a well-formed event, but filed under another Property: the booking is looked up by BOTH ids, so it is not found there
+                await AddOtherPropertyAsync();
+                eventProperty = OtherPropertyId;
+                eventId = BookingEmailEvents.NoShowReviewDueEventId(OtherPropertyId, reservation, Standard);
+                code = "reservation-not-found";
+                break;
             case "unknown-reservation":
                 var stranger = Guid.NewGuid();
                 good["reservationId"] = stranger.ToString("D");
@@ -616,7 +626,7 @@ public sealed class NoShowReminderDeliveryTests(PostgreSqlWebApplicationFactory 
                 break;
         }
 
-        await InsertEventAsync(eventId, JsonSerializer.Serialize(good));
+        await InsertEventAsync(eventId, JsonSerializer.Serialize(good), eventProperty);
         Factory.Clock.UtcNow = Standard;
 
         await RunAsync(host);
@@ -645,7 +655,9 @@ public sealed class NoShowReminderDeliveryTests(PostgreSqlWebApplicationFactory 
         await RunAsync(host);
 
         Assert.Empty(stub.CallList);
-        Assert.All(await RowsAsync(), row => Assert.Equal((EmailOutboxDelivery.StatusFailed, "reservation-checked-in", 1), row));
+        var rows = await RowsAsync();
+        Assert.Equal(2, rows.Length); // fan-out did happen, then the guard stopped both
+        Assert.All(rows, row => Assert.Equal((EmailOutboxDelivery.StatusFailed, "reservation-checked-in", 1), row));
         Assert.Null(hook.Before); // the change really happened inside this run
     }
 
@@ -659,7 +671,10 @@ public sealed class NoShowReminderDeliveryTests(PostgreSqlWebApplicationFactory 
         await RunAsync(host);
 
         Assert.Empty(stub.CallList);
-        Assert.All(await RowsAsync(), row => Assert.Equal((EmailOutboxDelivery.StatusFailed, "deadline-changed", 1), row));
+        var rows = await RowsAsync();
+        Assert.Equal(2, rows.Length);
+        Assert.All(rows, row => Assert.Equal((EmailOutboxDelivery.StatusFailed, "deadline-changed", 1), row));
+        Assert.Null(hook.Before);
     }
 
     [Theory]
@@ -775,7 +790,9 @@ public sealed class NoShowReminderDeliveryTests(PostgreSqlWebApplicationFactory 
         await RunAsync(host);
 
         Assert.Empty(stub.CallList);
-        Assert.All(await RowsAsync(), row => Assert.Equal((EmailOutboxDelivery.StatusFailed, "window-closed", 1), row));
+        var rows = await RowsAsync();
+        Assert.Equal(2, rows.Length);
+        Assert.All(rows, row => Assert.Equal((EmailOutboxDelivery.StatusFailed, "window-closed", 1), row));
         Assert.Null(hook.Before);
     }
 
@@ -789,7 +806,25 @@ public sealed class NoShowReminderDeliveryTests(PostgreSqlWebApplicationFactory 
         await RunAsync(host);
 
         Assert.Empty(stub.CallList);
-        Assert.All(await RowsAsync(), row => Assert.Equal((EmailOutboxDelivery.StatusFailed, "window-closed", 1), row));
+        var rows = await RowsAsync();
+        Assert.Equal(2, rows.Length);
+        Assert.All(rows, row => Assert.Equal((EmailOutboxDelivery.StatusFailed, "window-closed", 1), row));
+    }
+
+    [Fact]
+    public async Task A_property_whose_time_zone_becomes_unknown_after_fan_out_stops_every_delivery_and_no_zone_is_guessed()
+    {
+        var (host, stub, _, hook) = await HookedAsync("g-zone");
+        using var _ = host;
+        hook.Before = () => ExecuteAsync($"""UPDATE "Properties" SET "TimeZone" = 'Not/AZone' WHERE "Id" = '{PropertyId}'""");
+
+        await RunAsync(host);
+
+        Assert.Empty(stub.CallList);
+        var rows = await RowsAsync();
+        Assert.Equal(2, rows.Length);
+        Assert.All(rows, row => Assert.Equal((EmailOutboxDelivery.StatusFailed, "time-zone-unavailable", 1), row));
+        Assert.Null(hook.Before);
     }
 
     [Fact]
