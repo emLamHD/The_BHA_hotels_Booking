@@ -790,7 +790,37 @@ public sealed class BookingDomainTests
         DateTimeOffset? approved = approvedLocal is null ? null : new DateTimeOffset(DateTime.Parse(approvedLocal), tz.GetUtcOffset(DateTime.Parse(approvedLocal)));
         var now = new DateTimeOffset(DateTime.Parse(localNow), tz.GetUtcOffset(DateTime.Parse(localNow)));
 
-        Assert.Equal(due, now >= ReservationNoShowRules.DeadlineUtc(CheckIn, tz, approved));
+        Assert.Equal(due, ReservationNoShowRules.IsDue(now, ReservationNoShowRules.DeadlineUtc(CheckIn, tz, approved)));
+    }
+
+    [Fact]
+    public void The_no_show_due_check_is_false_before_true_at_and_after_the_deadline_and_compares_instants()
+    {
+        var deadline = DateTimeOffset.Parse("2026-08-01T15:00:00Z");
+        Assert.False(ReservationNoShowRules.IsDue(deadline.AddTicks(-1), deadline));
+        Assert.True(ReservationNoShowRules.IsDue(deadline, deadline));
+        Assert.True(ReservationNoShowRules.IsDue(deadline.AddTicks(1), deadline));
+        Assert.True(ReservationNoShowRules.IsDue(deadline.ToOffset(TimeSpan.FromHours(7)), deadline)); // the same instant in another offset
+    }
+
+    [Theory]
+    [InlineData("2026-08-01T21:59:59", false)] // no extension: before 22:00 local
+    [InlineData("2026-08-01T22:00:00", true)]
+    public void The_no_show_due_check_without_an_extension_uses_22_00_local(string localNow, bool due) => AssertDue(localNow, null, due);
+
+    [Theory]
+    [InlineData("2026-08-01T22:30:00", "2026-08-01T21:00:00", true)] // an earlier extension never shortens 22:00
+    [InlineData("2026-08-01T21:59:59", "2026-08-01T21:00:00", false)]
+    [InlineData("2026-08-02T00:59:59", "2026-08-02T01:00:00", false)] // a later extension past midnight is honoured
+    [InlineData("2026-08-02T01:00:00", "2026-08-02T01:00:00", true)]
+    public void The_no_show_due_check_with_an_extension_uses_the_later_of_the_two(string localNow, string approvedLocal, bool due) => AssertDue(localNow, approvedLocal, due);
+
+    private static void AssertDue(string localNow, string? approvedLocal, bool due)
+    {
+        var tz = TimeZoneInfo.FindSystemTimeZoneById("Asia/Ho_Chi_Minh");
+        DateTimeOffset At(string local) => new(DateTime.Parse(local), tz.GetUtcOffset(DateTime.Parse(local)));
+        var deadline = ReservationNoShowRules.DeadlineUtc(CheckIn, tz, approvedLocal is null ? null : At(approvedLocal));
+        Assert.Equal(due, ReservationNoShowRules.IsDue(At(localNow), deadline));
     }
 
     [Fact]

@@ -18,4 +18,7 @@ public static class ReservationNoShowRules
         var standard = new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(checkIn.ToDateTime(DefaultCutoff), timeZone), TimeSpan.Zero);
         return approvedUntilUtc is { } approved && approved.ToUniversalTime() > standard ? approved.ToUniversalTime() : standard;
     }
+
+    /// <summary>BHA-CHECKOUT-001-PR11A: whether <paramref name="deadlineUtc"/> (from <see cref="DeadlineUtc"/>) has been reached: <c>false</c> before it, <c>true</c> at it and after. Time only; the caller keeps every other guard.</summary>
+    public static bool IsDue(DateTimeOffset nowUtc, DateTimeOffset deadlineUtc) => nowUtc >= deadlineUtc;
 }

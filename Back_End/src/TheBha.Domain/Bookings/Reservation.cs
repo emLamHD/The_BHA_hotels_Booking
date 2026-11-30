@@ -302,7 +302,7 @@ public sealed class Reservation
         }
 
         var deadline = BookingGuard.RequireUtc(deadlineUtc, nameof(deadlineUtc));
-        if (at < deadline)
+        if (!ReservationNoShowRules.IsDue(at, deadline))
         {
             throw new DomainException("The no-show deadline has not been reached.");
         }

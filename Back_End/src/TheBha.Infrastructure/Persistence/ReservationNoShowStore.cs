@@ -77,7 +77,7 @@ internal sealed class ReservationNoShowStore(
         var timeZoneId = await dbContext.Properties.AsNoTracking().Where(item => item.Id == propertyId).Select(item => item.TimeZone).SingleAsync(cancellationToken);
         var now = ReservationManagementRules.TruncateToMicroseconds(timeProvider.GetUtcNow());
         var deadline = ReservationNoShowRules.DeadlineUtc(row.CheckIn, TimeZoneInfo.FindSystemTimeZoneById(timeZoneId), row.ArrivalDeadlineExtendedUntilUtc);
-        if (now < deadline)
+        if (!ReservationNoShowRules.IsDue(now, deadline))
         {
             await transaction.RollbackAsync(cancellationToken);
             return ReservationNoShowResult.Conflict("A no-show cannot be confirmed before its deadline.");
