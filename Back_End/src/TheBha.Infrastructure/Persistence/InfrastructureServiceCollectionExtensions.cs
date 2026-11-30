@@ -82,7 +82,8 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddScoped<IReservationArrivalsQuery, ReservationArrivalsQuery>();
         // BHA-CHECKOUT-001-PR11D: the no-show review reminder PRODUCER (queues an internal outbox event only). Off by default (Booking:NoShowReminders:WorkerEnabled=false, PropertyIds empty); needs the Arrivals AND no-show pilots too.
         // Not ready to switch on before PR11E (handler, template, recipients, pre-send guards).
-        services.AddSingleton((configuration.GetSection(NoShowReminderOptions.SectionName).Get<NoShowReminderOptions>() ?? new NoShowReminderOptions()).Build());
+        var noShowReminders = (configuration.GetSection(NoShowReminderOptions.SectionName).Get<NoShowReminderOptions>() ?? new NoShowReminderOptions()).Build(); // throws at start-up on a bad list or origin, never printing the value
+        services.AddSingleton(noShowReminders);
         services.AddScoped<INoShowReminderScan, TheBha.Infrastructure.Persistence.Notifications.NoShowReminderScan>();
         services.AddHostedService<TheBha.Infrastructure.Persistence.Notifications.NoShowReminderWorker>();
         services.AddScoped<IReservationCancellation, ReservationCancellation>();
@@ -159,6 +160,15 @@ public static class InfrastructureServiceCollectionExtensions
             services.AddSingleton<TheBha.Application.Notifications.IEmailTemplate, TheBha.Application.Notifications.BookingAccountEmailTemplate>();
             services.AddSingleton<TheBha.Application.Notifications.IEmailTemplate, TheBha.Application.Notifications.BookingStaffEmailTemplate>();
             services.AddScoped<TheBha.Application.Notifications.IEmailOutboxEventHandler, TheBha.Infrastructure.Persistence.Notifications.BookingConfirmationEmailHandler>();
+        }
+        // BHA-CHECKOUT-001-PR11E: the reminder MAIL. The pre-send guard is always registered, so a delivery fanned out earlier is still judged (and stopped when delivery is off) even though the handler is absent. The handler and the template
+        // exist only when delivery is on (its Admin_Web origin was validated above) AND the outbox provider is configured: otherwise ReservationNoShowReviewDue has no handler, stays Pending, spends no attempt and creates no delivery.
+        // Dispatch itself is still the outbox's own switches; WorkerEnabled above only drives the producer.
+        services.AddScoped<TheBha.Application.Notifications.IEmailDeliveryPreSendGuard, TheBha.Infrastructure.Persistence.Notifications.NoShowReviewStillDueGuard>();
+        if (noShowReminders.DeliveryEnabled && emailOutbox.Resend.IsConfigured)
+        {
+            services.AddSingleton<TheBha.Application.Notifications.IEmailTemplate, TheBha.Application.Notifications.NoShowReviewEmailTemplate>();
+            services.AddScoped<TheBha.Application.Notifications.IEmailOutboxEventHandler, TheBha.Infrastructure.Persistence.Notifications.NoShowReviewEmailHandler>();
         }
         services.AddScoped<DevelopmentDataSeeder>();
         services.AddScoped<TheBha.Infrastructure.Persistence.Demo.RiversideDemoSeeder>();
