@@ -47,6 +47,35 @@ public static class BookingEmailEvents
         propertyId,
         JsonSerializer.Serialize(new Dictionary<string, string> { ["reservationId"] = reservationId.ToString("D"), ["deadlineUtc"] = DeadlineText(deadlineUtc) }));
 
+    /// <summary>
+    /// BHA-CHECKOUT-001-PR11F: <b>ReservationNoShowReviewDigest</b>, schema version 1: ONE e-mail event per Property per 5-minute UTC slot that gathers the due <see cref="ReservationNoShowReviewDue"/> events of that slot. The envelope
+    /// carries the PropertyId; the payload is only <c>{"slotStartUtc":"yyyy-MM-ddTHH:mm:ss.ffffffZ"}</c> (the start of the slot that was closed, on a 5-minute boundary). The EventId is derived from (digest event type, PropertyId,
+    /// slotStartUtc as written), so one Property and slot are one primary key: a second collector, a restart or a retry can never make a second digest. The source events keep their own id and payload (PR11D); which of them a digest
+    /// gathered is the <c>NoShowReminderDigestMembers</c> table, never the payload.
+    /// </summary>
+    public const string ReservationNoShowReviewDigest = "ReservationNoShowReviewDigest";
+    public const int ReservationNoShowReviewDigestSchemaVersion = 1;
+
+    /// <summary>The length of one digest slot (UTC).</summary>
+    public static readonly TimeSpan DigestSlot = TimeSpan.FromMinutes(5);
+
+    /// <summary>The start of the 5-minute UTC slot that contains <paramref name="instantUtc"/>.</summary>
+    public static DateTimeOffset SlotStart(DateTimeOffset instantUtc)
+    {
+        var ticks = instantUtc.UtcTicks;
+        return new DateTimeOffset(ticks - ticks % DigestSlot.Ticks, TimeSpan.Zero);
+    }
+
+    public static Guid NoShowReviewDigestEventId(Guid propertyId, DateTimeOffset slotStartUtc) =>
+        EventId(ReservationNoShowReviewDigest, $"{propertyId:D}:{DeadlineText(slotStartUtc)}");
+
+    public static EmailOutboxEventRequest NoShowReviewDigestEvent(Guid propertyId, DateTimeOffset slotStartUtc) => new(
+        NoShowReviewDigestEventId(propertyId, slotStartUtc),
+        ReservationNoShowReviewDigest,
+        ReservationNoShowReviewDigestSchemaVersion,
+        propertyId,
+        JsonSerializer.Serialize(new Dictionary<string, string> { ["slotStartUtc"] = DeadlineText(slotStartUtc) }));
+
     public static Guid EventId(string eventType, Guid reservationId) => EventId(eventType, reservationId.ToString("D"));
 
     private static Guid EventId(string eventType, string subject)
