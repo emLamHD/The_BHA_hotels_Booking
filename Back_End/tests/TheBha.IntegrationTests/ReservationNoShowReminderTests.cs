@@ -264,15 +264,20 @@ public sealed partial class ReservationCheckInTests
         Assert.Equal(stored, await EventsAsync()); // the same id, the same payload, still one row
     }
 
-    [Fact]
-    public async Task Two_producers_racing_for_the_same_booking_queue_exactly_one_event_and_the_other_sees_it_as_already_queued()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Two_producers_racing_for_the_same_booking_queue_exactly_one_event_and_the_other_sees_it_as_already_queued(bool hold)
     {
         using var rig = await StartAsync();
-        var (id, _) = await BookingAsync(rig, false, "rem-race");
+        var (id, _) = await BookingAsync(rig, hold, "rem-race");
         Factory.Clock.UtcNow = Local(CheckIn, "22:00");
         using var one = ReminderHost();
         using var two = ReminderHost();
-        var key = BookingAdvisoryLockKeys.ForReservationTransition(id); // the lock every cancel, check-in and no-show takes first
+        // The lock every cancel, check-in and no-show of this booking takes first: the Hold's for a Hold-sourced booking, the Reservation's for a Direct one. A scan that took the other key would never be seen waiting here.
+        var key = hold
+            ? BookingAdvisoryLockKeys.ForHoldTransition(await ScalarAsync<Guid>($"""SELECT "SourceHoldId" AS "Value" FROM "Reservations" WHERE "Id" = '{id}'"""))
+            : BookingAdvisoryLockKeys.ForReservationTransition(id);
 
         await using var blocker = await HoldAdvisoryAsync(key);
         var a = ScanAsync(one);
@@ -388,6 +393,20 @@ public sealed partial class ReservationCheckInTests
         Assert.Equal((101, 1, 100), (second.Candidates, second.Enqueued, second.Duplicates));
         Assert.Equal(101, await EventCountAsync());
         Assert.Contains(later, (await EventsAsync()).Select(queued => ReservationOf(queued.Payload)));
+
+        // And a booking on the SAME day as the last row of a full page: it sorts after every one of them (the highest uuid), so page two reaches it through the same-day branch of the cursor, not only the later-day one.
+        var lastOfDay = Guid.Parse("ffffffff-ffff-4fff-bfff-ffffffffffff");
+        await ExecuteAsync(
+            $"""
+            INSERT INTO "Reservations"
+            SELECT (jsonb_populate_record(NULL::"Reservations", to_jsonb(t) || jsonb_build_object('Id', '{lastOfDay}'::uuid, 'ConfirmationNumber', 'BHACLONE999999', 'GuestAccessTokenHash', md5(random()::text) || md5(random()::text)))).*
+            FROM "Reservations" t WHERE t."Id" = '{template}'
+            """);
+        var third = await ScanAsync(host);
+
+        Assert.Equal((102, 1, 101), (third.Candidates, third.Enqueued, third.Duplicates));
+        Assert.Equal(102, await EventCountAsync());
+        Assert.Contains(lastOfDay, (await EventsAsync()).Select(queued => ReservationOf(queued.Payload)));
     }
 
     // ---- no handler: nothing is sent ------------------------------------------------------------------------------------------------
