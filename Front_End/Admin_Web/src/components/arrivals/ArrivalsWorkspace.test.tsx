@@ -10,6 +10,7 @@ const router = { push: vi.fn(), replace: vi.fn() };
 vi.mock("next/navigation", () => ({ useRouter: () => router }));
 vi.mock("@/lib/api/staff", async (original) => ({ ...(await original<typeof import("@/lib/api/staff")>()), fetchStaffSession: vi.fn(), staffLogout: vi.fn() }));
 vi.mock("@/lib/api/arrivals", async (original) => ({ ...(await original<typeof import("@/lib/api/arrivals")>()), readArrivals: vi.fn() }));
+import { StaffSessionProvider, useStaffSession } from "@/components/auth/StaffSession";
 import ArrivalsScreen from "./ArrivalsScreen";
 import { dayBefore, showDate, showInZone } from "./ArrivalsWorkspace";
 import { fetchStaffSession, staffLogout } from "@/lib/api/staff";
@@ -302,6 +303,37 @@ describe("scope: the list belongs to one staff member, one property and one requ
     expect(await screen.findByText("Staff B Guest")).toBeInTheDocument();
     expect(screen.queryByText("Staff A Guest")).toBeNull();
     expect(readArrivals).toHaveBeenLastCalledWith("p9", expect.any(AbortSignal));
+  });
+
+  it("a different Staff member arriving while the previous member's read is still pending: that read is aborted and its late answer is never shown", async () => {
+    const slow = deferred<ReturnType<typeof ok<ReservationArrivals>>>();
+    let firstSignal: AbortSignal | undefined;
+    vi.mocked(readArrivals).mockImplementation((propertyId, signal) => {
+      if (propertyId === "p1") {
+        firstSignal = signal;
+        return slow.promise;
+      }
+      return Promise.resolve(ok(list(propertyId, [item({ guestDisplayName: "Staff B Guest" })])));
+    });
+    // The shell's own session (the gate reuses it), with a probe that re-reads `me` the way a 403 or a focus check would.
+    function Probe() {
+      const { refresh } = useStaffSession();
+      return <button type="button" data-testid="probe-refresh" onClick={() => void refresh()}>probe</button>;
+    }
+    render(<StaffSessionProvider><Probe /><ArrivalsScreen /></StaffSessionProvider>);
+    await waitFor(() => expect(firstSignal).toBeDefined());
+    expect(screen.getByTestId("website-loading")).toBeInTheDocument();
+    vi.mocked(fetchStaffSession).mockResolvedValue({ kind: "authenticated", session: OTHER_STAFF });
+
+    await userEvent.click(screen.getByTestId("probe-refresh"));
+
+    expect(await screen.findByText("Staff B Guest")).toBeInTheDocument();
+    expect(readArrivals).toHaveBeenLastCalledWith("p9", expect.any(AbortSignal));
+    expect(firstSignal!.aborted).toBe(true);
+    slow.resolve(ok(list("p1", [item({ guestDisplayName: "Staff A Guest" })])));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByText("Staff A Guest")).toBeNull();
+    expect(screen.getByTestId("arrivals-list")).toHaveAttribute("data-property", "p9");
   });
 
   it("a sign-out in progress drops the list at once; a failed one reads the server again", async () => {
