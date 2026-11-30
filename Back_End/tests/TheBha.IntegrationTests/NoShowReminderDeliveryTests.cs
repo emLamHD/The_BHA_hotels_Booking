@@ -10,6 +10,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
 using TheBha.Application.Bookings;
 using TheBha.Application.Notifications;
+using TheBha.Domain.Bookings;
 using TheBha.Domain.Notifications;
 using TheBha.Infrastructure.Identity;
 using TheBha.Infrastructure.Persistence;
@@ -231,7 +232,7 @@ public sealed class NoShowReminderDeliveryTests(PostgreSqlWebApplicationFactory 
         JsonSerializer.Serialize(new Dictionary<string, string> { ["reservationId"] = reservation.ToString("D"), ["deadlineUtc"] = BookingEmailEvents.DeadlineText(deadline) });
 
     private Task InsertEventAsync(Guid id, string payload, Guid? property = null) =>
-        ExecuteAsync($"""INSERT INTO "EmailOutboxEvents" ("Id","EventType","SchemaVersion","PropertyId","Payload","Status","FanoutAttempts","NextAttemptAtUtc","CreatedAtUtc") VALUES ('{id}','{BookingEmailEvents.ReservationNoShowReviewDue}',1,'{property ?? PropertyId}','{payload.Replace("{", "{{").Replace("}", "}}")}'::jsonb,'Pending',0,'{FixedUtc:O}','{FixedUtc:O}')""");
+        ExecuteAsync($"""INSERT INTO "EmailOutboxEvents" ("Id","EventType","SchemaVersion","PropertyId","Payload","Status","FanoutAttempts","NextAttemptAtUtc","CreatedAtUtc") VALUES ('{id}','{BookingEmailEvents.ReservationNoShowReviewDue}',1,'{property ?? PropertyId}','{payload.Replace("{", "{{").Replace("}", "}}")}'::jsonb,'Pending',0,'2000-01-01T00:00:00Z','2000-01-01T00:00:00Z')""");
 
     private Task InsertDueEventAsync(Guid reservation) => InsertEventAsync(BookingEmailEvents.NoShowReviewDueEventId(PropertyId, reservation, Standard), PayloadOf(reservation, Standard));
 
@@ -869,6 +870,100 @@ public sealed class NoShowReminderDeliveryTests(PostgreSqlWebApplicationFactory 
         Assert.DoesNotContain("Renamed Hotel", stub.CallList[1].Body);
         Assert.Equal(1, stub.DistinctSends);
         Assert.Equal([(EmailOutboxDelivery.StatusAccepted, "accepted", 2)], await RowsAsync());
+    }
+
+    // ---- the window's end in every kind of zone (C1) -----------------------------------------------------------------------------------
+
+    /// <summary>An independent reading of "the first instant the local date reaches <paramref name="date"/>": walks UTC minute by minute around it (every real transition is on a whole minute) and takes the FIRST crossing, so a repeated midnight counts at its earlier occurrence.</summary>
+    private static DateTimeOffset FirstInstantOfLocalDate(TimeZoneInfo zone, DateOnly date)
+    {
+        var start = DateTime.SpecifyKind(date.ToDateTime(TimeOnly.MinValue), DateTimeKind.Utc).AddHours(-40);
+        var previousDate = DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(start, zone));
+        Assert.True(previousDate < date);
+        for (var minute = 1; minute < 80 * 60; minute++)
+        {
+            var instant = start.AddMinutes(minute);
+            if (DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(instant, zone)) >= date) return new DateTimeOffset(instant, TimeSpan.Zero);
+        }
+
+        throw new InvalidOperationException("The local date never reached the target in the scanned range.");
+    }
+
+    // Per kind of zone: a booking whose deadline has passed and whose window is open until "the first instant of local check-in + 2". 60 s before it, with the 20 s call to spare, the mail goes; 10 s before it the call
+    // would end after it (stopped by the guard); at it and after it the window is over. Midnight is ordinary (Riverside), skipped (a gap: Santiago 2026-09-06 00:00 -> 01:00), repeated (Havana 2024-11-03 01:00 -> 00:00,
+    // the EARLIER occurrence ends the window) or the whole date is skipped (Apia 2011-12-30: the window ends at the first instant of the next local day that exists).
+    [Theory]
+    [InlineData("Asia/Ho_Chi_Minh", "2026-07-26", "ordinary", -60, "sent")]
+    [InlineData("Asia/Ho_Chi_Minh", "2026-07-26", "ordinary", -10, "guard-stops")]
+    [InlineData("Asia/Ho_Chi_Minh", "2026-07-26", "ordinary", 0, "closed-at-fan-out")]
+    [InlineData("Asia/Ho_Chi_Minh", "2026-07-26", "ordinary", 3600, "closed-at-fan-out")]
+    [InlineData("America/Santiago", "2026-09-04", "gap", -60, "sent")]
+    [InlineData("America/Santiago", "2026-09-04", "gap", -10, "guard-stops")]
+    [InlineData("America/Santiago", "2026-09-04", "gap", 0, "closed-at-fan-out")]
+    [InlineData("America/Santiago", "2026-09-04", "gap", 3600, "closed-at-fan-out")]
+    [InlineData("America/Havana", "2024-11-01", "repeat", -60, "sent")]
+    [InlineData("America/Havana", "2024-11-01", "repeat", -10, "guard-stops")]
+    [InlineData("America/Havana", "2024-11-01", "repeat", 0, "closed-at-fan-out")]
+    [InlineData("America/Havana", "2024-11-01", "repeat", 1800, "closed-at-fan-out")] // between the two occurrences of 00:00: a closed window does not reopen
+    [InlineData("America/Havana", "2024-11-01", "repeat", 5400, "closed-at-fan-out")] // after the second occurrence
+    [InlineData("Pacific/Apia", "2011-12-28", "skipped-day", -60, "sent")]
+    [InlineData("Pacific/Apia", "2011-12-28", "skipped-day", -10, "guard-stops")]
+    [InlineData("Pacific/Apia", "2011-12-28", "skipped-day", 0, "closed-at-fan-out")]
+    [InlineData("Pacific/Apia", "2011-12-28", "skipped-day", 3600, "closed-at-fan-out")]
+    public async Task The_window_ends_at_the_first_instant_the_local_date_reaches_check_in_plus_two_whatever_the_zone_does_at_midnight(string zoneId, string checkInText, string kind, int offsetSeconds, string expected)
+    {
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(zoneId);
+        var checkIn = DateOnly.Parse(checkInText);
+        var target = checkIn.AddDays(2);
+        var midnight = target.ToDateTime(TimeOnly.MinValue);
+        switch (kind) // the fixture itself is checked on this runtime, so a red result cannot be a bad fixture
+        {
+            case "ordinary": Assert.False(zone.IsInvalidTime(midnight) || zone.IsAmbiguousTime(midnight)); break;
+            case "gap": Assert.True(zone.IsInvalidTime(midnight)); Assert.False(zone.IsInvalidTime(target.ToDateTime(new TimeOnly(12, 0)))); break;
+            case "repeat": Assert.True(zone.IsAmbiguousTime(midnight)); break;
+            case "skipped-day": Assert.True(zone.IsInvalidTime(midnight)); break; // (TimeZoneInfo flags only 00:00; the real fact is below: no instant has this local date)
+        }
+
+        var windowEnd = FirstInstantOfLocalDate(zone, target);
+        if (kind == "skipped-day")
+        {
+            Assert.Equal(target.AddDays(-1), DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(windowEnd.AddSeconds(-1), zone).DateTime));
+            Assert.Equal(target.AddDays(1), DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(windowEnd, zone).DateTime)); // the date itself never happens
+        }
+
+        var clock = windowEnd.AddSeconds(offsetSeconds);
+        var localToday = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(clock, zone).DateTime);
+        if (offsetSeconds < 0) Assert.Equal(checkIn.AddDays(1), localToday); // before the end the booking is in its second day: only the window's end can stop it
+
+        await SeedAsync();
+        await AddStaffAsync("desk.login@example.com", StaffRole.FrontDesk, DeskMail);
+        var stub = new ResendStub();
+        using var host = Stack(stub);
+        var reservation = await BookAsync(host, "zone-" + kind + offsetSeconds);
+        await ExecuteAsync($"""UPDATE "Properties" SET "TimeZone" = '{zoneId}' WHERE "Id" = '{PropertyId}'""");
+        await ExecuteAsync($"""UPDATE "Reservations" SET "CheckIn" = '{checkIn:yyyy-MM-dd}', "CheckOut" = '{checkIn.AddDays(1):yyyy-MM-dd}' WHERE "Id" = '{reservation}'""");
+        var deadline = ReservationNoShowRules.DeadlineUtc(checkIn, zone, null);
+        await InsertEventAsync(BookingEmailEvents.NoShowReviewDueEventId(PropertyId, reservation, deadline), PayloadOf(reservation, deadline));
+        Factory.Clock.UtcNow = clock;
+
+        await RunAsync(host);
+
+        switch (expected)
+        {
+            case "sent":
+                Assert.Single(stub.CallList);
+                Assert.Equal([(EmailOutboxDelivery.StatusAccepted, "accepted", 1)], await RowsAsync());
+                break;
+            case "guard-stops":
+                Assert.Empty(stub.CallList);
+                Assert.Equal([(EmailOutboxDelivery.StatusFailed, "window-closed", 1)], await RowsAsync()); // fanned out, then stopped: not enough time for the call
+                break;
+            default:
+                Assert.Empty(stub.CallList);
+                Assert.Equal(0, await CountAsync("EmailOutboxDeliveries"));
+                Assert.Equal("Completed|fanned-out|0", await EventStateAsync());
+                break;
+        }
     }
 
     // ---- again, together, and the lock order -------------------------------------------------------------------------------------------

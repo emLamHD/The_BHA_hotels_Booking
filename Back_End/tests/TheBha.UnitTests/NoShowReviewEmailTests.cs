@@ -177,4 +177,27 @@ public sealed class NoShowReviewEmailTests
         Assert.Equal(["vi"], template.Locales.Keys.ToArray());
         Assert.Equal("vi", template.DefaultLocale);
     }
+
+    // ---- C1: the zone facts the window tests rely on, checked on this runtime ----------------------------------------------------------
+
+    [Fact]
+    public void The_santiago_2019_fixture_is_what_the_correction_prompt_says_on_this_runtime()
+    {
+        var zone = TimeZoneInfo.FindSystemTimeZoneById("America/Santiago");
+        Assert.True(zone.IsInvalidTime(new DateTime(2019, 9, 8, 0, 0, 0)));
+        Assert.Equal(new DateTime(2019, 9, 7, 23, 59, 59), TimeZoneInfo.ConvertTimeFromUtc(new DateTime(2019, 9, 8, 3, 59, 59, DateTimeKind.Utc), zone));
+        Assert.Equal(new DateTime(2019, 9, 8, 1, 0, 0), TimeZoneInfo.ConvertTimeFromUtc(new DateTime(2019, 9, 8, 4, 0, 0, DateTimeKind.Utc), zone));
+    }
+
+    [Fact]
+    public void The_other_zone_facts_the_window_tests_use_hold_on_this_runtime()
+    {
+        Assert.True(TimeZoneInfo.FindSystemTimeZoneById("America/Santiago").IsInvalidTime(new DateTime(2026, 9, 6, 0, 0, 0)));
+        Assert.True(TimeZoneInfo.FindSystemTimeZoneById("America/Havana").IsAmbiguousTime(new DateTime(2024, 11, 3, 0, 0, 0)));
+        var apia = TimeZoneInfo.FindSystemTimeZoneById("Pacific/Apia");
+        Assert.True(apia.IsInvalidTime(new DateTime(2011, 12, 30, 0, 0, 0)));
+        // The whole date is skipped: no instant has it. (TimeZoneInfo flags only its 00:00 as invalid, so the fact is stated on instants.)
+        Assert.Equal(new DateTime(2011, 12, 29, 23, 59, 59), TimeZoneInfo.ConvertTimeFromUtc(new DateTime(2011, 12, 30, 9, 59, 59, DateTimeKind.Utc), apia));
+        Assert.Equal(new DateTime(2011, 12, 31, 0, 0, 0), TimeZoneInfo.ConvertTimeFromUtc(new DateTime(2011, 12, 30, 10, 0, 0, DateTimeKind.Utc), apia));
+    }
 }

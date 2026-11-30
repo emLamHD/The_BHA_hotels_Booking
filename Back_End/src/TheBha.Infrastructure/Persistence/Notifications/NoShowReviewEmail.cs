@@ -44,28 +44,71 @@ internal static class NoShowReviewRevalidation
         if (row.Status != ReservationStatus.Confirmed) return NoShowReviewState.Stale("reservation-not-confirmed");
 
         TimeZoneInfo zone;
-        DateTimeOffset deadline, windowEnd;
+        DateTimeOffset deadline;
+        DateTimeOffset? windowEnd;
         DateOnly today;
         try
         {
             zone = TimeZoneInfo.FindSystemTimeZoneById(property.TimeZone);
             today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(nowUtc, zone).DateTime);
             deadline = ReservationNoShowRules.DeadlineUtc(row.CheckIn, zone, row.ArrivalDeadlineExtendedUntilUtc);
-            windowEnd = new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(row.CheckIn.AddDays(2).ToDateTime(TimeOnly.MinValue), zone), TimeSpan.Zero);
+            windowEnd = FirstInstantOfLocalDate(zone, row.CheckIn.AddDays(2));
         }
         catch (Exception exception) when (exception is TimeZoneNotFoundException or InvalidTimeZoneException or ArgumentException)
         {
             return NoShowReviewState.Stale("time-zone-unavailable");
         }
 
+        if (windowEnd is null) return NoShowReviewState.Stale("time-zone-unavailable"); // no safe end could be established: close, never guess
+
         if (row.CheckIn != today && row.CheckIn != today.AddDays(-1)) return NoShowReviewState.Stale("window-closed");
-        if (nowUtc >= windowEnd) return NoShowReviewState.Stale("window-closed");
+        if (nowUtc >= windowEnd.Value) return NoShowReviewState.Stale("window-closed");
         if (BookingEmailEvents.DeadlineText(deadline) != BookingEmailEvents.DeadlineText(eventDeadlineUtc)) return NoShowReviewState.Stale("deadline-changed");
         if (!ReservationNoShowRules.IsDue(nowUtc, deadline)) return NoShowReviewState.Stale("not-due");
 
         var local = TimeZoneInfo.ConvertTime(deadline, zone);
         var deadlineText = $"{BookingEmailFormat.Time(TimeOnly.FromDateTime(local.DateTime))} {BookingEmailFormat.Date(DateOnly.FromDateTime(local.DateTime))}";
-        return new NoShowReviewState(null, property.Name, property.TimeZone, deadlineText, windowEnd);
+        return new NoShowReviewState(null, property.Name, property.TimeZone, deadlineText, windowEnd.Value);
+    }
+
+    /// <summary>
+    /// The FIRST UTC instant at which the Property-local date reaches <paramref name="date"/> (the window's end is the start of check-in + 2). An ordinary midnight is that midnight, converted as before. Where the zone does something
+    /// at that midnight the first instant is found from the zone's own conversion, never from a gap length or an offset written here: a skipped midnight (a gap) is the first valid instant of that date (the end of the gap); a whole
+    /// skipped date is the first instant of the next local day that exists; a repeated midnight is its EARLIER occurrence in UTC, so a window that has closed never opens again. The search walks hourly through the 60 hours around
+    /// the date (the local date is below the target at the start and has reached it at the end, whatever the offsets) to the first hour in which it is reached, then halves that hour to the tick. <c>null</c> when it is not reached.
+    /// </summary>
+    internal static DateTimeOffset? FirstInstantOfLocalDate(TimeZoneInfo zone, DateOnly date)
+    {
+        var midnight = date.ToDateTime(TimeOnly.MinValue); // Unspecified
+        if (!zone.IsInvalidTime(midnight) && !zone.IsAmbiguousTime(midnight))
+        {
+            return new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(midnight, zone), TimeSpan.Zero);
+        }
+
+        bool Reached(DateTime utc) => DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(utc, zone)) >= date;
+
+        var anchor = DateTime.SpecifyKind(midnight, DateTimeKind.Utc);
+        var previous = anchor.AddHours(-30);
+        if (Reached(previous)) return null;
+        for (var hour = -29; hour <= 30; hour++)
+        {
+            var current = anchor.AddHours(hour);
+            if (Reached(current))
+            {
+                var (low, high) = (previous.Ticks, current.Ticks); // not reached at low, reached at high, and the date moves only once inside one hour
+                while (high - low > 1)
+                {
+                    var middle = low + ((high - low) / 2);
+                    if (Reached(new DateTime(middle, DateTimeKind.Utc))) high = middle; else low = middle;
+                }
+
+                return new DateTimeOffset(high, TimeSpan.Zero);
+            }
+
+            previous = current;
+        }
+
+        return null;
     }
 }
 
