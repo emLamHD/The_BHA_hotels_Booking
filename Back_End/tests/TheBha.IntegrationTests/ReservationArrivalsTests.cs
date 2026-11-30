@@ -113,6 +113,13 @@ public sealed partial class ReservationCheckInTests
 
         using var elsewhere = ArrivalsClient(true, AdminCalendarAccessMode.Staff, rig.OtherPropertyId); // the pilot names another Property
         Assert.Equal(HttpStatusCode.NotFound, (await GetArrivalsAsync(elsewhere, await LoginOnAsync(elsewhere, Desk))).StatusCode);
+
+        // The one Property that exists, is in the pilot and has a member, yet is not an active Property (as for the board): 404 from the query itself.
+        using var inPilot = ArrivalsClient(false, AdminCalendarAccessMode.Staff, PropertyId);
+        var desk = await LoginOnAsync(inPilot, Desk);
+        Assert.Equal(HttpStatusCode.OK, (await GetArrivalsAsync(inPilot, desk)).StatusCode);
+        await ExecuteAsync($"""UPDATE "Properties" SET "IsActive" = false WHERE "Id" = '{PropertyId}'""");
+        Assert.Equal(HttpStatusCode.NotFound, (await GetArrivalsAsync(inPilot, desk)).StatusCode);
     }
 
     [Fact]
@@ -262,7 +269,7 @@ public sealed partial class ReservationCheckInTests
         Assert.Equal((standard, false), await ReadAtAsync(standard.AddTicks(-1)));
         Assert.Equal((standard, true), await ReadAtAsync(standard)); // exactly the deadline is due
         Assert.Equal((standard, true), await ReadAtAsync(standard.AddSeconds(1)));
-        Assert.Equal((standard, true), await ReadAtAsync(Local(CheckIn.AddDays(1), "10:00"))); // yesterday's booking stays listed, past its estimated checkout, and stays due
+        Assert.Equal((standard, true), await ReadAtAsync(Local(CheckIn.AddDays(1), "13:00"))); // yesterday's booking stays listed after the 12:00 check-out time, and stays due
 
         Factory.Clock.UtcNow = standard.AddMinutes(5);
         var session = await LoginOnAsync(client, Manager); // signing in writes the Staff row, so it comes before the fingerprint
