@@ -378,3 +378,24 @@ describe("the history entrance", () => {
     }
   });
 });
+
+describe("the arrivals entrance (BHA-CHECKOUT-001-PR11C)", () => {
+  it("'Khách đến' is a plain link to /arrivals, right after Calendar, with no number", () => {
+    renderSidebar();
+    const link = screen.getByText("Khách đến").closest("a")!;
+    expect(link.getAttribute("href")).toBe("/arrivals");
+    expect(within(link.parentElement!).queryByRole("button")).toBeNull();
+    const calendar = screen.getByText("Calendar").closest("li")!;
+    expect(calendar.nextElementSibling).toBe(link.closest("li"));
+  });
+
+  it("LocalGate has no entrance", () => {
+    vi.stubEnv("NEXT_PUBLIC_ADMIN_CALENDAR_ACCESS_MODE", "LocalGate");
+    try {
+      renderSidebar();
+      expect(screen.queryByText("Khách đến")).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
