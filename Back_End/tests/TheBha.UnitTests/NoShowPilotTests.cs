@@ -59,3 +59,33 @@ public sealed class CancellationPilotTests
         Assert.Contains("twice", Assert.Throws<InvalidOperationException>(() => new CancellationPilotOptions { PropertyIds = [Riverside.ToString(), Riverside.ToString()] }.Build()).Message);
     }
 }
+
+/// <summary>BHA-CHECKOUT-001-PR11B: the Arrivals pilot list shares the parser above; off by default, a listed Property is allowed, a bad value names its own setting.</summary>
+public sealed class ArrivalsPilotTests
+{
+    private static readonly Guid Riverside = Guid.Parse("7f1c0000-0000-4000-8000-0000000000aa");
+
+    [Fact]
+    public void An_empty_list_allows_no_property_and_a_padded_listed_one_is_allowed()
+    {
+        Assert.False(new ArrivalsPilotOptions().Build().Allows(Riverside));
+        Assert.False(ArrivalsPilot.Default.Allows(Riverside));
+        var pilot = new ArrivalsPilotOptions { PropertyIds = [$" {Riverside:D} "] }.Build();
+        Assert.True(pilot.Allows(Riverside));
+        Assert.False(pilot.Allows(Guid.NewGuid()));
+    }
+
+    [Theory]
+    [InlineData("not-a-guid")]
+    [InlineData("00000000-0000-0000-0000-000000000000")]
+    public void An_invalid_id_throws_naming_the_arrivals_setting_not_the_no_show_one(string raw)
+    {
+        var message = Assert.Throws<InvalidOperationException>(() => new ArrivalsPilotOptions { PropertyIds = [raw] }.Build()).Message;
+        Assert.Contains("Booking:Arrivals:PropertyIds", message);
+        Assert.DoesNotContain("NoShow", message);
+    }
+
+    [Fact]
+    public void The_same_property_twice_throws() =>
+        Assert.Contains("twice", Assert.Throws<InvalidOperationException>(() => new ArrivalsPilotOptions { PropertyIds = [Riverside.ToString(), Riverside.ToString()] }.Build()).Message);
+}
