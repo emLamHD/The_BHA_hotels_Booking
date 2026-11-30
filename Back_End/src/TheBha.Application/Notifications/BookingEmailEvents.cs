@@ -12,7 +12,7 @@ namespace TheBha.Application.Notifications;
 /// </para>
 /// <para>
 /// <b>EventId convention.</b> The id is derived from the business fact, not random, so the same fact can never be queued twice: the first 16 bytes of
-/// SHA-256(<c>thebha:email-outbox:event:v1:{EventType}:{reservationId:D}</c>) with the UUID version-5 and variant bits set. It is not the reservation id itself, so a later event type about the same
+/// SHA-256(<c>thebha:email-outbox:event:v1:{EventType}:{subject}</c>) with the UUID version-5 and variant bits set. It is not the reservation id itself, so a later event type about the same
 /// reservation gets a different id by the same rule.
 /// </para>
 /// </summary>
@@ -21,9 +21,37 @@ public static class BookingEmailEvents
     public const string ReservationConfirmed = "ReservationConfirmed";
     public const int ReservationConfirmedSchemaVersion = 1;
 
-    public static Guid EventId(string eventType, Guid reservationId)
+    /// <summary>
+    /// BHA-CHECKOUT-001-PR11D: <b>ReservationNoShowReviewDue</b>, schema version 1: a booking's no-show deadline has been reached, so Staff should review it. The envelope carries the PropertyId; the payload is only
+    /// <c>{"reservationId":"&lt;guid&gt;","deadlineUtc":"&lt;yyyy-MM-ddTHH:mm:ss.ffffffZ&gt;"}</c>: the deadline in force (UTC, whole microseconds), no scan time, guest name, confirmation number, address or token. The EventId is derived from
+    /// the tuple (event type, PropertyId, reservationId, deadlineUtc as written above), so the same tuple is the same event across restarts, retries and instances, and a later deadline (an approved extension that is
+    /// also reached) is a new event. A handler (PR11E) must re-check the Property, the booking's state, the deadline and the window, and resolve recipients, before it sends anything.
+    /// </summary>
+    public const string ReservationNoShowReviewDue = "ReservationNoShowReviewDue";
+    public const int ReservationNoShowReviewDueSchemaVersion = 1;
+
+    /// <summary>The one written form of a deadline: UTC, truncated to whole microseconds (PostgreSQL's precision), culture-invariant.</summary>
+    public static string DeadlineText(DateTimeOffset deadlineUtc)
     {
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"thebha:email-outbox:event:v1:{eventType}:{reservationId:D}"));
+        var utc = deadlineUtc.ToUniversalTime();
+        return new DateTime(utc.UtcTicks - utc.UtcTicks % 10, DateTimeKind.Utc).ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    public static Guid NoShowReviewDueEventId(Guid propertyId, Guid reservationId, DateTimeOffset deadlineUtc) =>
+        EventId(ReservationNoShowReviewDue, $"{propertyId:D}:{reservationId:D}:{DeadlineText(deadlineUtc)}");
+
+    public static EmailOutboxEventRequest NoShowReviewDueEvent(Guid propertyId, Guid reservationId, DateTimeOffset deadlineUtc) => new(
+        NoShowReviewDueEventId(propertyId, reservationId, deadlineUtc),
+        ReservationNoShowReviewDue,
+        ReservationNoShowReviewDueSchemaVersion,
+        propertyId,
+        JsonSerializer.Serialize(new Dictionary<string, string> { ["reservationId"] = reservationId.ToString("D"), ["deadlineUtc"] = DeadlineText(deadlineUtc) }));
+
+    public static Guid EventId(string eventType, Guid reservationId) => EventId(eventType, reservationId.ToString("D"));
+
+    private static Guid EventId(string eventType, string subject)
+    {
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"thebha:email-outbox:event:v1:{eventType}:{subject}"));
         Span<byte> bytes = hash.AsSpan(0, 16).ToArray();
         bytes[6] = (byte)((bytes[6] & 0x0F) | 0x50);
         bytes[8] = (byte)((bytes[8] & 0x3F) | 0x80);
