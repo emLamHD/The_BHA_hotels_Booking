@@ -92,7 +92,7 @@ public sealed partial class ReservationCheckInMigrationTests
     public async Task Cancellation_policy_Down_is_refused_while_a_cutoff_or_a_Staff_cancellation_exists_and_cannot_pass_an_open_writer()
     {
         await using var context = CreateContext();
-        await context.Database.MigrateAsync();
+        await Migrator(context).MigrateAsync(CancellationMigration); // the migration under test is the latest here: a later migration's own Down would otherwise run (and commit) first
         var seed = await SeedAsync(CreateContext);
         async Task<(string Schema, string Data)> StateAsync() => (await CatalogAsync(), await ScalarAsync<string>("""SELECT md5(string_agg(to_jsonb(t)::text, '|' ORDER BY "Id")) FROM "Reservations" t"""));
         async Task RefusedAsync()

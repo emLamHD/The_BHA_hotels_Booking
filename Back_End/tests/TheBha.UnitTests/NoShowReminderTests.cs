@@ -75,6 +75,17 @@ public sealed class NoShowReminderTests
     public void A_different_event_type_about_the_same_reservation_still_gets_a_different_id() =>
         Assert.NotEqual(ConfirmedBaselineId, BookingEmailEvents.EventId("ReservationCancelled", Reservation));
 
+    // PR11F: the PR11D source event is exactly what it was. Measured on the baseline (a8b1ab3b) before the digest contract was added to this file.
+    [Fact]
+    public void The_pr11d_source_event_keeps_its_id_and_payload()
+    {
+        var request = BookingEmailEvents.NoShowReviewDueEvent(Property, Reservation, Deadline);
+        Assert.Equal(Guid.Parse("b3fa29bc-f959-5c6e-b7d5-4cb2a79abe8d"), request.EventId);
+        Assert.Equal("ReservationNoShowReviewDue", request.EventType);
+        Assert.Equal(1, request.SchemaVersion);
+        Assert.Equal("""{"reservationId":"11111111-2222-4333-8444-555555555555","deadlineUtc":"2026-07-26T15:00:00.000000Z"}""", request.PayloadJson);
+    }
+
     // ---- ReservationNoShowReviewDue ---------------------------------------------------------------------------------------------
 
     [Fact]

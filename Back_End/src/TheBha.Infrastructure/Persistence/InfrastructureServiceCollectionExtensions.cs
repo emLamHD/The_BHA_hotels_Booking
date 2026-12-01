@@ -161,15 +161,20 @@ public static class InfrastructureServiceCollectionExtensions
             services.AddSingleton<TheBha.Application.Notifications.IEmailTemplate, TheBha.Application.Notifications.BookingStaffEmailTemplate>();
             services.AddScoped<TheBha.Application.Notifications.IEmailOutboxEventHandler, TheBha.Infrastructure.Persistence.Notifications.BookingConfirmationEmailHandler>();
         }
-        // BHA-CHECKOUT-001-PR11E: the reminder MAIL. The pre-send guard is always registered, so a delivery fanned out earlier is still judged (and stopped when delivery is off) even though the handler is absent. The handler and the template
-        // exist only when delivery is on (its Admin_Web origin was validated above) AND the outbox provider is configured: otherwise ReservationNoShowReviewDue has no handler, stays Pending, spends no attempt and creates no delivery.
-        // Dispatch itself is still the outbox's own switches; WorkerEnabled above only drives the producer.
-        services.AddScoped<TheBha.Application.Notifications.IEmailDeliveryPreSendGuard, TheBha.Infrastructure.Persistence.Notifications.NoShowReviewStillDueGuard>();
+        // BHA-CHECKOUT-001-PR11F: the reminder DIGEST mail (it replaces PR11E's one-mail-per-booking path; there is no parallel mode). The pre-send guards are always registered, so a delivery fanned out earlier is still judged even
+        // though the handler is absent: the digest guard stops it when delivery is off, and the legacy guard stops any PR11E per-booking delivery that was already queued (that purpose has no handler any more). The digest handler
+        // and template exist only when delivery is on (its Admin_Web origin was validated above) AND the outbox provider is configured; otherwise ReservationNoShowReviewDigest has no handler, stays Pending and creates no delivery.
+        // The collector (and its worker) gathers PR11D's due events into digests; it runs only while delivery, outbox dispatch and the provider are all on. Dispatch itself stays under the outbox's own switches.
+        services.AddScoped<TheBha.Application.Notifications.IEmailDeliveryPreSendGuard, TheBha.Infrastructure.Persistence.Notifications.NoShowReviewDigestStillDueGuard>();
+        services.AddScoped<TheBha.Application.Notifications.IEmailDeliveryPreSendGuard, TheBha.Infrastructure.Persistence.Notifications.NoShowReviewLegacyRetiredGuard>();
         if (noShowReminders.DeliveryEnabled && emailOutbox.Resend.IsConfigured)
         {
-            services.AddSingleton<TheBha.Application.Notifications.IEmailTemplate, TheBha.Application.Notifications.NoShowReviewEmailTemplate>();
-            services.AddScoped<TheBha.Application.Notifications.IEmailOutboxEventHandler, TheBha.Infrastructure.Persistence.Notifications.NoShowReviewEmailHandler>();
+            services.AddSingleton<TheBha.Application.Notifications.IEmailTemplate, TheBha.Application.Notifications.NoShowReviewDigestEmailTemplate>();
+            services.AddScoped<TheBha.Application.Notifications.IEmailOutboxEventHandler, TheBha.Infrastructure.Persistence.Notifications.NoShowReviewDigestHandler>();
         }
+
+        services.AddScoped<INoShowReminderDigestCollector, TheBha.Infrastructure.Persistence.Notifications.NoShowReminderDigestCollector>();
+        services.AddHostedService<TheBha.Infrastructure.Persistence.Notifications.NoShowReminderDigestWorker>();
         services.AddScoped<DevelopmentDataSeeder>();
         services.AddScoped<TheBha.Infrastructure.Persistence.Demo.RiversideDemoSeeder>();
         services.AddScoped<TheBha.Infrastructure.Persistence.Demo.PromotionDemoSeeder>();

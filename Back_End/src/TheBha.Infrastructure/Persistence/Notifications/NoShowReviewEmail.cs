@@ -113,54 +113,37 @@ internal static class NoShowReviewRevalidation
 }
 
 /// <summary>
-/// BHA-CHECKOUT-001-PR11E: fans one <c>ReservationNoShowReviewDue</c> v1 event out into the reminder mails. It runs INSIDE the dispatcher's fan-out transaction on that scope's own <c>TheBhaDbContext</c>; it takes the booking's
-/// transition lock (the Hold's for a Hold-sourced booking, the Reservation's for a Direct one: the lock every cancel, check-in and no-show takes first), re-checks the event through <see cref="NoShowReviewRevalidation"/> and returns drafts.
-/// <list type="bullet">
-/// <item>An event that is not the PR11D contract (payload, event id, or a reservation that does not exist in its Property) is REJECTED with a safe code; a valid event that is simply no longer true (handled, changed, not due, window over,
-/// Property no longer listed or inactive) completes with no delivery.</item>
-/// <item>One draft per CURRENT recipient of the Property (<see cref="IBookingNotificationRecipients"/>: opt-outs, address de-duplication and the Property's own fallback only when nobody else remains). Nobody, and no fallback, completes
-/// with no delivery; a recipient added later never reopens a completed event. No Staff login address, guest address or other Property's address is ever used.</item>
-/// </list>
-/// Registered only when <c>Booking:NoShowReminders:DeliveryEnabled</c> is true and the outbox provider is configured; otherwise the event has no handler, stays Pending and costs nothing.
+/// BHA-CHECKOUT-001-PR11F: fans one <c>ReservationNoShowReviewDigest</c> v1 event out into the digest mails: ONE delivery per current recipient of the Property. It runs inside the dispatcher's fan-out transaction and only
+/// READS: it takes no lock (neither a booking transition lock nor an advisory one), so it can never wait on, or be waited on by, the producer or a booking flow. It reads the digest's members (the sources the collector sealed in),
+/// re-checks each with <see cref="NoShowReviewRevalidation"/> (the PR11E/C1 rules, on the clock read now) and counts the DISTINCT reservations that are still due. A member that is stale or whose booking is gone is simply left out of
+/// the count; only a defect of the digest itself (payload, event id, no members at all) is refused with a safe code. Nothing still due, or nobody to tell (no recipient and no fallback), completes with no delivery; the reason is
+/// logged as a fixed code with the event id. The count in the mail is this snapshot: nothing re-renders it later.
+/// Registered only when <c>Booking:NoShowReminders:DeliveryEnabled</c> is true and the outbox provider is configured.
 /// </summary>
-internal sealed class NoShowReviewEmailHandler(
+internal sealed class NoShowReviewDigestHandler(
     TheBhaDbContext db,
     IBookingNotificationRecipients recipients,
     NoShowReminderSettings settings,
     ArrivalsPilot arrivals,
     NoShowPilot noShow,
     TimeProvider timeProvider,
-    ILogger<NoShowReviewEmailHandler> logger) : IEmailOutboxEventHandler
+    ILogger<NoShowReviewDigestHandler> logger) : IEmailOutboxEventHandler
 {
-    public string EventType => BookingEmailEvents.ReservationNoShowReviewDue;
+    public string EventType => BookingEmailEvents.ReservationNoShowReviewDigest;
 
-    public int SchemaVersion => BookingEmailEvents.ReservationNoShowReviewDueSchemaVersion;
+    public int SchemaVersion => BookingEmailEvents.ReservationNoShowReviewDigestSchemaVersion;
 
     public async Task<IReadOnlyList<EmailDeliveryDraft>> HandleAsync(EmailOutboxEventContext context, CancellationToken cancellationToken)
     {
-        var (reservationId, deadline) = NoShowReviewEmail.ReadPayload(context.Payload, context.EventId, context.PropertyId);
+        NoShowReviewEmail.ReadDigestPayload(context.Payload, context.EventId, context.PropertyId);
+        var members = await NoShowReviewDigestMembers.ReadAsync(db, context.EventId, context.PropertyId, cancellationToken);
+        if (members.Count == 0) throw new EmailOutboxEventRejectedException("digest-empty");
 
-        var origin = await db.Reservations.AsNoTracking()
-            .Where(item => item.Id == reservationId && item.PropertyId == context.PropertyId)
-            .Select(item => new { item.Source, item.SourceHoldId })
-            .SingleOrDefaultAsync(cancellationToken)
-            ?? throw new EmailOutboxEventRejectedException("reservation-not-found");
-        await AdvisoryLockCoordinator.AcquireKeyAsync(
-            db,
-            origin switch
-            {
-                { Source: ReservationSource.Hold, SourceHoldId: { } holdId } => BookingAdvisoryLockKeys.ForHoldTransition(holdId),
-                { Source: ReservationSource.Direct, SourceHoldId: null } => BookingAdvisoryLockKeys.ForReservationTransition(reservationId),
-                _ => throw new EmailOutboxEventRejectedException("reservation-source-invalid")
-            },
-            cancellationToken);
-
-        var state = await NoShowReviewRevalidation.CheckAsync(db, settings, arrivals, noShow, context.PropertyId, reservationId, deadline, timeProvider.GetUtcNow(), cancellationToken); // the clock is read after the lock
-        if (state.StaleCode == "reservation-not-found") throw new EmailOutboxEventRejectedException("reservation-not-found");
-        if (state.StaleCode is not null)
+        var nowUtc = timeProvider.GetUtcNow();
+        var due = await NoShowReviewDigestMembers.StillDueAsync(db, settings, arrivals, noShow, context.PropertyId, members, nowUtc, cancellationToken);
+        if (due.Reservations.Count == 0)
         {
-            // The dispatcher only records "fanned-out": the reason a valid event sent nothing is logged here, as a fixed code with the event id (no name, address or booking data).
-            logger.LogInformation("No-show review event {EventId} queued no mail ({Reason}).", context.EventId, state.StaleCode);
+            logger.LogInformation("No-show review digest {EventId} queued no mail ({Reason}).", context.EventId, due.StaleSummary);
             return [];
         }
 
@@ -169,68 +152,116 @@ internal sealed class NoShowReviewEmailHandler(
         if (current.Count > EmailOutboxLimits.DeliveriesPerEvent) throw new EmailOutboxEventRejectedException("recipients-exceed-limit");
         if (current.Count == 0)
         {
-            logger.LogInformation("No-show review event {EventId} queued no mail (no-recipients).", context.EventId);
+            logger.LogInformation("No-show review digest {EventId} queued no mail (no-recipients).", context.EventId);
             return [];
         }
 
         var model = new Dictionary<string, string>
         {
-            ["propertyName"] = state.PropertyName,
-            ["deadline"] = state.DeadlineText,
-            ["timeZone"] = state.TimeZoneId,
+            ["propertyName"] = due.PropertyName,
+            ["count"] = due.Reservations.Count.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["arrivalsUrl"] = NoShowReviewEmail.ArrivalsUrl(settings.AdminWebOrigin ?? throw new InvalidOperationException("The reminder e-mail needs its Admin_Web origin."))
         };
-        return [.. current.Select(recipient => new EmailDeliveryDraft(NoShowReviewEmail.StaffPurpose, recipient.Key, recipient.Email, NoShowReviewEmail.Locale, NoShowReviewEmail.StaffTemplate, model))];
+        return [.. current.Select(recipient => new EmailDeliveryDraft(NoShowReviewEmail.DigestStaffPurpose, recipient.Key, recipient.Email, NoShowReviewEmail.Locale, NoShowReviewEmail.DigestStaffTemplate, model))];
+    }
+}
+
+/// <summary>What a digest's members look like now: the distinct reservations still due, the latest end of their windows, and why the others are not (fixed codes).</summary>
+internal sealed record NoShowReviewDigestDue(IReadOnlySet<Guid> Reservations, DateTimeOffset LatestWindowEndUtc, string PropertyName, string StaleSummary);
+
+/// <summary>Reads a digest's members and re-checks each of them; shared by the handler and the guard so they cannot disagree. Read only, no lock.</summary>
+internal static class NoShowReviewDigestMembers
+{
+    public static async Task<List<NoShowReminderDigestMember>> ReadAsync(TheBhaDbContext db, Guid digestEventId, Guid propertyId, CancellationToken cancellationToken) =>
+        await db.NoShowReminderDigestMembers.AsNoTracking()
+            .Where(member => member.DigestEventId == digestEventId && member.PropertyId == propertyId)
+            .OrderBy(member => member.SourceEventId)
+            .ToListAsync(cancellationToken);
+
+    public static async Task<NoShowReviewDigestDue> StillDueAsync(
+        TheBhaDbContext db, NoShowReminderSettings settings, ArrivalsPilot arrivals, NoShowPilot noShow,
+        Guid propertyId, IReadOnlyList<NoShowReminderDigestMember> members, DateTimeOffset nowUtc, CancellationToken cancellationToken)
+    {
+        var due = new HashSet<Guid>();
+        var staleCodes = new SortedSet<string>(StringComparer.Ordinal);
+        var latestEnd = DateTimeOffset.MinValue;
+        var propertyName = string.Empty;
+        foreach (var member in members)
+        {
+            var state = await NoShowReviewRevalidation.CheckAsync(db, settings, arrivals, noShow, propertyId, member.ReservationId, member.DeadlineUtc, nowUtc, cancellationToken);
+            if (state.StaleCode is not null)
+            {
+                staleCodes.Add(state.StaleCode);
+                continue;
+            }
+
+            due.Add(member.ReservationId);
+            propertyName = state.PropertyName;
+            if (state.WindowEndUtc > latestEnd) latestEnd = state.WindowEndUtc;
+        }
+
+        return new NoShowReviewDigestDue(due, latestEnd, propertyName, staleCodes.Count == 0 ? "none-stale" : staleCodes.Count == 1 ? staleCodes.Single() : "sources-stale");
     }
 }
 
 /// <summary>
-/// BHA-CHECKOUT-001-PR11E: the last check before the provider is called, on EVERY attempt (a retry included), for the purpose <c>no-show-reminder.staff</c>. It is registered whether or not the handler is (a delivery queued earlier is
-/// still judged after the feature is switched off): with <c>DeliveryEnabled</c> off it stops the delivery. Otherwise it reads the event again (same id, Property, type and version, and the PR11D payload), revalidates the booking, the
-/// deadline and the window with <see cref="NoShowReviewRevalidation"/>, resolves the Property's roster NOW and lets the delivery go only if a current recipient has the SAME recipient key AND the frozen address (compared by the existing
-/// rule). A changed address, an opt-out, a disabled Staff member, a lost membership or a fallback that no longer applies stops THIS delivery; it is never moved to anybody else. The verdict carries the window's end so the dispatcher
-/// re-checks it on a fresh clock right before the call. A stop is final (Failed when nothing can have reached the provider, NeedsReconciliation otherwise: the dispatcher's rule).
-/// <para>It only reads: no transaction and no lock is held across the provider call. The revalidation narrows the race, it cannot close it: a change that commits after this read can still precede the provider's receipt.</para>
+/// BHA-CHECKOUT-001-PR11F: the last check before the provider is called, on EVERY attempt (a retry included), for the purpose <c>no-show-reminder.digest.staff</c>. Registered whether or not the handler is, so a digest delivery
+/// fanned out earlier is still judged after the feature is switched off (it stops it: <c>delivery-disabled</c>). Otherwise it re-reads the digest event (same id, Property, type, version and payload), re-reads its members, re-checks
+/// each with <see cref="NoShowReviewRevalidation"/> on the dispatcher's clock, and lets the delivery go only if AT LEAST ONE source is still due AND the Property's roster now holds the SAME recipient key with the frozen address.
+/// It returns <c>SendUntil(the latest window end among the sources still due)</c>, so the dispatcher re-checks that on a fresh clock right before the call, and it refuses outright when even the latest window would end before
+/// the call can finish. The mail already rendered (its count is the fan-out snapshot) is never rebuilt: when only some sources went stale the same message is sent or the delivery is stopped; a retry keeps the delivery id,
+/// idempotency key and message. A stop is final. It only reads: no transaction or lock is held across the provider call, so it narrows the race with booking changes but cannot close it.
 /// </summary>
-internal sealed class NoShowReviewStillDueGuard(
+internal sealed class NoShowReviewDigestStillDueGuard(
     TheBhaDbContext db,
     IBookingNotificationRecipients recipients,
     NoShowReminderSettings settings,
     ArrivalsPilot arrivals,
     NoShowPilot noShow) : IEmailDeliveryPreSendGuard
 {
-    public string Purpose => NoShowReviewEmail.StaffPurpose;
+    public string Purpose => NoShowReviewEmail.DigestStaffPurpose;
 
     public async Task<EmailPreSendVerdict> CheckAsync(EmailPreSendContext context, CancellationToken cancellationToken)
     {
         if (!settings.DeliveryEnabled) return EmailPreSendVerdict.Stop("delivery-disabled");
 
         var stored = await db.EmailOutboxEvents.AsNoTracking()
-            .Where(item => item.Id == context.EventId && item.PropertyId == context.PropertyId && item.EventType == BookingEmailEvents.ReservationNoShowReviewDue
-                           && item.SchemaVersion == BookingEmailEvents.ReservationNoShowReviewDueSchemaVersion)
+            .Where(item => item.Id == context.EventId && item.PropertyId == context.PropertyId && item.EventType == BookingEmailEvents.ReservationNoShowReviewDigest
+                           && item.SchemaVersion == BookingEmailEvents.ReservationNoShowReviewDigestSchemaVersion)
             .Select(item => item.PayloadJson)
             .SingleOrDefaultAsync(cancellationToken);
         if (stored is null) return EmailPreSendVerdict.Stop("event-not-found");
-        Guid reservationId;
-        DateTimeOffset deadline;
         try
         {
             using var document = System.Text.Json.JsonDocument.Parse(stored);
-            (reservationId, deadline) = NoShowReviewEmail.ReadPayload(document.RootElement, context.EventId, context.PropertyId);
+            NoShowReviewEmail.ReadDigestPayload(document.RootElement, context.EventId, context.PropertyId);
         }
         catch (Exception exception) when (exception is EmailOutboxEventRejectedException or System.Text.Json.JsonException)
         {
             return EmailPreSendVerdict.Stop("event-invalid");
         }
 
-        var state = await NoShowReviewRevalidation.CheckAsync(db, settings, arrivals, noShow, context.PropertyId, reservationId, deadline, context.NowUtc, cancellationToken);
-        if (state.StaleCode is not null) return EmailPreSendVerdict.Stop(state.StaleCode);
+        var members = await NoShowReviewDigestMembers.ReadAsync(db, context.EventId, context.PropertyId, cancellationToken);
+        if (members.Count == 0) return EmailPreSendVerdict.Stop("digest-empty");
+        var due = await NoShowReviewDigestMembers.StillDueAsync(db, settings, arrivals, noShow, context.PropertyId, members, context.NowUtc, cancellationToken);
+        if (due.Reservations.Count == 0) return EmailPreSendVerdict.Stop(due.StaleSummary);
 
         // Same key AND same frozen address: the key names who, the address which of their addresses; neither alone is enough.
         var roster = (await recipients.ResolveAsync(context.PropertyId, cancellationToken)).Recipients;
         if (!roster.Any(recipient => recipient.Key == context.RecipientKey && BookingRecipientPolicy.SameAddress(recipient.Email, context.Recipient))) return EmailPreSendVerdict.Stop("recipient-revoked");
 
-        if (context.NowUtc + context.CallTimeout >= state.WindowEndUtc) return EmailPreSendVerdict.Stop("window-closed"); // not enough time left for the call itself
-        return EmailPreSendVerdict.SendUntil(state.WindowEndUtc, "window-closed"); // enforced by the dispatcher on a fresh clock right before the provider call
+        if (context.NowUtc + context.CallTimeout >= due.LatestWindowEndUtc) return EmailPreSendVerdict.Stop("window-closed"); // not enough time left, even for the latest window
+        return EmailPreSendVerdict.SendUntil(due.LatestWindowEndUtc, "window-closed"); // enforced by the dispatcher on a fresh clock right before the call
     }
+}
+
+/// <summary>
+/// BHA-CHECKOUT-001-PR11F: PR11E's per-booking mail (<c>no-show-reminder.staff</c>) is retired: no handler creates it any more. This guard is registered ALWAYS and stops, unconditionally, any delivery of that purpose that was
+/// already queued (<c>legacy-retired</c>: <c>Failed</c> when no attempt can have reached the provider, <c>NeedsReconciliation</c> when one may have). History and payloads are kept; nothing is deleted or re-sent as a digest.
+/// </summary>
+internal sealed class NoShowReviewLegacyRetiredGuard : IEmailDeliveryPreSendGuard
+{
+    public string Purpose => NoShowReviewEmail.StaffPurpose;
+
+    public Task<EmailPreSendVerdict> CheckAsync(EmailPreSendContext context, CancellationToken cancellationToken) => Task.FromResult(EmailPreSendVerdict.Stop("legacy-retired"));
 }

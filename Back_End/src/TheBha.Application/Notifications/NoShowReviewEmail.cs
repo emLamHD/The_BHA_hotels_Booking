@@ -9,10 +9,15 @@ namespace TheBha.Application.Notifications;
 /// </summary>
 public static class NoShowReviewEmail
 {
-    /// <summary>One delivery per recipient of the Property (the booking-notification recipients). Its own purpose, so its pre-send guard is its own.</summary>
+    /// <summary>
+    /// PR11E's per-booking mail, RETIRED by PR11F (no handler is registered for it any more). The purpose stays only so its pre-send guard can stop a delivery of it that was already queued: it is never sent.
+    /// </summary>
     public const string StaffPurpose = "no-show-reminder.staff";
 
-    public const string StaffTemplate = "no-show-reminder-staff";
+    /// <summary>PR11F: one digest delivery per recipient of the Property (the booking-notification recipients). Its own purpose, so its pre-send guard is its own.</summary>
+    public const string DigestStaffPurpose = "no-show-reminder.digest.staff";
+
+    public const string DigestStaffTemplate = "no-show-reminder-digest-staff";
 
     /// <summary>Only Vietnamese exists: the mail is internal and a Staff member has no stored locale.</summary>
     public const string Locale = "vi";
@@ -52,12 +57,35 @@ public static class NoShowReviewEmail
 
         return (reservationId, deadline);
     }
+
+    /// <summary>
+    /// Reads exactly the PR11F digest payload: an object with ONLY <c>slotStartUtc</c> (the canonical UTC text, on a 5-minute boundary) whose event id is the one derived from (Property, slot). A repeated key, another field or
+    /// type, or a slot that is not in that one form is <c>payload-invalid</c>; an id that is not the derived one is <c>event-id-mismatch</c>.
+    /// </summary>
+    public static DateTimeOffset ReadDigestPayload(JsonElement payload, Guid eventId, Guid propertyId)
+    {
+        if (payload.ValueKind != JsonValueKind.Object) throw new EmailOutboxEventRejectedException("payload-invalid");
+        var fields = payload.EnumerateObject().ToList();
+        if (fields.Count != 1 || fields[0].Name != "slotStartUtc" || fields[0].Value.ValueKind != JsonValueKind.String) throw new EmailOutboxEventRejectedException("payload-invalid");
+        var text = fields[0].Value.GetString();
+        if (!DateTimeOffset.TryParseExact(text, DeadlineFormat, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var slot)
+            || BookingEmailEvents.DeadlineText(slot) != text || BookingEmailEvents.SlotStart(slot) != slot)
+        {
+            throw new EmailOutboxEventRejectedException("payload-invalid");
+        }
+
+        if (propertyId == Guid.Empty || BookingEmailEvents.NoShowReviewDigestEventId(propertyId, slot) != eventId) throw new EmailOutboxEventRejectedException("event-id-mismatch");
+        return slot;
+    }
 }
 
-/// <summary>The reminder text (Vietnamese only). Placeholders: the Property's name, the deadline on the Property's clock, that clock's name and the Arrivals link. Nothing else is available to it.</summary>
-public sealed class NoShowReviewEmailTemplate : IEmailTemplate
+/// <summary>
+/// The digest text (Vietnamese only). Placeholders: the Property's name, how many bookings were due when the digest was made (a snapshot at fan-out, never re-rendered by a retry) and the Arrivals link. Nothing else is
+/// available to it: no booking, guest, contact or payment data.
+/// </summary>
+public sealed class NoShowReviewDigestEmailTemplate : IEmailTemplate
 {
-    public string Key => NoShowReviewEmail.StaffTemplate;
+    public string Key => NoShowReviewEmail.DigestStaffTemplate;
 
     public string DefaultLocale => NoShowReviewEmail.Locale;
 
@@ -66,8 +94,7 @@ public sealed class NoShowReviewEmailTemplate : IEmailTemplate
         [NoShowReviewEmail.Locale] = Make(
             "Cần kiểm tra khách chưa đến - {{propertyName}}",
             [
-                "Có đơn đặt phòng đã đến hạn kiểm tra khách chưa đến tại {{propertyName}}.", "",
-                "Mốc đến hạn: {{deadline}} (giờ {{timeZone}})", "",
+                "Có {{count}} đơn đặt phòng đã đến hạn kiểm tra khách chưa đến tại {{propertyName}} (số đơn tại thời điểm tổng hợp).", "",
                 "Mở danh sách Khách đến để xem các đơn này: {{arrivalsUrl}}", "",
                 "Đây chỉ là nhắc kiểm tra. Chưa có no-show nào được xác nhận; việc xác nhận do Quản lý của cơ sở thực hiện sau khi kiểm tra."
             ])

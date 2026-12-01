@@ -292,6 +292,7 @@ public static class BookingAdvisoryLockKeys
     private const string HoldTransitionNamespace = "thebha:booking:hold-transition:v1:";
     private const string ReservationTransitionNamespace = "thebha:booking:reservation-transition:v1:";
     private const string ReservationFolioNamespace = "thebha:booking:reservation-folio:v1:";
+    private const string NoShowDigestNamespace = "thebha:booking:no-show-digest:v1:";
     private const string ReservationUnitNamespace = "thebha:pms:reservation-unit:v1:";
     private const string RoomTypeInventoryScopeNamespace = "thebha:pms:roomtype-inventory-scope:v1:";
     private const string WebsiteSettingsNamespace = "thebha:website:settings:v1";
@@ -319,6 +320,13 @@ public static class BookingAdvisoryLockKeys
     /// </summary>
     public static long ForReservationFolio(Guid reservationId) =>
         HashToInt64(ReservationFolioNamespace + reservationId.ToString("D"));
+
+    /// <summary>
+    /// BHA-CHECKOUT-001-PR11F: serializes the no-show review digest collectors of ONE Property (one transaction at a time reads the candidates, seals the slot's digest and marks the sources). Its own namespace and a class of its
+    /// own: the collector takes it FIRST and never takes a booking, unit, inventory or folio lock while holding it (it never waits on a booking transition lock), and no booking path takes it, so it cannot take part in a lock cycle.
+    /// </summary>
+    public static long ForNoShowReminderDigest(Guid propertyId) =>
+        HashToInt64(NoShowDigestNamespace + propertyId.ToString("D"));
 
     public static long ForInventory(
         Guid propertyId,

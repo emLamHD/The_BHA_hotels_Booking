@@ -1748,6 +1748,40 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("TheBha.Domain.Notifications.NoShowReminderDigestMember", b =>
+                {
+                    b.Property<Guid>("SourceEventId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset>("DeadlineUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("DigestEventId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("PropertyId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ReservationId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("SourceEventId");
+
+                    b.HasIndex("PropertyId", "DigestEventId");
+
+                    b.HasIndex("PropertyId", "SourceEventId");
+
+                    b.ToTable("NoShowReminderDigestMembers", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_NoShowReminderDigestMembers_Distinct", "\"SourceEventId\" <> \"DigestEventId\"");
+
+                            t.HasCheckConstraint("CK_NoShowReminderDigestMembers_Ids", "\"SourceEventId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"DigestEventId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"PropertyId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"ReservationId\" <> '00000000-0000-0000-0000-000000000000'::uuid");
+                        });
+                });
+
             modelBuilder.Entity("TheBha.Domain.Notifications.StaffBookingNotificationPreference", b =>
                 {
                     b.Property<Guid>("PropertyId")
@@ -4717,6 +4751,23 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                     b.HasOne("TheBha.Domain.Properties.Property", null)
                         .WithMany()
                         .HasForeignKey("PropertyId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("TheBha.Domain.Notifications.NoShowReminderDigestMember", b =>
+                {
+                    b.HasOne("TheBha.Domain.Notifications.EmailOutboxEvent", null)
+                        .WithMany()
+                        .HasForeignKey("PropertyId", "DigestEventId")
+                        .HasPrincipalKey("PropertyId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("TheBha.Domain.Notifications.EmailOutboxEvent", null)
+                        .WithMany()
+                        .HasForeignKey("PropertyId", "SourceEventId")
+                        .HasPrincipalKey("PropertyId", "Id")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
                 });

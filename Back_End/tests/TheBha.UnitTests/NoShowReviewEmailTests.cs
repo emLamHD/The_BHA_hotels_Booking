@@ -127,22 +127,22 @@ public sealed class NoShowReviewEmailTests
 
     // ---- the text ----------------------------------------------------------------------------------------------------------------
 
-    private static RenderedEmail Render(string property = "The BHA Riverside")
+    private static RenderedEmail Render(string property = "The BHA Riverside", string count = "3")
     {
-        var renderer = new EmailTemplateRenderer([new NoShowReviewEmailTemplate()]);
-        return renderer.Render(NoShowReviewEmail.StaffTemplate, "fr", new Dictionary<string, string>
+        var renderer = new EmailTemplateRenderer([new NoShowReviewDigestEmailTemplate()]);
+        return renderer.Render(NoShowReviewEmail.DigestStaffTemplate, "fr", new Dictionary<string, string>
         {
-            ["propertyName"] = property, ["deadline"] = "22:00 26/07/2026", ["timeZone"] = "Asia/Ho_Chi_Minh", ["arrivalsUrl"] = NoShowReviewEmail.ArrivalsUrl("https://admin.example.test")
+            ["propertyName"] = property, ["count"] = count, ["arrivalsUrl"] = NoShowReviewEmail.ArrivalsUrl("https://admin.example.test")
         });
     }
 
     [Fact]
-    public void The_reminder_is_vietnamese_whatever_locale_is_asked_for_and_has_one_plain_link_and_no_guest_or_booking_data()
+    public void The_digest_is_vietnamese_whatever_locale_is_asked_for_says_how_many_and_has_one_plain_link_and_no_guest_or_booking_data()
     {
         var mail = Render();
         Assert.Equal("vi", mail.ResolvedLocale);
         Assert.Equal("Cần kiểm tra khách chưa đến - The BHA Riverside", mail.Subject);
-        Assert.Contains("Mốc đến hạn: 22:00 26/07/2026 (giờ Asia/Ho_Chi_Minh)", mail.Text);
+        Assert.Contains("Có 3 đơn đặt phòng đã đến hạn kiểm tra khách chưa đến tại The BHA Riverside", mail.Text);
         Assert.Contains("https://admin.example.test/arrivals", mail.Text);
         Assert.Contains("https://admin.example.test/arrivals", mail.Html);
         foreach (var part in new[] { mail.Text, mail.Html })
@@ -170,12 +170,87 @@ public sealed class NoShowReviewEmailTests
     [Fact]
     public void The_template_has_no_placeholder_for_any_guest_booking_or_payment_data()
     {
-        var template = new NoShowReviewEmailTemplate();
+        var template = new NoShowReviewDigestEmailTemplate();
         var all = string.Join(' ', template.Locales.Values.SelectMany(text => new[] { text.Subject, text.Text, text.Html }));
         var placeholders = System.Text.RegularExpressions.Regex.Matches(all, @"\{\{([A-Za-z0-9_]+)\}\}").Select(match => match.Groups[1].Value).Distinct().Order().ToArray();
-        Assert.Equal(["arrivalsUrl", "deadline", "propertyName", "timeZone"], placeholders);
+        Assert.Equal(["arrivalsUrl", "count", "propertyName"], placeholders);
         Assert.Equal(["vi"], template.Locales.Keys.ToArray());
         Assert.Equal("vi", template.DefaultLocale);
+        Assert.Equal("no-show-reminder-digest-staff", template.Key);
+    }
+
+    // ---- PR11F: the digest event --------------------------------------------------------------------------------------------------
+
+    private static readonly DateTimeOffset Slot = DateTimeOffset.Parse("2026-07-26T15:00:00Z");
+
+    [Fact]
+    public void The_digest_event_has_its_type_version_property_one_payload_field_and_a_pinned_id()
+    {
+        var request = BookingEmailEvents.NoShowReviewDigestEvent(Property, Slot);
+        Assert.Equal(Guid.Parse("c55f9638-c957-5c4d-b35c-ee80ab36b2fe"), request.EventId);
+        Assert.Equal("ReservationNoShowReviewDigest", request.EventType);
+        Assert.Equal(1, request.SchemaVersion);
+        Assert.Equal(Property, request.PropertyId);
+        Assert.Equal("""{"slotStartUtc":"2026-07-26T15:00:00.000000Z"}""", request.PayloadJson);
+        Assert.Equal('5', request.EventId.ToString("D")[14]);
+    }
+
+    [Fact]
+    public void A_digest_id_follows_the_property_and_the_slot_and_never_the_offset_or_the_culture()
+    {
+        var baseline = BookingEmailEvents.NoShowReviewDigestEventId(Property, Slot);
+        Assert.Equal(baseline, BookingEmailEvents.NoShowReviewDigestEventId(Property, new DateTimeOffset(2026, 7, 26, 22, 0, 0, TimeSpan.FromHours(7)))); // the same instant
+        Assert.NotEqual(baseline, BookingEmailEvents.NoShowReviewDigestEventId(Guid.Parse("10000000-0000-0000-0000-000000000002"), Slot));
+        Assert.NotEqual(baseline, BookingEmailEvents.NoShowReviewDigestEventId(Property, Slot.AddMinutes(5)));
+        Assert.NotEqual(baseline, BookingEmailEvents.NoShowReviewDueEventId(Property, Reservation, Slot)); // another event type, never a source id
+        var before = (System.Globalization.CultureInfo.CurrentCulture, System.Globalization.CultureInfo.CurrentUICulture);
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.CurrentUICulture = new System.Globalization.CultureInfo("ar-SA");
+            Assert.Equal(baseline, BookingEmailEvents.NoShowReviewDigestEventId(Property, Slot));
+        }
+        finally
+        {
+            (System.Globalization.CultureInfo.CurrentCulture, System.Globalization.CultureInfo.CurrentUICulture) = before;
+        }
+    }
+
+    [Theory]
+    [InlineData("2026-07-26T15:00:00Z", "2026-07-26T15:00:00Z")]
+    [InlineData("2026-07-26T15:04:59.9999999Z", "2026-07-26T15:00:00Z")]
+    [InlineData("2026-07-26T15:05:00Z", "2026-07-26T15:05:00Z")]
+    [InlineData("2026-07-26T16:59:59Z", "2026-07-26T16:55:00Z")]
+    [InlineData("2026-07-26T23:59:59.9999999Z", "2026-07-26T23:55:00Z")]
+    public void A_slot_starts_on_a_five_minute_utc_boundary_and_a_boundary_belongs_to_the_slot_it_starts(string instant, string expected) =>
+        Assert.Equal(DateTimeOffset.Parse(expected), BookingEmailEvents.SlotStart(DateTimeOffset.Parse(instant)));
+
+    [Fact]
+    public void The_digest_payload_is_read_back_and_anything_else_is_refused_with_a_fixed_code()
+    {
+        var request = BookingEmailEvents.NoShowReviewDigestEvent(Property, Slot);
+        Assert.Equal(Slot, NoShowReviewEmail.ReadDigestPayload(Json(request.PayloadJson), request.EventId, Property));
+        foreach (var bad in new[]
+        {
+            """{"slotStartUtc":"2026-07-26T15:00:00.000000Z","x":1}""", """{}""", """[]""", """null""", """{"slotStartUtc":1}""", """{"slotStartUtc":null}""",
+            """{"slotStartUtc":"2026-07-26T15:00:00.000000Z","slotStartUtc":"2026-07-26T15:00:00.000000Z"}""", // a repeated key
+            """{"slotStartUtc":"2026-07-26T15:00:00Z"}""", // not the canonical form
+            """{"slotStartUtc":"2026-07-26T15:03:00.000000Z"}""", // not on a five-minute boundary
+            """{"slotStartUtc":"2026-07-26T15:00:00.000000+00:00"}"""
+        })
+        {
+            Assert.Equal("payload-invalid", Assert.Throws<EmailOutboxEventRejectedException>(() => NoShowReviewEmail.ReadDigestPayload(Json(bad), request.EventId, Property)).Code);
+        }
+
+        Assert.Equal("event-id-mismatch", Assert.Throws<EmailOutboxEventRejectedException>(() => NoShowReviewEmail.ReadDigestPayload(Json(request.PayloadJson), Guid.NewGuid(), Property)).Code);
+        Assert.Equal("event-id-mismatch", Assert.Throws<EmailOutboxEventRejectedException>(() => NoShowReviewEmail.ReadDigestPayload(Json(request.PayloadJson), request.EventId, Guid.Parse("10000000-0000-0000-0000-000000000002"))).Code);
+        Assert.Equal("event-id-mismatch", Assert.Throws<EmailOutboxEventRejectedException>(() => NoShowReviewEmail.ReadDigestPayload(Json(request.PayloadJson), request.EventId, Guid.Empty)).Code);
+    }
+
+    [Fact]
+    public void The_retired_per_booking_purpose_and_the_digest_purpose_are_different_words()
+    {
+        Assert.Equal("no-show-reminder.staff", NoShowReviewEmail.StaffPurpose);
+        Assert.Equal("no-show-reminder.digest.staff", NoShowReviewEmail.DigestStaffPurpose);
     }
 
     // ---- C1: the zone facts the window tests rely on, checked on this runtime ----------------------------------------------------------
