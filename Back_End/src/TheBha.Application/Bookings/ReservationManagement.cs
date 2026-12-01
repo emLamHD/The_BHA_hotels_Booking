@@ -186,7 +186,10 @@ public enum ReservationManagementStatus
     /// <summary>The customer session does not name an account, or a guest has no valid session.</summary>
     Unauthorized,
     NotFound,
-    Conflict
+    Conflict,
+
+    /// <summary>PR12A: the guest's own cancellation took effect, or it had already been cancelled (a replay). Carries no body.</summary>
+    Cancelled
 }
 
 public sealed record ReservationManagementResult(ReservationManagementStatus Status, ReservationManagementDto? Reservation, string? Error)
@@ -202,6 +205,8 @@ public sealed record ReservationManagementResult(ReservationManagementStatus Sta
     public static ReservationManagementResult NotFound(string error) => new(ReservationManagementStatus.NotFound, null, error);
 
     public static ReservationManagementResult Conflict(string error) => new(ReservationManagementStatus.Conflict, null, error);
+
+    public static ReservationManagementResult Cancelled() => new(ReservationManagementStatus.Cancelled, null, null);
 }
 
 public interface IReservationManagementStore
@@ -215,6 +220,13 @@ public interface IReservationManagementStore
         DateOnly arrivalDate,
         TimeOnly arrivalTime,
         CancellationToken cancellationToken);
+
+    /// <summary>
+    /// PR12A: cancels one Direct reservation for its guest or owner. Authorized before the lock, re-authorized and re-judged under the reservation's transition lock, and decided at a clock read after every wait.
+    /// A caller without access gets <see cref="ReservationManagementStatus.Unauthorized"/> (guest) or <see cref="ReservationManagementStatus.NotFound"/> (account); one with access to a booking outside the pilot or at an
+    /// inactive Property gets <see cref="ReservationManagementStatus.NotFound"/>.
+    /// </summary>
+    Task<ReservationManagementResult> CancelAsync(Guid reservationId, ReservationManagementCaller caller, CancellationToken cancellationToken);
 }
 
 public interface IReservationManagement
@@ -227,6 +239,8 @@ public interface IReservationManagement
         string? arrivalDate,
         string? arrivalTime,
         CancellationToken cancellationToken);
+
+    Task<ReservationManagementResult> CancelAsync(Guid reservationId, string? sessionSecret, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -308,6 +322,17 @@ public sealed class ReservationManagement(
         }
 
         return Hide(await store.UpdateEstimatedArrivalAsync(reservationId, caller, date, time, cancellationToken), caller);
+    }
+
+    public async Task<ReservationManagementResult> CancelAsync(Guid reservationId, string? sessionSecret, CancellationToken cancellationToken)
+    {
+        if (!TryResolve(sessionSecret, out var caller, out var error))
+        {
+            return ReservationManagementResult.Unauthorized(error);
+        }
+
+        // No Hide here: the store itself tells "no access" (guest 401, account 404) from "access, but not eligible" (404).
+        return await store.CancelAsync(reservationId, caller, cancellationToken);
     }
 
     private bool TryResolve(string? sessionSecret, out ReservationManagementCaller caller, out string error)

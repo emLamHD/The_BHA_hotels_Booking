@@ -223,6 +223,23 @@ public sealed class ReservationManagementTests
         }
     }
 
+    [Fact]
+    public async Task A_cancel_with_no_credential_never_reaches_the_store_and_a_store_answer_is_passed_on_unchanged()
+    {
+        var store = new RecordingManagementStore { Answer = ReservationManagementResult.NotFound("x") };
+        var guest = new ReservationManagement(new StubCustomer(false, null), store);
+        var secret = new CryptographicGuestAccessTokenGenerator().Generate();
+
+        Assert.Equal(ReservationManagementStatus.Unauthorized, (await guest.CancelAsync(ReservationId, null, CancellationToken.None)).Status);
+        Assert.Equal(ReservationManagementStatus.Unauthorized, (await guest.CancelAsync(ReservationId, "garbage", CancellationToken.None)).Status);
+        Assert.Equal(0, store.Calls);
+
+        Assert.True(ReservationManagementSecrets.TryHashSession(secret, out var hash));
+        // Unlike the read, a guest's NotFound from the store is not turned into a 401: the store already told "no access" from "not eligible".
+        Assert.Equal(ReservationManagementStatus.NotFound, (await guest.CancelAsync(ReservationId, secret, CancellationToken.None)).Status);
+        Assert.Equal(hash, store.Caller!.SessionHash);
+    }
+
     private sealed class RecordingManagementStore : IReservationManagementStore
     {
         public int Calls;
@@ -244,6 +261,13 @@ public sealed class ReservationManagementTests
             Caller = caller;
             Date = arrivalDate;
             Time = arrivalTime;
+            return Task.FromResult(Answer);
+        }
+
+        public Task<ReservationManagementResult> CancelAsync(Guid reservationId, ReservationManagementCaller caller, CancellationToken cancellationToken)
+        {
+            Calls++;
+            Caller = caller;
             return Task.FromResult(Answer);
         }
     }

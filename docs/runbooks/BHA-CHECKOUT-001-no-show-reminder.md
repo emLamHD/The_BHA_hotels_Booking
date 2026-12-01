@@ -92,5 +92,5 @@ Collector: the Property's collector lock (`BookingAdvisoryLockKeys.ForNoShowRemi
 ### Before enabling (for Owner and OC)
 
 - Confirm recipients (Staff addresses or the fallback) exist for the Property and that the Admin_Web origin is the real one.
-- The producer scans only today and yesterday on the Property's clock; the mail is sent only until the end of check-in + 2 days.
+- The producer scans only today and yesterday on the Property's clock. The send window closes at the first UTC instant at which the Property-local date reaches check-in + 2 days.
 - A digest is made at most once per 5-minute slot, so a reminder can be up to about 5 minutes after the deadline (plus the dispatcher's own poll).

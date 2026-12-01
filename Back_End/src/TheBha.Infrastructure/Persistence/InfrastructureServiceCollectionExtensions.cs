@@ -69,7 +69,10 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddScoped<IBookingHoldRead, BookingHoldRead>();
         services.AddScoped<IBookingHoldCancellationStore, BookingHoldCancellationStore>();
         services.AddScoped<IBookingHoldCancellation, BookingHoldCancellation>();
-        services.AddScoped<IReservationCancellationStore, ReservationCancellationStore>();
+        services.AddScoped<ReservationCancellationStore>(); // PR12A: also used directly by the /manage cancel, for the one shared cancellation transaction
+        services.AddScoped<IReservationCancellationStore>(provider => provider.GetRequiredService<ReservationCancellationStore>());
+        // BHA-CHECKOUT-001-PR12A: the self-cancel list (Booking:ReservationManagement:SelfCancel:PropertyIds) for POST /manage/cancel, empty = off everywhere; its own gate, independent of the pilots above.
+        services.AddSingleton((configuration.GetSection(SelfCancelPilotOptions.SectionName).Get<SelfCancelPilotOptions>() ?? new SelfCancelPilotOptions()).Build());
         services.AddScoped<IReservationCheckInStore, ReservationCheckInStore>();
         services.AddScoped<IReservationNoShowStore, ReservationNoShowStore>();
         services.AddScoped<IReservationStaffCancellationStore, ReservationStaffCancellationStore>();
