@@ -12,6 +12,7 @@ public sealed partial class ReservationCheckInMigrationTests
 {
     private const string DigestMigration = "20261130131059_AddNoShowReminderDigest";
     private const string ArrivalRequestsMigration = "20261202081640_AddReservationArrivalRequests";
+    private const string DecisionsMigration = "20261202205401_AddArrivalRequestDecisions";
 
     private static string DigestEventSql(Guid id, string type, Guid property, string status = "Pending") =>
         $"""INSERT INTO "EmailOutboxEvents" ("Id","EventType","SchemaVersion","PropertyId","Payload","Status","FanoutAttempts","NextAttemptAtUtc","CreatedAtUtc"{(status == "Completed" ? ",\"CompletedAtUtc\"" : string.Empty)}) VALUES ('{id}','{type}',1,'{property}',jsonb_build_object('x',1),'{status}',0,now(),now(){(status == "Completed" ? ",now()" : string.Empty)})""";

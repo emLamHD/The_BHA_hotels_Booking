@@ -175,8 +175,25 @@ public sealed class Reservation
     /// <summary>The deadline that applied at the moment of the no-show (<see cref="ReservationNoShowRules"/>), kept so a replay and an audit can show it.</summary>
     public DateTimeOffset? NoShowDeadlineUtc { get; private set; }
 
-    /// <summary>The latest arrival deadline a Staff member approved (PR12 writes it, PR10B only reads it); <c>null</c> = none, the standard cut-off applies.</summary>
+    /// <summary>The latest arrival deadline a Staff member approved (PR12E writes it through <see cref="ExtendArrivalDeadline"/>, PR10B only reads it); <c>null</c> = none, the standard cut-off applies.</summary>
     public DateTimeOffset? ArrivalDeadlineExtendedUntilUtc { get; private set; }
+
+    /// <summary>BHA-CHECKOUT-001-PR12E: moves the approved arrival deadline later, never earlier, for a Confirmed Reservation that has not checked in. Nothing else about the Reservation changes.</summary>
+    public void ExtendArrivalDeadline(DateTimeOffset untilUtc)
+    {
+        if (Status != ReservationStatus.Confirmed || CheckedInAtUtc is not null)
+        {
+            throw new DomainException("Only a Confirmed Reservation that has not checked in can have its arrival deadline extended.");
+        }
+
+        var until = BookingGuard.RequireUtc(untilUtc, nameof(untilUtc));
+        if (ArrivalDeadlineExtendedUntilUtc is { } current && until <= current)
+        {
+            throw new DomainException("An arrival deadline can only be moved later.");
+        }
+
+        ArrivalDeadlineExtendedUntilUtc = until;
+    }
 
     /// <summary>BHA-CHECKOUT-001-PR10C: the fixed text a Staff cancellation puts in <see cref="CancellationReason"/>, because guest-facing contracts return that field. The Staff reason never goes there.</summary>
     public const string StaffCancellationPublicReason = "The booking was cancelled by the property.";

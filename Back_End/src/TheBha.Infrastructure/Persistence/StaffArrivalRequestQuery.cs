@@ -21,7 +21,7 @@ internal sealed class StaffArrivalRequestQuery(TheBhaDbContext dbContext, TimePr
         var nowUtc = timeProvider.GetUtcNow();
         var requests = dbContext.ReservationArrivalRequests.AsNoTracking()
             .Where(request => request.PropertyId == propertyId
-                && request.Status == ArrivalRequestStatus.Pending
+                && request.Status == ArrivalRequestState.Pending
                 && request.ArrivalAtUtc > nowUtc
                 && dbContext.Reservations.Any(reservation => reservation.PropertyId == request.PropertyId
                     && reservation.Id == request.ReservationId
@@ -43,7 +43,7 @@ internal sealed class StaffArrivalRequestQuery(TheBhaDbContext dbContext, TimePr
             row.Id,
             row.ReservationId,
             row.Kind,
-            row.Status,
+            ArrivalRequestStatus.Pending, // the query lists Pending rows only
             row.ArrivalDate,
             row.ArrivalTime.ToString("HH:mm", CultureInfo.InvariantCulture),
             row.TimeZoneId,

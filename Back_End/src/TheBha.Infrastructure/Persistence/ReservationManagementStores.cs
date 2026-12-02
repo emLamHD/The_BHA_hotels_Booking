@@ -354,7 +354,7 @@ internal sealed class ReservationManagementStore(
             .SingleAsync(cancellationToken);
         var existing = await dbContext.ReservationArrivalRequests
             .AsNoTracking()
-            .SingleOrDefaultAsync(item => item.ReservationId == reservationId && item.Kind == kind && item.Status == ArrivalRequestStatus.Pending, cancellationToken);
+            .SingleOrDefaultAsync(item => item.ReservationId == reservationId && item.Kind == kind && item.Status == ArrivalRequestState.Pending, cancellationToken);
 
         // The one clock read, after every query that could have waited.
         var decidedAt = ReservationManagementRules.TruncateToMicroseconds(timeProvider.GetUtcNow());
@@ -424,7 +424,7 @@ internal sealed class ReservationManagementStore(
     }
 
     private static ArrivalRequestDto ToDto(ReservationArrivalRequest request) => new(
-        request.Id, request.Kind, request.ArrivalDate, request.ArrivalTime.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture), request.TimeZoneId, request.SubmittedAtUtc, request.Status);
+        request.Id, request.Kind, request.ArrivalDate, request.ArrivalTime.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture), request.TimeZoneId, request.SubmittedAtUtc, ArrivalRequestStatus.Pending); // only a Pending request is ever created or replayed here
 
     private static ArrivalRequestResult NoArrivalAccess(ReservationManagementCaller caller) =>
         caller.CustomerAccountId is null

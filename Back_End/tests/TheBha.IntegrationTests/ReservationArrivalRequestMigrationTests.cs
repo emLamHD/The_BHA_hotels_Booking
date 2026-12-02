@@ -57,7 +57,7 @@ public sealed partial class ReservationCheckInMigrationTests
         foreach (var (name, sql) in new[]
         {
             ("CK_ReservationArrivalRequests_Kind", RequestSql(seed.UsdDirectId, property, kind: "LateCheckOut")),
-            ("CK_ReservationArrivalRequests_Status", RequestSql(seed.UsdDirectId, property, status: "Approved")),
+            ("CK_ReservationArrivalRequests_Decision", RequestSql(seed.UsdDirectId, property, status: "Archived")), // an unknown status also breaks the status check; PostgreSQL names the first violated check alphabetically, PR12E's shape check. // PR12E widened the set to Approved/Declined: those need a decision (its own migration test)
             ("CK_ReservationArrivalRequests_WholeMinute", RequestSql(seed.UsdDirectId, property, time: "09:00:30")),
             ("CK_ReservationArrivalRequests_TimeZone", RequestSql(seed.UsdDirectId, property, zone: "  ")),
             ("CK_ReservationArrivalRequests_Times", RequestSql(seed.UsdDirectId, property, arrival: "2026-12-19 02:00:00+00")), // not after the submission
@@ -77,7 +77,7 @@ public sealed partial class ReservationCheckInMigrationTests
     public async Task ArrivalRequests_Down_is_refused_while_a_request_exists_cannot_pass_an_open_writer_and_succeeds_on_the_empty_table()
     {
         await using var context = CreateContext();
-        await context.Database.MigrateAsync();
+        await Migrator(context).MigrateAsync(ArrivalRequestsMigration); // this migration's own head: a later migration's Down would otherwise run (and commit) first
         var seed = await SeedAsync(CreateContext);
         async Task<(string Schema, string Rows)> StateAsync() => (await CatalogAsync(), await ScalarAsync<string>("""SELECT count(*) || ':' || coalesce(md5(string_agg(to_jsonb(t)::text, '|' ORDER BY "Id")), '') FROM "ReservationArrivalRequests" t"""));
 

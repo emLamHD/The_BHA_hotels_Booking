@@ -126,7 +126,7 @@ public sealed class ReservationArrivalRequestRulesTests
         var submitted = new DateTimeOffset(2026, 12, 9, 3, 0, 0, TimeSpan.Zero);
         var arrival = new DateTimeOffset(2026, 12, 10, 17, 30, 0, TimeSpan.Zero);
         var request = new ReservationArrivalRequest(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ArrivalRequestKind.AfterHoursArrival, OneNight, new TimeOnly(0, 30), "Asia/Ho_Chi_Minh", arrival, submitted);
-        Assert.Equal(ArrivalRequestStatus.Pending, request.Status);
+        Assert.Equal(ArrivalRequestState.Pending, request.Status);
         Assert.Equal(new TimeOnly(0, 30), request.ArrivalTime);
 
         Assert.Throws<DomainException>(() => new ReservationArrivalRequest(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ArrivalRequestKind.AfterHoursArrival, OneNight, new TimeOnly(0, 30), "Asia/Ho_Chi_Minh", submitted, submitted));
@@ -134,5 +134,87 @@ public sealed class ReservationArrivalRequestRulesTests
         Assert.Throws<DomainException>(() => new ReservationArrivalRequest(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ArrivalRequestKind.EarlyCheckIn, CheckIn, new TimeOnly(9, 0, 30), "Asia/Ho_Chi_Minh", arrival, submitted));
         Assert.Throws<DomainException>(() => new ReservationArrivalRequest(Guid.Empty, Guid.NewGuid(), Guid.NewGuid(), ArrivalRequestKind.EarlyCheckIn, CheckIn, new TimeOnly(9, 0), "Asia/Ho_Chi_Minh", arrival, submitted));
         Assert.Throws<DomainException>(() => new ReservationArrivalRequest(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ArrivalRequestKind.EarlyCheckIn, CheckIn, new TimeOnly(9, 0), " ", arrival, submitted));
+    }
+
+    // ---- BHA-CHECKOUT-001-PR12E: the deadline an approval sets, and the decision on the entity --------------------------------------
+
+    private static (bool Ok, DateTimeOffset Deadline, bool Extends) Approved(string time, int dayOffset = 0, DateTimeOffset? extended = null, TimeZoneInfo? zone = null, DateTimeOffset? storedInstant = null, DateOnly? checkOut = null)
+    {
+        var date = CheckIn.AddDays(dayOffset);
+        var wall = TimeOnly.Parse(time);
+        var instant = storedInstant ?? new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(date.ToDateTime(wall), Hcm), TimeSpan.Zero);
+        var ok = ReservationArrivalRequestRules.TryApprovedDeadline(CheckIn, checkOut ?? OneNight, In, Out, zone ?? Hcm, date, wall, instant, extended, out var deadline, out var extends);
+        return (ok, deadline, extends);
+    }
+
+    private static DateTimeOffset HcmAt(int dayOffset, string time) => new(TimeZoneInfo.ConvertTimeToUtc(CheckIn.AddDays(dayOffset).ToDateTime(TimeOnly.Parse(time)), Hcm), TimeSpan.Zero);
+
+    [Theory]
+    [InlineData("22:01", 0)] // just after the standard 22:00
+    [InlineData("23:30", 0)]
+    [InlineData("00:30", 1)] // past midnight
+    [InlineData("11:59", 1)] // the last minute before the check-out time
+    public void An_approval_sets_the_deadline_to_exactly_the_requested_instant_when_that_is_later_than_the_standard_one(string time, int dayOffset)
+    {
+        var (ok, deadline, extends) = Approved(time, dayOffset);
+        Assert.True(ok);
+        Assert.True(extends);
+        Assert.Equal(HcmAt(dayOffset, time), deadline); // no allowance added, no time from the Manager
+    }
+
+    [Fact]
+    public void An_approval_never_shortens_a_deadline_and_only_asks_for_a_write_when_it_lengthens_one()
+    {
+        var requested = HcmAt(0, "23:30");
+        Assert.Equal((true, HcmAt(1, "06:00"), false), Approved("23:30", extended: HcmAt(1, "06:00"))); // a later one is kept
+        Assert.Equal((true, requested, false), Approved("23:30", extended: requested)); // an equal one needs no write
+        Assert.Equal((true, requested, true), Approved("23:30", extended: HcmAt(0, "22:30"))); // an earlier one is lengthened
+        Assert.Equal((true, requested, true), Approved("23:30", extended: HcmAt(0, "21:00"))); // one below the standard cut-off counts as none
+    }
+
+    [Fact]
+    public void An_approval_is_refused_when_the_stored_instant_no_longer_fits_the_stay_and_the_zone()
+    {
+        Assert.False(Approved("23:30", zone: TimeZoneInfo.FindSystemTimeZoneById("Asia/Tokyo")).Ok); // the zone changed: the same wall time is another instant
+        Assert.False(Approved("23:30", storedInstant: HcmAt(0, "23:31")).Ok);
+        Assert.False(Approved("22:00").Ok); // at 22:00 the no-show cut-off applies, it is not an after-hours time
+        Assert.False(Approved("12:00", 1).Ok); // at the check-out time the stay is over
+        Assert.False(Approved("23:30", checkOut: CheckIn).Ok); // a stay that no longer has a night
+        Assert.False(Approved("23:30", 2, checkOut: OneNight.AddDays(2)).Ok); // a date the stay does not allow
+    }
+
+    private static ReservationArrivalRequest AfterHours(DateTimeOffset? arrival = null, ArrivalRequestKind kind = ArrivalRequestKind.AfterHoursArrival) =>
+        new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), kind, CheckIn, new TimeOnly(23, 30), "Asia/Ho_Chi_Minh", arrival ?? HcmAt(0, "23:30"), HcmAt(-2, "10:00"));
+
+    [Fact]
+    public void A_decision_is_written_once_by_a_Staff_actor_before_the_requested_instant_and_a_refusal_changes_nothing()
+    {
+        var staff = Guid.NewGuid();
+        var decidedAt = HcmAt(0, "22:30");
+        var approved = AfterHours();
+        approved.Approve(staff, decidedAt, HcmAt(0, "23:30"));
+        Assert.Equal((ArrivalRequestState.Approved, staff, decidedAt, (DateTimeOffset?)HcmAt(0, "23:30")), (approved.Status, approved.DecidedByStaffId, approved.DecidedAtUtc, approved.ApprovedNoShowDeadlineUtc));
+        Assert.Throws<DomainException>(() => approved.Decline(staff, decidedAt)); // once
+        Assert.Throws<DomainException>(() => approved.Approve(staff, decidedAt, HcmAt(0, "23:30")));
+
+        var declined = AfterHours();
+        declined.Decline(staff, decidedAt);
+        Assert.Equal((ArrivalRequestState.Declined, staff, (DateTimeOffset?)null), (declined.Status, declined.DecidedByStaffId, declined.ApprovedNoShowDeadlineUtc));
+
+        void Refused(Action<ReservationArrivalRequest> act, ReservationArrivalRequest? target = null)
+        {
+            target ??= AfterHours();
+            Assert.Throws<DomainException>(() => act(target));
+            Assert.Equal((ArrivalRequestState.Pending, (Guid?)null, (DateTimeOffset?)null, (DateTimeOffset?)null), (target.Status, target.DecidedByStaffId, target.DecidedAtUtc, target.ApprovedNoShowDeadlineUtc));
+        }
+
+        Refused(request => request.Approve(Guid.Empty, decidedAt, HcmAt(0, "23:30")));
+        Refused(request => request.Approve(staff, HcmAt(0, "23:30"), HcmAt(0, "23:30"))); // at the requested instant
+        Refused(request => request.Decline(staff, HcmAt(0, "23:31"))); // after it
+        Refused(request => request.Decline(staff, HcmAt(-2, "09:59"))); // before it was submitted
+        Refused(request => request.Approve(staff, decidedAt, HcmAt(0, "23:29"))); // a deadline shorter than the requested arrival
+        Refused(request => request.Approve(staff, decidedAt.ToOffset(TimeSpan.FromHours(7)), HcmAt(0, "23:30"))); // not UTC
+        Refused(request => request.Approve(staff, decidedAt, HcmAt(0, "23:30").ToOffset(TimeSpan.FromHours(7))));
+        Refused(request => request.Decline(staff, decidedAt), AfterHours(kind: ArrivalRequestKind.EarlyCheckIn, arrival: HcmAt(0, "09:00"))); // EarlyCheckIn is not decided here
     }
 }

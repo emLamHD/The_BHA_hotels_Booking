@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 using TheBha.Domain.Bookings;
+using TheBha.Infrastructure.Identity;
 
 namespace TheBha.Infrastructure.Persistence.Configurations;
 
@@ -100,6 +101,7 @@ internal sealed class ReservationArrivalEstimateConfiguration : IEntityTypeConfi
 /// <summary>
 /// BHA-CHECKOUT-001-PR12C: a received (Pending) early check-in or after-hours arrival request. It names a Reservation of its own Property (composite FK, Restrict), carries a known kind and the one status this slice has,
 /// a whole-minute wall time with its zone, and an instant after the one it was submitted at. At most one Pending request of each kind per reservation is the database's own rule (partial unique index).
+/// PR12E: a terminal row (Approved / Declined) is only ever an after-hours request with its Staff actor (FK, Restrict) and decision time before the requested instant; an Approved one also keeps the deadline it set (never before that instant).
 /// </summary>
 internal sealed class ReservationArrivalRequestConfiguration : IEntityTypeConfiguration<ReservationArrivalRequest>
 {
@@ -111,7 +113,14 @@ internal sealed class ReservationArrivalRequestConfiguration : IEntityTypeConfig
                 "CK_ReservationArrivalRequests_Ids",
                 "\"Id\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"PropertyId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"ReservationId\" <> '00000000-0000-0000-0000-000000000000'::uuid");
             table.HasCheckConstraint("CK_ReservationArrivalRequests_Kind", "\"Kind\" IN ('EarlyCheckIn', 'AfterHoursArrival')");
-            table.HasCheckConstraint("CK_ReservationArrivalRequests_Status", "\"Status\" IN ('Pending')");
+            table.HasCheckConstraint("CK_ReservationArrivalRequests_Status", "\"Status\" IN ('Pending', 'Approved', 'Declined')");
+            table.HasCheckConstraint(
+                "CK_ReservationArrivalRequests_Decision",
+                "(\"Status\" = 'Pending' AND \"DecidedByStaffId\" IS NULL AND \"DecidedAtUtc\" IS NULL AND \"ApprovedNoShowDeadlineUtc\" IS NULL) OR " +
+                "(\"Status\" IN ('Approved', 'Declined') AND \"Kind\" = 'AfterHoursArrival' AND \"DecidedByStaffId\" IS NOT NULL AND \"DecidedByStaffId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND " +
+                "\"DecidedAtUtc\" IS NOT NULL AND \"DecidedAtUtc\" >= \"SubmittedAtUtc\" AND \"DecidedAtUtc\" < \"ArrivalAtUtc\" AND " +
+                "((\"Status\" = 'Approved' AND \"ApprovedNoShowDeadlineUtc\" IS NOT NULL AND \"ApprovedNoShowDeadlineUtc\" >= \"ArrivalAtUtc\") OR " +
+                "(\"Status\" = 'Declined' AND \"ApprovedNoShowDeadlineUtc\" IS NULL)))");
             table.HasCheckConstraint("CK_ReservationArrivalRequests_TimeZone", "btrim(\"TimeZoneId\") <> ''");
             table.HasCheckConstraint("CK_ReservationArrivalRequests_WholeMinute", "date_part('second', \"ArrivalTime\") = 0");
             table.HasCheckConstraint("CK_ReservationArrivalRequests_Times", "\"ArrivalAtUtc\" > \"SubmittedAtUtc\"");
@@ -125,6 +134,8 @@ internal sealed class ReservationArrivalRequestConfiguration : IEntityTypeConfig
         builder.Property(request => request.TimeZoneId).HasMaxLength(100).IsRequired();
         builder.Property(request => request.ArrivalAtUtc).HasColumnType("timestamp with time zone");
         builder.Property(request => request.SubmittedAtUtc).HasColumnType("timestamp with time zone");
+        builder.Property(request => request.DecidedAtUtc).HasColumnType("timestamp with time zone");
+        builder.Property(request => request.ApprovedNoShowDeadlineUtc).HasColumnType("timestamp with time zone");
         builder.HasIndex(request => new { request.ReservationId, request.Kind }).IsUnique().HasFilter("\"Status\" = 'Pending'");
         builder.HasIndex(request => new { request.PropertyId, request.ReservationId });
 
@@ -132,6 +143,10 @@ internal sealed class ReservationArrivalRequestConfiguration : IEntityTypeConfig
             .WithMany()
             .HasForeignKey(request => new { request.PropertyId, request.ReservationId })
             .HasPrincipalKey(reservation => new { reservation.PropertyId, reservation.Id })
+            .OnDelete(DeleteBehavior.Restrict);
+        builder.HasOne<StaffAccount>()
+            .WithMany()
+            .HasForeignKey(request => request.DecidedByStaffId)
             .OnDelete(DeleteBehavior.Restrict);
     }
 }

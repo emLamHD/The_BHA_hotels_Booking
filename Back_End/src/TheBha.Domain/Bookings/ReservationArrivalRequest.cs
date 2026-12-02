@@ -11,10 +11,28 @@ public enum ArrivalRequestKind
     AfterHoursArrival
 }
 
-/// <summary>PR12C only receives a request: it is <see cref="Pending"/> (received, not approved). Approving or declining is a later slice and adds its own values.</summary>
+/// <summary>
+/// What the guest intake (PR12C) and the Staff queue (PR12D) publish: a request they show is always <see cref="Pending"/> = received, not decided. Frozen on purpose: the decided states live in <see cref="ArrivalRequestState"/>,
+/// so those two published contracts do not grow values they never return.
+/// </summary>
 public enum ArrivalRequestStatus
 {
     Pending
+}
+
+/// <summary>BHA-CHECKOUT-001-PR12E: the stored state of a request. <see cref="Approved"/> and <see cref="Declined"/> are only ever written by a Manager's decision on an <see cref="ArrivalRequestKind.AfterHoursArrival"/> request.</summary>
+public enum ArrivalRequestState
+{
+    Pending,
+    Approved,
+    Declined
+}
+
+/// <summary>What a Manager decides on a Pending after-hours request. The two names exactly as written, nothing else.</summary>
+public enum ArrivalRequestDecision
+{
+    Approve,
+    Decline
 }
 
 /// <summary>Why a requested arrival cannot be taken. <see cref="None"/> means the date and time fit the request's kind.</summary>
@@ -93,12 +111,46 @@ public static class ReservationArrivalRequestRules
 
     /// <summary>A new request must name an instant strictly after the one it is decided at.</summary>
     public static bool IsAhead(DateTimeOffset arrivalAtUtc, DateTimeOffset decidedAtUtc) => arrivalAtUtc > decidedAtUtc;
+
+    /// <summary>
+    /// BHA-CHECKOUT-001-PR12E: the no-show deadline that applies once an after-hours request is approved, and whether the booking's stored extension must move. The stored <paramref name="arrivalAtUtc"/> is re-checked against
+    /// the stay and the Property's zone as they are now (it must still mean the same instant), and the standard 22:00 cut-off must exist exactly once in that zone, so a deadline is never a guess. <c>false</c> = refuse and write
+    /// nothing. The deadline never gets shorter: it is the later of what applies today (<see cref="ReservationNoShowRules.DeadlineUtc"/>) and the requested instant, with no allowance added.
+    /// </summary>
+    public static bool TryApprovedDeadline(
+        DateOnly checkIn,
+        DateOnly checkOut,
+        TimeOnly checkInTime,
+        TimeOnly checkOutTime,
+        TimeZoneInfo timeZone,
+        DateOnly arrivalDate,
+        TimeOnly arrivalTime,
+        DateTimeOffset arrivalAtUtc,
+        DateTimeOffset? extendedUntilUtc,
+        out DateTimeOffset deadlineUtc,
+        out bool extends)
+    {
+        deadlineUtc = default;
+        extends = false;
+        var cutoff = checkIn.ToDateTime(ReservationNoShowRules.DefaultCutoff, DateTimeKind.Unspecified);
+        if (timeZone.IsInvalidTime(cutoff) || timeZone.IsAmbiguousTime(cutoff) ||
+            Resolve(ArrivalRequestKind.AfterHoursArrival, checkIn, checkOut, checkInTime, checkOutTime, timeZone, arrivalDate, arrivalTime, out var resolved) != ArrivalRequestRefusal.None ||
+            resolved != arrivalAtUtc)
+        {
+            return false;
+        }
+
+        var current = ReservationNoShowRules.DeadlineUtc(checkIn, timeZone, extendedUntilUtc);
+        extends = arrivalAtUtc > current;
+        deadlineUtc = extends ? arrivalAtUtc : current;
+        return true;
+    }
 }
 
 /// <summary>
-/// A guest's request for an early check-in or an after-hours arrival, received and waiting (<see cref="ArrivalRequestStatus.Pending"/>). Operational data: the date and time are the Property's wall clock with the zone id
+/// A guest's request for an early check-in or an after-hours arrival, received and waiting (<see cref="ArrivalRequestState.Pending"/>). Operational data: the date and time are the Property's wall clock with the zone id
 /// copied at write time, and <see cref="ArrivalAtUtc"/> is the instant they meant, decided once. At most one Pending request of each kind per reservation (a partial unique index). Nothing here approves, extends a deadline
-/// or opens a check-in.
+/// or opens a check-in. PR12E: a Manager's decision (<see cref="Approve"/> / <see cref="Decline"/>) is written once, with the Staff actor, the server time and, for an approval, the deadline that then applied.
 /// </summary>
 public sealed class ReservationArrivalRequest
 {
@@ -133,7 +185,7 @@ public sealed class ReservationArrivalRequest
             throw new DomainException("A new arrival request must name an instant after the one it was submitted at.");
         }
 
-        Status = ArrivalRequestStatus.Pending;
+        Status = ArrivalRequestState.Pending;
     }
 
     public Guid Id { get; private set; }
@@ -145,5 +197,47 @@ public sealed class ReservationArrivalRequest
     public string TimeZoneId { get; private set; } = string.Empty;
     public DateTimeOffset ArrivalAtUtc { get; private set; }
     public DateTimeOffset SubmittedAtUtc { get; private set; }
-    public ArrivalRequestStatus Status { get; private set; }
+    public ArrivalRequestState Status { get; private set; }
+
+    /// <summary>The Staff member who decided it (the audit actor); <c>null</c> while <see cref="ArrivalRequestState.Pending"/>. Internal: no guest-facing contract returns it.</summary>
+    public Guid? DecidedByStaffId { get; private set; }
+
+    /// <summary>When it was decided (server clock, UTC); <c>null</c> while Pending.</summary>
+    public DateTimeOffset? DecidedAtUtc { get; private set; }
+
+    /// <summary>The no-show deadline that applied right after an approval, kept so a replay and an audit show it even if the booking changes later; <c>null</c> unless Approved.</summary>
+    public DateTimeOffset? ApprovedNoShowDeadlineUtc { get; private set; }
+
+    /// <summary>Approves a Pending after-hours request. <paramref name="decidedAtUtc"/> is the server clock and <paramref name="noShowDeadlineUtc"/> comes from <see cref="ReservationArrivalRequestRules.TryApprovedDeadline"/>; neither is request data.</summary>
+    public void Approve(Guid staffId, DateTimeOffset decidedAtUtc, DateTimeOffset noShowDeadlineUtc)
+    {
+        var deadline = BookingGuard.RequireUtc(noShowDeadlineUtc, nameof(noShowDeadlineUtc));
+        if (deadline < ArrivalAtUtc)
+        {
+            throw new DomainException("An approved deadline cannot be earlier than the requested arrival.");
+        }
+
+        Decide(ArrivalRequestState.Approved, staffId, decidedAtUtc);
+        ApprovedNoShowDeadlineUtc = deadline;
+    }
+
+    public void Decline(Guid staffId, DateTimeOffset decidedAtUtc) => Decide(ArrivalRequestState.Declined, staffId, decidedAtUtc);
+
+    private void Decide(ArrivalRequestState terminal, Guid staffId, DateTimeOffset decidedAtUtc)
+    {
+        if (Status != ArrivalRequestState.Pending || Kind != ArrivalRequestKind.AfterHoursArrival)
+        {
+            throw new DomainException("Only a Pending after-hours arrival request can be decided.");
+        }
+
+        var at = BookingGuard.RequireUtc(decidedAtUtc, nameof(decidedAtUtc));
+        if (at < SubmittedAtUtc || !ReservationArrivalRequestRules.IsAhead(ArrivalAtUtc, at))
+        {
+            throw new DomainException("A request is decided after it was submitted and before its requested arrival.");
+        }
+
+        DecidedByStaffId = DomainGuard.RequiredId(staffId, nameof(staffId));
+        DecidedAtUtc = at;
+        Status = terminal;
+    }
 }
