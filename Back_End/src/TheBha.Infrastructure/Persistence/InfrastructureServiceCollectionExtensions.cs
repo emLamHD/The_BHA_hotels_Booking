@@ -86,6 +86,7 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddSingleton((configuration.GetSection(ArrivalsPilotOptions.SectionName).Get<ArrivalsPilotOptions>() ?? new ArrivalsPilotOptions()).Build());
         services.AddScoped<IReservationArrivalsQuery, ReservationArrivalsQuery>();
         services.AddScoped<IStaffArrivalRequestQuery, StaffArrivalRequestQuery>(); // BHA-CHECKOUT-001-PR12D: read only, behind the same arrival-request gate as the intake.
+        services.AddScoped<IStaffArrivalRequestDecisionStore, StaffArrivalRequestDecisionStore>(); // BHA-CHECKOUT-001-PR12E: the Manager's decision, behind the same gate.
         // BHA-CHECKOUT-001-PR11D: the no-show review reminder PRODUCER (queues an internal outbox event only). Off by default (Booking:NoShowReminders:WorkerEnabled=false, PropertyIds empty); needs the Arrivals AND no-show pilots too.
         // Not ready to switch on before PR11E (handler, template, recipients, pre-send guards).
         var noShowReminders = (configuration.GetSection(NoShowReminderOptions.SectionName).Get<NoShowReminderOptions>() ?? new NoShowReminderOptions()).Build(); // throws at start-up on a bad list or origin, never printing the value

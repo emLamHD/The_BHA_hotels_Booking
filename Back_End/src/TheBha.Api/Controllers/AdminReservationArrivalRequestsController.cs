@@ -1,5 +1,7 @@
 using System.Globalization;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Filters;
 using TheBha.Api.Authentication;
 using TheBha.Application.Bookings;
 
@@ -10,10 +12,16 @@ namespace TheBha.Api.Controllers;
 /// <see cref="StaffPermission.ReservationArrivalsRead"/> at the route's Property, checked before the query string is read (401 without a Staff session, 403 without the permission or with a membership of another
 /// Property); the route does not exist in LocalGate mode, nor for a Property outside <c>Booking:ReservationManagement:ArrivalRequests:PropertyIds</c> (404), nor for an inactive Property (404, also before the query string is validated). Read only: no approval, decline, deadline or check-in change here.
 /// The query string is parsed here, after the gate and the active-Property check, so a malformed cursor never answers 400 for a closed route.
+/// <para>
+/// BHA-CHECKOUT-001-PR12E adds <c>POST {requestId}/decision</c>: a Manager (<see cref="StaffPermission.ReservationArrivalRequestDecide"/>) approves or declines a Pending <c>AfterHoursArrival</c> request of a Direct booking. Order of answers:
+/// 401 (no Staff session) → 403 (no permission here, FrontDesk included) → 404 (LocalGate, a Property outside the gate or inactive; decided by <see cref="ArrivalRequestDecisionGateFilter"/> before the body is bound) → 400 (body) →
+/// 404 (no such request in this Property, an EarlyCheckIn request, a Hold-sourced booking: all alike, nothing disclosed) → 409 (a business conflict, only after the scope is proven). The body is <c>{"decision":"Approve"|"Decline"}</c>
+/// and nothing else: the actor is the verified Staff session, the time and the no-show deadline are the server's.
+/// </para>
 /// </summary>
 [ApiController]
 [Route("api/admin/v1/properties/{propertyId:guid}/arrival-requests")]
-public sealed class AdminReservationArrivalRequestsController(IStaffArrivalRequestQuery query, ArrivalRequestPilot pilot) : ControllerBase
+public sealed class AdminReservationArrivalRequestsController(IStaffArrivalRequestQuery query, ArrivalRequestPilot pilot, IStaffArrivalRequestDecisionStore decisions) : ControllerBase
 {
     private const int DefaultLimit = 50;
     private const int MaxLimit = 100;
@@ -58,6 +66,40 @@ public sealed class AdminReservationArrivalRequestsController(IStaffArrivalReque
         return Ok(await query.GetAsync(propertyId, pageSize, after, cancellationToken));
     }
 
+    /// <remarks>
+    /// <c>200</c> both when this call recorded the decision and when the request was already decided the same way (<c>replayed</c>: nothing written, the original time and deadline). <c>409</c>: decided the other way, the requested
+    /// time has come, the booking was cancelled, ended as a no-show or checked in, or the stay and the Property's zone no longer give a safe deadline. Approving moves the booking's no-show deadline to the requested time when that is
+    /// later than the one that applies; it never shortens it. Declining changes nothing but the request.
+    /// </remarks>
+    [HttpPost("{requestId:guid}/decision")]
+    [IgnoreAntiforgeryToken]
+    [StaffCalendarPermission(StaffPermission.ReservationArrivalRequestDecide, typeof(WebsiteClosedInLocalGateFilter))]
+    [ServiceFilter(typeof(ArrivalRequestDecisionGateFilter), Order = 10)]
+    [ProducesResponseType(typeof(StaffArrivalRequestDecisionDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ValidationProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(void), StatusCodes.Status404NotFound)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
+    public async Task<ActionResult<StaffArrivalRequestDecisionDto>> Decide(Guid propertyId, Guid requestId, [FromBody] ArrivalRequestDecisionApiRequest? body, CancellationToken cancellationToken)
+    {
+        if (!ArrivalRequestDecisions.TryParse(body?.Decision, out var decision))
+        {
+            ModelState.AddModelError(nameof(body.Decision), "decision must be Approve or Decline.");
+            return ValidationProblem(ModelState);
+        }
+
+        var staff = StaffCalendarWriteContext.For(HttpContext, propertyId)
+            ?? throw new InvalidOperationException("An arrival request decision ran without its Staff authorization filter.");
+        var result = await decisions.DecideAsync(propertyId, requestId, staff.StaffId, decision, cancellationToken);
+        return result.Status switch
+        {
+            StaffArrivalRequestDecisionStatus.Decided or StaffArrivalRequestDecisionStatus.Replayed => Ok(result.Decision),
+            StaffArrivalRequestDecisionStatus.NotFound => NotFound(),
+            _ => Problem(statusCode: StatusCodes.Status409Conflict, title: "Arrival request decision conflict", detail: result.Error)
+        };
+    }
+
     /// <summary>Strict: one value each, no padding or other formats; the pair is both or neither. Unknown parameters are ignored.</summary>
     private bool TryReadPaging(out int limit, out StaffArrivalRequestCursorDto? after)
     {
@@ -91,5 +133,29 @@ public sealed class AdminReservationArrivalRequestsController(IStaffArrivalReque
 
         after = new StaffArrivalRequestCursorDto(at, id);
         return true;
+    }
+}
+
+/// <summary>The decision body: exactly <c>decision</c>, <c>Approve</c> or <c>Decline</c> (ordinal). An unknown member is a 400, so no actor, deadline, time, fee or reason can be sent.</summary>
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record ArrivalRequestDecisionApiRequest(string? Decision);
+
+/// <summary>
+/// BHA-CHECKOUT-001-PR12E: for the decision route only, the gate (<c>Booking:ReservationManagement:ArrivalRequests:PropertyIds</c>) and the Property's active flag, as a resource filter so they answer 404 before model binding, the way
+/// the read route does: a closed route never answers 400 for a malformed body. It runs after the Staff permission filter (order 10 against its 0), so a caller without the right still gets 403, not 404.
+/// </summary>
+public sealed class ArrivalRequestDecisionGateFilter(ArrivalRequestPilot pilot, IStaffArrivalRequestQuery query) : IAsyncResourceFilter
+{
+    public async Task OnResourceExecutionAsync(ResourceExecutingContext context, ResourceExecutionDelegate next)
+    {
+        context.HttpContext.Response.Headers.CacheControl = "no-store";
+        if (!Guid.TryParse(context.RouteData.Values["propertyId"]?.ToString(), out var propertyId) || !pilot.Allows(propertyId) ||
+            !await query.IsActivePropertyAsync(propertyId, context.HttpContext.RequestAborted))
+        {
+            context.Result = new NotFoundResult();
+            return;
+        }
+
+        await next();
     }
 }

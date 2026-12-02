@@ -445,7 +445,8 @@ public sealed partial class ReservationCheckInTests
         Assert.Equal(["afterArrivalAtUtc", "afterRequestId", "limit"], query.Select(parameter => parameter.GetProperty("name").GetString()!).Order(StringComparer.Ordinal).ToArray());
         Assert.All(query, parameter => Assert.False(parameter.TryGetProperty("required", out var required) && required.GetBoolean())); // all optional
         Assert.Equal(["200", "400", "401", "403", "404"], route.GetProperty("get").GetProperty("responses").EnumerateObject().Select(response => response.Name).Order().ToArray());
-        Assert.Equal(["/api/admin/v1/properties/{propertyId}/arrival-requests"], paths.EnumerateObject().Select(path => path.Name).Where(name => name.Contains("arrival-requests", StringComparison.Ordinal) && name.StartsWith("/api/admin/", StringComparison.Ordinal)).ToArray());
+        // PR12E added the one decision POST (covered by its own tests); the read stays this one GET.
+        Assert.Equal(["/api/admin/v1/properties/{propertyId}/arrival-requests", "/api/admin/v1/properties/{propertyId}/arrival-requests/{requestId}/decision"], paths.EnumerateObject().Select(path => path.Name).Where(name => name.Contains("arrival-requests", StringComparison.Ordinal) && name.StartsWith("/api/admin/", StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToArray());
         var schemas = swagger.GetProperty("components").GetProperty("schemas");
         string[] Fields(string schema) => schemas.GetProperty(schema).GetProperty("properties").EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal).ToArray();
         Assert.Equal(QueueFields, Fields("StaffArrivalRequestsDto"));

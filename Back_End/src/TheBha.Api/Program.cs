@@ -183,6 +183,9 @@ builder.Services.AddScoped(_ => new StaffRequestBoundaryFilter(cors.AdminOrigins
 // ADR 0009: the booking-promotion routes carry StaffCalendarPermission (a Property role decides) and do not exist in LocalGate mode.
 builder.Services.AddSingleton<WebsiteClosedInLocalGateFilter>();
 
+// BHA-CHECKOUT-001-PR12E: the arrival-request decision route's gate and active-Property check, applied with [ServiceFilter] on that one action.
+builder.Services.AddScoped<ArrivalRequestDecisionGateFilter>();
+
 var dataProtectionKeysPath = builder.Configuration["DataProtection:KeysPath"];
 if (builder.Environment.IsProduction() && string.IsNullOrWhiteSpace(dataProtectionKeysPath))
 {
