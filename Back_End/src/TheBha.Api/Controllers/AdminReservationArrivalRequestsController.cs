@@ -8,8 +8,8 @@ namespace TheBha.Api.Controllers;
 /// <summary>
 /// BHA-CHECKOUT-001-PR12D: the Staff queue of guest arrival requests (early check-in, after-hours arrival) that were received (<c>Pending</c> = received, not approved) and whose requested instant has not yet come. Needs
 /// <see cref="StaffPermission.ReservationArrivalsRead"/> at the route's Property, checked before the query string is read (401 without a Staff session, 403 without the permission or with a membership of another
-/// Property); the route does not exist in LocalGate mode, nor for a Property outside <c>Booking:ReservationManagement:ArrivalRequests:PropertyIds</c> (404). Read only: no approval, decline, deadline or check-in change here.
-/// The query string is parsed here, after the gate, so a malformed cursor never answers 400 for a closed route.
+/// Property); the route does not exist in LocalGate mode, nor for a Property outside <c>Booking:ReservationManagement:ArrivalRequests:PropertyIds</c> (404), nor for an inactive Property (404, also before the query string is validated). Read only: no approval, decline, deadline or check-in change here.
+/// The query string is parsed here, after the gate and the active-Property check, so a malformed cursor never answers 400 for a closed route.
 /// </summary>
 [ApiController]
 [Route("api/admin/v1/properties/{propertyId:guid}/arrival-requests")]
@@ -41,6 +41,12 @@ public sealed class AdminReservationArrivalRequestsController(IStaffArrivalReque
             return NotFound();
         }
 
+        // Before the paging is validated: a Property that is not active is a 404 whatever the query string says. This is the route's one read of the active flag; GetAsync does not repeat it.
+        if (!await query.IsActivePropertyAsync(propertyId, cancellationToken))
+        {
+            return NotFound();
+        }
+
         if (!TryReadPaging(out var pageSize, out var after))
         {
             return Problem(
@@ -49,8 +55,7 @@ public sealed class AdminReservationArrivalRequestsController(IStaffArrivalReque
                 detail: $"limit must be a whole number from 1 to {MaxLimit}, and afterArrivalAtUtc and afterRequestId must be sent together, as a UTC instant and a GUID.");
         }
 
-        var result = await query.GetAsync(propertyId, pageSize, after, cancellationToken);
-        return result is null ? NotFound() : Ok(result);
+        return Ok(await query.GetAsync(propertyId, pageSize, after, cancellationToken));
     }
 
     /// <summary>Strict: one value each, no padding or other formats; the pair is both or neither. Unknown parameters are ignored.</summary>

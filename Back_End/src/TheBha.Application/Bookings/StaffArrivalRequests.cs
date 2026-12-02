@@ -26,6 +26,9 @@ public sealed record StaffArrivalRequestsDto(Guid PropertyId, IReadOnlyList<Staf
 /// <summary>BHA-CHECKOUT-001-PR12D: the read-only queue of a Property's still-relevant arrival requests.</summary>
 public interface IStaffArrivalRequestQuery
 {
-    /// <summary><c>null</c> when the Property does not exist or is inactive. <paramref name="limit"/> is already validated (1–100).</summary>
-    Task<StaffArrivalRequestsDto?> GetAsync(Guid propertyId, int limit, StaffArrivalRequestCursorDto? after, CancellationToken cancellationToken);
+    /// <summary>One read of the Property's active flag, made by the caller before it validates the paging parameters. <c>false</c> when the Property does not exist or is inactive.</summary>
+    Task<bool> IsActivePropertyAsync(Guid propertyId, CancellationToken cancellationToken);
+
+    /// <summary>One page. <paramref name="limit"/> is already validated (1–100) and the Property already proven active by <see cref="IsActivePropertyAsync"/>.</summary>
+    Task<StaffArrivalRequestsDto> GetAsync(Guid propertyId, int limit, StaffArrivalRequestCursorDto? after, CancellationToken cancellationToken);
 }

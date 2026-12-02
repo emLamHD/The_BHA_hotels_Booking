@@ -1,11 +1,16 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Data.Common;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using TheBha.Api;
 using TheBha.Api.Authentication;
 using TheBha.Domain.Bookings;
 using TheBha.Infrastructure.Identity;
+using TheBha.Infrastructure.Persistence;
 
 namespace TheBha.IntegrationTests;
 
@@ -21,11 +26,11 @@ public sealed partial class ReservationCheckInTests
 
     private static string QueueUrl(Guid property, string query = "") => $"/api/admin/v1/properties/{property}/arrival-requests{query}";
 
-    private (WebApplicationFactory<Program> Host, HttpClient Client) QueueHost(AdminCalendarAccessMode mode = AdminCalendarAccessMode.Staff, params Guid[] properties)
+    private (WebApplicationFactory<Program> Host, HttpClient Client) QueueHost(AdminCalendarAccessMode mode = AdminCalendarAccessMode.Staff, Action<IServiceCollection>? services = null, params Guid[] properties)
     {
         var settings = new List<(string Key, string Value)> { (AdminCalendarAccess.ModeKey, mode.ToString()), ("StaffAuthentication:LoginRateLimiting:PermitLimit", "10000") };
         settings.AddRange(properties.Select((id, index) => ($"Booking:ReservationManagement:ArrivalRequests:PropertyIds:{index}", id.ToString())));
-        var host = Host(false, SpyOnHints, [.. settings]);
+        var host = Host(false, builder => { SpyOnHints(builder); if (services is not null) builder.ConfigureServices(services); }, [.. settings]);
         return (host, host.CreateClient(new WebApplicationFactoryClientOptions { BaseAddress = new Uri("https://localhost"), AllowAutoRedirect = false, HandleCookies = false }));
     }
 
@@ -75,7 +80,7 @@ public sealed partial class ReservationCheckInTests
         await AddRequestAsync(reservation, ArrivalRequestKind.EarlyCheckIn, Local(CheckIn, "09:00"));
         await WebsiteAccessAsync(rig, Outsider); // a global right alone is never a Property right
         await Cli(rig.Host, "--email", "gone@example.com", "--property-id", PropertyId.ToString(), "--role", StaffRole.FrontDesk);
-        var (host, client) = QueueHost(AdminCalendarAccessMode.Staff, PropertyId, rig.OtherPropertyId);
+        var (host, client) = QueueHost(AdminCalendarAccessMode.Staff, null, PropertyId, rig.OtherPropertyId);
         using var _ = host;
         using var __ = client;
         var desk = await LoginOnAsync(client, Desk);
@@ -117,7 +122,7 @@ public sealed partial class ReservationCheckInTests
     public async Task The_route_is_closed_in_LocalGate_and_outside_its_own_list_and_a_closed_route_never_answers_400()
     {
         using var rig = await StartAsync();
-        var (local, localClient) = QueueHost(AdminCalendarAccessMode.LocalGate, PropertyId);
+        var (local, localClient) = QueueHost(AdminCalendarAccessMode.LocalGate, null, PropertyId);
         using var _ = local;
         using var __ = localClient;
         Assert.Equal(HttpStatusCode.NotFound, (await GetQueueAsync(localClient, null, PropertyId)).StatusCode);
@@ -130,7 +135,7 @@ public sealed partial class ReservationCheckInTests
         Assert.Equal(HttpStatusCode.NotFound, (await GetQueueAsync(offClient, cookie, PropertyId, "?limit=0")).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await GetQueueAsync(offClient, null, PropertyId)).StatusCode); // the session is checked before the gate
 
-        var (elsewhere, elsewhereClient) = QueueHost(AdminCalendarAccessMode.Staff, rig.OtherPropertyId);
+        var (elsewhere, elsewhereClient) = QueueHost(AdminCalendarAccessMode.Staff, null, rig.OtherPropertyId);
         using var _____ = elsewhere;
         using var ______ = elsewhereClient;
         Assert.Equal(HttpStatusCode.NotFound, (await GetQueueAsync(elsewhereClient, await LoginOnAsync(elsewhereClient, Desk), PropertyId)).StatusCode);
@@ -141,7 +146,7 @@ public sealed partial class ReservationCheckInTests
         Assert.Equal(HttpStatusCode.NotFound, (await GetQueueAsync(arrivalsHost, await LoginOnAsync(arrivalsHost, Desk), PropertyId)).StatusCode);
 
         // Listed and active: 200 with an empty list. Then inactive: 404 from the query.
-        var (on, onClient) = QueueHost(AdminCalendarAccessMode.Staff, PropertyId);
+        var (on, onClient) = QueueHost(AdminCalendarAccessMode.Staff, null, PropertyId);
         using var _______ = on;
         using var ________ = onClient;
         var desk = await LoginOnAsync(onClient, Desk);
@@ -186,7 +191,7 @@ public sealed partial class ReservationCheckInTests
             await AddRequestAsync(ended, ArrivalRequestKind.EarlyCheckIn, now.AddDays(2)); // future, but the booking cannot take part any more (a Hold-sourced one never could)
         }
 
-        var (host, client) = QueueHost(AdminCalendarAccessMode.Staff, PropertyId);
+        var (host, client) = QueueHost(AdminCalendarAccessMode.Staff, null, PropertyId);
         using var _ = host;
         using var __ = client;
         var cookie = await LoginOnAsync(client, Desk);
@@ -239,7 +244,7 @@ public sealed partial class ReservationCheckInTests
 
         var all = requests.OrderBy(row => row.At).ThenBy(row => row.Id.ToString("D"), StringComparer.Ordinal).Select(row => row.Id).ToArray();
         Assert.Equal(8, all.Length);
-        var (host, client) = QueueHost(AdminCalendarAccessMode.Staff, PropertyId, rig.OtherPropertyId);
+        var (host, client) = QueueHost(AdminCalendarAccessMode.Staff, null, PropertyId, rig.OtherPropertyId);
         using var _ = host;
         using var __ = client;
         var cookie = await LoginOnAsync(client, Desk);
@@ -315,7 +320,7 @@ public sealed partial class ReservationCheckInTests
     public async Task A_malformed_limit_or_cursor_is_a_400_after_access_is_proven_and_reads_nothing(string query)
     {
         using var rig = await StartAsync();
-        var (host, client) = QueueHost(AdminCalendarAccessMode.Staff, PropertyId);
+        var (host, client) = QueueHost(AdminCalendarAccessMode.Staff, null, PropertyId);
         using var _ = host;
         using var __ = client;
         var cookie = await LoginOnAsync(client, Desk);
@@ -329,6 +334,85 @@ public sealed partial class ReservationCheckInTests
         Assert.Equal(before, await QueueWrittenAsync());
     }
 
+    [Fact]
+    public async Task An_inactive_property_is_a_404_before_the_query_string_is_validated_and_an_active_one_is_a_400()
+    {
+        using var rig = await StartAsync();
+        var (host, client) = QueueHost(AdminCalendarAccessMode.Staff, null, PropertyId);
+        using var _ = host;
+        using var __ = client;
+        var desk = await LoginOnAsync(client, Desk);
+        string[] malformed = ["?limit=0", "?limit=abc", "?afterRequestId=00000000-0000-0000-0000-000000000001", "?afterArrivalAtUtc=2026-08-10T10%3A00%3A00&afterRequestId=00000000-0000-0000-0000-000000000001"];
+
+        foreach (var query in malformed)
+        {
+            var active = await GetQueueAsync(client, desk, PropertyId, query);
+            Assert.Equal(HttpStatusCode.BadRequest, active.StatusCode);
+            Assert.Equal("no-store", Assert.Single(active.Headers.GetValues("Cache-Control")));
+        }
+
+        await ExecuteAsync($"""UPDATE "Properties" SET "IsActive" = false WHERE "Id" = '{PropertyId}'""");
+        var before = await QueueWrittenAsync();
+        foreach (var query in malformed.Prepend(string.Empty))
+        {
+            var inactive = await GetQueueAsync(client, desk, PropertyId, query);
+            Assert.Equal(HttpStatusCode.NotFound, inactive.StatusCode);
+            Assert.Equal("no-store", Assert.Single(inactive.Headers.GetValues("Cache-Control")));
+        }
+
+        Assert.Equal(HttpStatusCode.Unauthorized, (await GetQueueAsync(client, null, PropertyId, "?limit=0")).StatusCode); // access is still proven first
+        Assert.Equal(before, await QueueWrittenAsync());
+    }
+
+    /// <summary>Counts the commands the queue's own query makes (the Property flag and the request page); Staff authorization reads other tables.</summary>
+    private sealed class QueueCommandCounter : DbCommandInterceptor
+    {
+        private int _properties;
+        private int _requests;
+        public int Properties => Volatile.Read(ref _properties);
+        public int Requests => Volatile.Read(ref _requests);
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("FROM \"ReservationArrivalRequests\"", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref _requests);
+            }
+            else if (command.CommandText.Contains("FROM \"Properties\"", StringComparison.Ordinal) && !command.CommandText.Contains("StaffMemberships", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref _properties);
+            }
+
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task The_query_budget_is_one_property_read_and_one_page_and_a_refused_query_string_costs_only_the_property_read()
+    {
+        using var rig = await StartAsync();
+        var counter = new QueueCommandCounter();
+        var (host, client) = QueueHost(AdminCalendarAccessMode.Staff, services => services.AddScoped(_ => new TheBhaDbContext(
+            new DbContextOptionsBuilder<TheBhaDbContext>().UseNpgsql(Factory.ConnectionString).AddInterceptors(counter).Options)), PropertyId);
+        using var _ = host;
+        using var __ = client;
+        var desk = await LoginOnAsync(client, Desk);
+
+        async Task<(int Properties, int Requests)> CostAsync(string query, HttpStatusCode status)
+        {
+            var (p, r) = (counter.Properties, counter.Requests);
+            Assert.Equal(status, (await GetQueueAsync(client, desk, PropertyId, query)).StatusCode);
+            return (counter.Properties - p, counter.Requests - r);
+        }
+
+        Assert.Equal((1, 1), await CostAsync(string.Empty, HttpStatusCode.OK));
+        Assert.Equal((1, 1), await CostAsync("?limit=100", HttpStatusCode.OK));
+        Assert.Equal((1, 0), await CostAsync("?limit=0", HttpStatusCode.BadRequest));
+        await ExecuteAsync($"""UPDATE "Properties" SET "IsActive" = false WHERE "Id" = '{PropertyId}'""");
+        Assert.Equal((1, 0), await CostAsync("?limit=0", HttpStatusCode.NotFound));
+        Assert.Equal((1, 0), await CostAsync(string.Empty, HttpStatusCode.NotFound));
+    }
+
     [Theory]
     [InlineData("2026-08-10T10:00:00Z")]
     [InlineData("2026-08-10T10:00:00+00:00")]
@@ -337,7 +421,7 @@ public sealed partial class ReservationCheckInTests
     public async Task A_cursor_may_spell_the_UTC_instant_with_Z_or_a_zero_offset_and_with_or_without_a_fraction(string instant)
     {
         using var rig = await StartAsync();
-        var (host, client) = QueueHost(AdminCalendarAccessMode.Staff, PropertyId);
+        var (host, client) = QueueHost(AdminCalendarAccessMode.Staff, null, PropertyId);
         using var _ = host;
         using var __ = client;
         var cookie = await LoginOnAsync(client, Desk);
