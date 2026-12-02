@@ -17,7 +17,8 @@ public sealed class AdminReservationArrivalRequestsController(IStaffArrivalReque
 {
     private const int DefaultLimit = 50;
     private const int MaxLimit = 100;
-    private const string CursorTimeFormat = "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK";
+    // An offset is mandatory: "K" would also accept none and then read the string in the server's own zone, so Z and ±hh:mm are spelled out. AssumeUniversal only gives the literal Z its meaning.
+    private static readonly string[] CursorTimeFormats = ["yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz"];
 
     [HttpGet]
     [StaffCalendarPermission(StaffPermission.ReservationArrivalsRead, typeof(WebsiteClosedInLocalGateFilter))]
@@ -77,7 +78,7 @@ public sealed class AdminReservationArrivalRequestsController(IStaffArrivalReque
         }
 
         if (rawAt.Count != 1 || rawId.Count != 1 ||
-            !DateTimeOffset.TryParseExact(rawAt[0], CursorTimeFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var at) || at.Offset != TimeSpan.Zero ||
+            !DateTimeOffset.TryParseExact(rawAt[0], CursorTimeFormats, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at) || at.Offset != TimeSpan.Zero ||
             !Guid.TryParseExact(rawId[0], "D", out var id))
         {
             return false;
