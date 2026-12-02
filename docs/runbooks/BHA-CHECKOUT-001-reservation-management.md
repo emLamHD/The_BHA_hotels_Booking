@@ -139,6 +139,20 @@ Every response, refusals included, is `Cache-Control: no-store` (the `/manage` m
 
 **Migration.** `AddReservationArrivalRequests` (38) adds one **empty** table, nothing read or backfilled; `Down` locks it (`ACCESS EXCLUSIVE … NOWAIT`) and **refuses while any row exists**, so requests guests made are never dropped to pass a rollback. The table is operational data, listed in `ContentPackSpec.Excluded`. The public error codes have no Customer_Web catalog text yet: the page that sends the request is a later slice.
 
+## Staff queue of arrival requests (PR12D)
+
+`GET /api/admin/v1/properties/{propertyId}/arrival-requests` lists the requests PR12C received, for the front desk. **Read only, off by default.** `Pending` still means *received, not approved*: nothing here approves, declines, extends a deadline, opens a check-in or charges anything.
+
+**Who and where.** The existing `ReservationArrivalsRead` permission (FrontDesk and Manager) at the route's Property: no Staff session → `401`; a Customer principal is not a Staff session (`401`); no membership at that Property (also a Property that does not exist) → `403`; `LocalGate`, or a Property outside `Booking:ReservationManagement:ArrivalRequests:PropertyIds` (the intake's list, default empty), or an inactive Property → `404`. Authorization runs before the query string is read, and the gate and the active-Property check before its validation, so a closed or inactive route never answers `400`: an inactive Property is `404` whatever `limit` or cursor was sent, and only an active one reports `400` for a malformed value. `Booking:Arrivals:PropertyIds` and the no-show list play no part. `Cache-Control: no-store` on every answer. A valid Property with nothing to show is `200` with `items: []`.
+
+**Which requests.** `Status = Pending`, same `PropertyId` and `ReservationId`, the reservation is `Direct`, `Confirmed` and not checked in, and the stored `arrivalAtUtc` is **strictly after** one server instant taken for the request (not today/yesterday: a request days ahead is listed; one at exactly that instant is not). Checked-in, cancelled and no-show bookings drop out; the rows themselves are kept. Two kinds on one booking are two items; a multi-room booking is one item per request.
+
+**Item** (nothing else): `requestId`, `reservationId`, `kind` (`EarlyCheckIn`/`AfterHoursArrival`), `status`, `arrivalDate` (`yyyy-MM-dd`), `arrivalTime` (`HH:mm`), `timeZoneId`, `arrivalAtUtc`, `submittedAtUtc`. The wall time, zone and instant are the ones stored at intake, never recomputed when the Property's zone later changes. No guest name, contact, token, confirmation number or payment data.
+
+**Paging.** Sorted ascending by `(arrivalAtUtc, requestId)`. `limit` 1–100 (default 50). `afterArrivalAtUtc` (a UTC instant with `Z` or `+00:00`; **URL-encode a `+`**) and `afterRequestId` (a GUID, `D` format) are sent together or not at all. A page is `{ propertyId, items, nextCursor }`; `nextCursor` is `{ afterArrivalAtUtc, afterRequestId }` of the last item when more remain, otherwise `null`. A bad `limit`, half a cursor or a malformed value is `400`. Every page re-applies the Property scope and every filter, so a cursor is only a position: it never widens the scope, and a made-up one reads only this Property's rows. Pages reflect the data at the moment of each read (a request that became ineligible between two pages is simply not there).
+
+**What it does.** Two reads (the Property's active flag, made before the paging is validated, then one page cut at PostgreSQL with `limit + 1`, with the booking state checked in the same statement): no per-item query, no total count, no lock, no write, no Calendar hint, no outbox. *Known limit:* there is no index on `(PropertyId, ArrivalAtUtc)`, so PostgreSQL sorts the Property's Pending rows for each page; fine for a pilot, add an index in its own migration if the table grows large. No migration in this slice.
+
 ## Estimated arrival
 
 Informational only: it never changes a hold, status, inventory, price, fee, cancellation or no-show rule, folio, Calendar row or outbox event.
