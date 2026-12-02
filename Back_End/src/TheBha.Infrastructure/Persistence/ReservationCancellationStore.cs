@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using TheBha.Application.Activity;
 using TheBha.Application.Bookings;
 using TheBha.Domain.Bookings;
@@ -81,6 +82,22 @@ internal sealed class ReservationCancellationStore(
                 BookingHoldConfirmationStore.Map(reservation));
         }
 
+        return await CompleteAsync(transaction, reservation, reason, sessionExpiresAtUtc: null, cancellationToken);
+    }
+
+    /// <summary>
+    /// The part of a cancellation that runs once the caller holds the Reservation's transition lock and has loaded it (Units, Nights, PromotionApplication) as a Confirmed, not-yet-cancelled one: the one place
+    /// that releases the commitment and assignments, records the Public Calendar activity and hints after commit. Shared by the booking-token cancel and PR12A's <c>/manage/cancel</c>, so they can not drift. The clock
+    /// is read after every wait, and nothing awaits between that read and the domain decision. <paramref name="sessionExpiresAtUtc"/> (a guest management session) is judged at that same instant: expired means
+    /// nothing is written and the answer is Unauthorized.
+    /// </summary>
+    internal async Task<ReservationCancellationResult> CompleteAsync(
+        IDbContextTransaction transaction,
+        Reservation reservation,
+        string reason,
+        DateTimeOffset? sessionExpiresAtUtc,
+        CancellationToken cancellationToken)
+    {
         var effectiveSegments = await ReservationCommitmentRelease.LockAndLoadAssignmentsAsync(dbContext, reservation, cancellationToken);
 
         // After every lock and every read that can wait: the window is judged at this one instant, read with no I/O between it and the domain decision.
@@ -91,6 +108,12 @@ internal sealed class ReservationCancellationStore(
             .SingleAsync(cancellationToken);
         var timeZone = TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
         var utcNow = timeProvider.GetUtcNow().ToUniversalTime();
+        if (sessionExpiresAtUtc is { } expiresAt && utcNow >= expiresAt)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return ReservationCancellationResult.Unauthorized("A valid reservation management session is required.");
+        }
+
         var propertyLocalDate = DateOnly.FromDateTime(
             TimeZoneInfo.ConvertTime(utcNow, timeZone).DateTime);
 

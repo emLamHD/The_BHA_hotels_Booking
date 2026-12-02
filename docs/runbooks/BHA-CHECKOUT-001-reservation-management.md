@@ -63,6 +63,33 @@ If Customer_Web and the API are different **sites**, the existing `Authenticatio
 
 `ReservationManagementDto` (its own shape; `ReservationDto` is unchanged): the reservation as the guest booked it (`reservationId`, `confirmationNumber`, `status`, `propertyId`, `roomTypeId`, `ratePlanId`, `fullName`, dates, occupancy, `rooms`, `currencyCode`, prices, nights, promotion, cancellation fields), `paymentMethod` (`PayAtProperty`), the folio balance from `IFolioReader` (`ledgerState`, `receivableAmount`, `collectedAmount`, `balanceDueAmount`; `NotRecorded` means no amount), `propertyTimeZoneId`, and `estimatedArrival` (`null` or `{ arrivalDate, arrivalTime, timeZoneId, updatedAtUtc }`). **No e-mail address, phone number, token, hash or customer id.** It offers no cancel action and the session cannot cancel (PR 09 or later).
 
+## Self-cancel (PR12A)
+
+`POST /api/v1/reservations/{reservationId}/manage/cancel` — no body, antiforgery required, `Cache-Control: no-store` on every answer (refusals included, same middleware as the rest of the resource). **`204`** when this request cancelled the reservation **and** when it was already cancelled (a replay); read the state back with `GET /manage`. It never charges a fee, refunds, posts a folio entry or sends an e-mail.
+
+**Off by default.** Only for a Direct pay-at-property reservation at a Property listed in `Booking:ReservationManagement:SelfCancel:PropertyIds` (default empty = off everywhere; no real id is committed or deployed by this item). It is its own list, independent of `Booking:Cancellation:PropertyIds` (stored cutoff, Staff cancel). Turning it on is an Owner decision made after the Customer_Web action exists.
+
+**Credentials.** Only the signed-in owner account, or the guest management cookie of this very reservation and Property. An authenticated account acts **as that account only**: a guest cookie in the same request is ignored, so it can not write to another reservation (the read keeps its either-credential rule, unchanged). The booking access token header, the link secret and anything in a body or query are never read. A `.TheBha.Customer` cookie that does not validate is `401 auth.session-invalid`.
+
+| Caller / state | Result |
+|---|---|
+| Guest with no, malformed, unknown, expired or other-reservation session (or no such reservation) | `401 reservation.manage-session-invalid`; nothing about the booking, the pilot or the cutoff is revealed |
+| Signed-in account that does not own it | `404 reservation.not-found` |
+| Access proven, but the Property is not in the self-cancel list, is inactive, or the reservation is Hold-sourced | `404 reservation.not-found` (for a guest and an account alike) |
+| Confirmed, not checked in, before the cutoff | `204`, cancelled |
+| Already cancelled (this route, public cancel or Staff cancel), access and pilot still valid | `204`; the first cancellation's time, reason and audit are kept, even past the cutoff |
+| Checked in; ended as a no-show; cutoff reached or passed | `409 reservation.not-cancellable` (a no-show is stored as `Cancelled` but is never answered as a replay) |
+
+**Cutoff.** The booking's stored `CancellationCutoffUtc` when it has one (refused at exactly that instant or later); otherwise the old rule, only strictly before the Property-local check-in date. An approved no-show extension or the guest's estimated arrival never moves it. A new cancellation keeps the fixed server reason `The booking was cancelled by the customer.`
+
+**One transaction, shared with the public cancel.** The route and `POST /api/v1/reservations/{id}/cancel` run the same code (`ReservationCancellationStore.CompleteAsync`) once the transition lock is held: status, commitment/stock release, assignment cleanup with audit, and one `Cancelled` Public Calendar event per Committed unit, all in one transaction; the board hint is sent only after COMMIT. A replay, a refusal and a rollback write and hint nothing.
+
+**Order and clock.** Access is checked before any lock (only a caller who may manage the booking can make anyone wait). Then the pilot and an active Property; then `BookingAdvisoryLockKeys.ForReservationTransition(reservationId)` (the lock check-in, no-show, Staff cancel and the public cancel take for a Direct reservation); then ownership and pilot again on what the lock shows, with the guest session's expiry read as data. The server clock is read once, after every lock and every query that can wait, and the session expiry and the cutoff are both judged at that instant with nothing awaited between the read and the decision. A request that started before 14:00 or before its session ended, but waited past it, is refused. GET /manage is never used as proof of access for the write.
+
+**Races.** Two POSTs, or a POST against the public or Staff cancel, release and record once (the Staff cancel that loses answers its existing `409`). A check-in that wins makes the cancel `409`; a cancel that wins makes the check-in `409`. A failure inside the transaction rolls everything back and a retry applies it exactly once.
+
+**Not done here.** No Customer_Web action, no fee or refund, no e-mail to the guest, no change to Staff RBAC, cookie scope, session lifetime or CORS.
+
 ## Estimated arrival
 
 Informational only: it never changes a hold, status, inventory, price, fee, cancellation or no-show rule, folio, Calendar row or outbox event.
@@ -77,6 +104,7 @@ Informational only: it never changes a hold, status, inventory, price, fee, canc
 
 | Setting | Default | Effect |
 |---|---|---|
+| `Booking:ReservationManagement:SelfCancel:PropertyIds` | empty (off) | Properties where `POST /manage/cancel` works (PR12A); a bad value stops the host at start-up naming the setting. |
 | `Booking:ReservationManagement:RateLimiting:PermitLimit` / `WindowSeconds` | 10 / 60 | Per connection address (forwarded headers only from the configured trusted proxy), only on the exchange route; the host does not start unless both are positive. The 429 is `booking.rate-limited` (the `/api/v1/reservations` prefix wording), `no-store`. |
 | `Authentication:Cookie:SameSite` | `Lax` | Shared with the customer and antiforgery cookies. |
 

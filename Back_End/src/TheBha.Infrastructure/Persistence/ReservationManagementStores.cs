@@ -98,9 +98,14 @@ internal sealed class ReservationManagementExchangeStore(TheBhaDbContext dbConte
 internal sealed class ReservationManagementStore(
     TheBhaDbContext dbContext,
     TimeProvider timeProvider,
-    IFolioReader folioReader) : IReservationManagementStore
+    IFolioReader folioReader,
+    ReservationCancellationStore cancellation,
+    SelfCancelPilot selfCancelPilot) : IReservationManagementStore
 {
     private const string NotFound = "The requested Reservation does not exist.";
+
+    /// <summary>The fixed server text kept on a reservation the customer cancels here (never request data).</summary>
+    internal const string CustomerCancellationReason = "The booking was cancelled by the customer.";
 
     public async Task<ReservationManagementResult> GetAsync(Guid reservationId, ReservationManagementCaller caller, CancellationToken cancellationToken)
     {
@@ -195,6 +200,112 @@ internal sealed class ReservationManagementStore(
         var body = await BuildAsync(full, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return body is null ? ReservationManagementResult.NotFound(NotFound) : ReservationManagementResult.Updated(body);
+    }
+
+    /// <summary>
+    /// PR12A. Order: authorize (before any lock) → pilot and active Property → the reservation's transition lock (the one check-in, no-show, Staff and public cancel take) → authorize and judge again on what the lock
+    /// shows → the shared cancellation. A guest's session expiry and the cutoff are judged at the one clock read made after every wait. Access that fails is a guest's 401 and an account's 404; access proven but a
+    /// booking outside the pilot or at an inactive Property is a 404 for both, and nothing about the booking is said before access is proven.
+    /// </summary>
+    public async Task<ReservationManagementResult> CancelAsync(Guid reservationId, ReservationManagementCaller caller, CancellationToken cancellationToken)
+    {
+        // A write never mixes credentials: a signed-in account acts as that account only, so a guest cookie in the same request can not reach another reservation (the read keeps its either-credential rule).
+        if (caller.CustomerAccountId is not null)
+        {
+            caller = caller with { SessionHash = null };
+        }
+
+        await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
+
+        var owned = await Accessible(reservationId, caller, ReservationManagementRules.TruncateToMicroseconds(timeProvider.GetUtcNow()))
+            .AsNoTracking()
+            .Select(item => new { item.PropertyId })
+            .SingleOrDefaultAsync(cancellationToken);
+        if (owned is null)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return NoAccess(caller);
+        }
+
+        if (!await EligibleAsync(owned.PropertyId, cancellationToken))
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return ReservationManagementResult.NotFound(NotFound);
+        }
+
+        // Source Direct (CK_Reservations_Source: no Hold), so this is the Direct transition lock.
+        await AdvisoryLockCoordinator.AcquireKeyAsync(dbContext, BookingAdvisoryLockKeys.ForReservationTransition(reservationId), cancellationToken);
+
+        // The same ownership again on what the lock shows, with no time in the predicate: the session's expiry is read as data and judged at the clock read below.
+        var reservation = await OwnedBy(reservationId, caller)
+            .Include(item => item.Units)
+            .ThenInclude(unit => unit.Nights)
+            .Include(item => item.PromotionApplication)
+            .SingleOrDefaultAsync(cancellationToken);
+        if (reservation is null)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return NoAccess(caller);
+        }
+
+        DateTimeOffset? sessionExpiresAt = null;
+        if (caller.CustomerAccountId is null)
+        {
+            sessionExpiresAt = await dbContext.ReservationManagementSessions
+                .AsNoTracking()
+                .Where(session => session.SessionHash == caller.SessionHash && session.ReservationId == reservationId && session.PropertyId == reservation.PropertyId)
+                .Select(session => (DateTimeOffset?)session.ExpiresAtUtc)
+                .SingleOrDefaultAsync(cancellationToken);
+        }
+
+        if (!await EligibleAsync(reservation.PropertyId, cancellationToken))
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return ReservationManagementResult.NotFound(NotFound);
+        }
+
+        // A no-show is stored as Status Cancelled too: it is never answered as a replay and never overwritten.
+        if (reservation.Status == ReservationStatus.Cancelled)
+        {
+            var at = timeProvider.GetUtcNow();
+            var result = sessionExpiresAt is { } expires && at >= expires
+                ? ReservationManagementResult.Unauthorized("A valid reservation management session is required.")
+                : reservation.NoShowAtUtc is not null
+                    ? ReservationManagementResult.Conflict("The Reservation was ended as a no-show and cannot be cancelled.")
+                    : ReservationManagementResult.Cancelled();
+            await transaction.RollbackAsync(cancellationToken);
+            return result;
+        }
+
+        var outcome = await cancellation.CompleteAsync(transaction, reservation, CustomerCancellationReason, sessionExpiresAt, cancellationToken);
+        return outcome.Status switch
+        {
+            ReservationCancellationStatus.Cancelled or ReservationCancellationStatus.Replayed => ReservationManagementResult.Cancelled(),
+            ReservationCancellationStatus.Unauthorized => ReservationManagementResult.Unauthorized(outcome.Error!),
+            ReservationCancellationStatus.Conflict => ReservationManagementResult.Conflict(outcome.Error!),
+            _ => ReservationManagementResult.NotFound(NotFound)
+        };
+    }
+
+    private static ReservationManagementResult NoAccess(ReservationManagementCaller caller) =>
+        caller.CustomerAccountId is null
+            ? ReservationManagementResult.Unauthorized("A valid reservation management session is required.")
+            : ReservationManagementResult.NotFound(NotFound);
+
+    private async Task<bool> EligibleAsync(Guid propertyId, CancellationToken cancellationToken) =>
+        selfCancelPilot.Allows(propertyId) &&
+        await dbContext.Properties.AsNoTracking().AnyAsync(property => property.Id == propertyId && property.IsActive, cancellationToken);
+
+    /// <summary>The Direct reservation this caller owns, with no time condition (see <see cref="CancelAsync"/>): an account by its id, a guest by a session of this very reservation and Property.</summary>
+    private IQueryable<Reservation> OwnedBy(Guid reservationId, ReservationManagementCaller caller)
+    {
+        var direct = dbContext.Reservations.Where(item => item.Id == reservationId && item.Source == ReservationSource.Direct);
+        var sessionHash = caller.SessionHash ?? string.Empty;
+        return caller.CustomerAccountId is { } accountId
+            ? direct.Where(item => item.CustomerAccountId == accountId)
+            : direct.Where(item =>
+                dbContext.ReservationManagementSessions.Any(session =>
+                    session.SessionHash == sessionHash && session.ReservationId == item.Id && session.PropertyId == item.PropertyId));
     }
 
     private IQueryable<Reservation> Accessible(Guid reservationId, ReservationManagementCaller caller, DateTimeOffset now)

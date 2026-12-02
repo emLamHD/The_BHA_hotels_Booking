@@ -36,6 +36,17 @@ public sealed class ReservationManagementOperationFilter : IOperationFilter
                     "arrivalDate (yyyy-MM-dd) and arrivalTime (HH:mm) are the property's wall clock, no offset, and are never converted. The date must be the check-in date or the day after. A cancelled reservation answers 409 " +
                     "reservation.arrival-not-changeable. It changes nothing else: no hold, status, inventory, price, folio, calendar or e-mail. Same access as the read; antiforgery token required. Cache-Control: no-store.";
                 break;
+            case nameof(ReservationManagementController.Cancel):
+                operation.Summary = "Cancel a Direct reservation the caller manages";
+                operation.Description =
+                    "No request body. Access is the exact signed-in owner (the account acts alone: a management cookie in the same request is ignored), or a valid management session cookie of this very reservation; the booking access " +
+                    "token header, the link secret and anything in a body or query are never read. Only for a Direct pay-at-property reservation at a Property listed in Booking:ReservationManagement:SelfCancel:PropertyIds " +
+                    "(default empty = off) and still active: otherwise 404, as for an account that does not own it. A guest without a valid session: 401 reservation.manage-session-invalid. " +
+                    "204 when this request cancelled it and when it was already cancelled (a replay: the first cancellation's time, reason and audit are kept, even past the cut-off). " +
+                    "409 reservation.not-cancellable: checked in, ended as a no-show, or the cancellation cut-off has passed (the stored cut-off if the booking has one, otherwise the Property-local check-in date; an approved " +
+                    "arrival extension or the guest's estimate never moves it). The fixed reason is \"The booking was cancelled by the customer.\". One transaction releases the stock and assignments and records the Public Calendar " +
+                    "activity; no fee, refund, folio entry or e-mail. Read the state back with GET. Antiforgery token required. Cache-Control: no-store.";
+                break;
         }
 
         if (context.MethodInfo.Name != nameof(ReservationManagementController.Get) &&
