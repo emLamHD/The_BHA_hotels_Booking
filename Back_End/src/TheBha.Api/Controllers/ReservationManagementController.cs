@@ -131,6 +131,58 @@ public sealed class ReservationManagementController(
         };
     }
 
+    /// <summary>
+    /// PR12C: receives an early-check-in or after-hours-arrival request, stored Pending (received, not approved). Access, gate and order are those of the cancel; the body is <see cref="ArrivalRequestApiRequest"/> and nothing
+    /// else is read. <c>201</c> for a new request, <c>200</c> for a replay of the same kind and time (the stored request, unchanged). Same antiforgery and <c>no-store</c> as the rest of the resource, refusals included.
+    /// </summary>
+    [HttpPost("arrival-requests")]
+    [AllowAnonymous]
+    [ProducesResponseType(typeof(ArrivalRequestDto), StatusCodes.Status201Created)]
+    [ProducesResponseType(typeof(ArrivalRequestDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
+    public async Task<ActionResult<ArrivalRequestDto>> RequestArrival(Guid reservationId, ArrivalRequestApiRequest request, CancellationToken cancellationToken)
+    {
+        if (InvalidCustomerSession())
+        {
+            return InvalidSession();
+        }
+
+        var result = await management.RequestArrivalAsync(
+            reservationId, Request.Cookies[ReservationManagementCookie.Name], request.Kind, request.ArrivalDate, request.ArrivalTime, cancellationToken);
+        return result.Outcome switch
+        {
+            ArrivalRequestOutcome.Created => StatusCode(StatusCodes.Status201Created, result.Request),
+            ArrivalRequestOutcome.Replayed => Ok(result.Request),
+            ArrivalRequestOutcome.Unauthorized => Problem(
+                statusCode: StatusCodes.Status401Unauthorized,
+                title: "Invalid reservation management session",
+                detail: result.Error),
+            ArrivalRequestOutcome.NotFound => Problem(
+                statusCode: StatusCodes.Status404NotFound,
+                title: "Reservation not found",
+                detail: result.Error),
+            ArrivalRequestOutcome.Invalid => Problem(
+                statusCode: StatusCodes.Status400BadRequest,
+                title: "Invalid arrival request",
+                detail: result.Error),
+            ArrivalRequestOutcome.Exists => Problem(
+                statusCode: StatusCodes.Status409Conflict,
+                title: "Arrival request already exists",
+                detail: result.Error),
+            ArrivalRequestOutcome.Unavailable => Problem(
+                statusCode: StatusCodes.Status409Conflict,
+                title: "Arrival requests unavailable",
+                detail: result.Error),
+            _ => Problem(
+                statusCode: StatusCodes.Status409Conflict,
+                title: "Arrival request not allowed",
+                detail: result.Error)
+        };
+    }
+
     // A session cookie that does not validate is refused, never quietly treated as a guest (the same rule as the other private reservation routes).
     private bool InvalidCustomerSession() => Request.Cookies.ContainsKey(".TheBha.Customer") && !currentCustomer.IsAuthenticated;
 

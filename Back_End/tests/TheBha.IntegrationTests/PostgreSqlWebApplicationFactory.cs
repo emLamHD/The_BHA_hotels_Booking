@@ -236,6 +236,7 @@ public sealed class PostgreSqlWebApplicationFactory : WebApplicationFactory<Prog
                 "ReservationManagementSessions",
                 "ReservationManagementLinks",
                 "ReservationArrivalEstimates",
+                "ReservationArrivalRequests",
                 "ReservationCreationRequests",
                 "FolioEntries",
                 "ReservationUnitNights",

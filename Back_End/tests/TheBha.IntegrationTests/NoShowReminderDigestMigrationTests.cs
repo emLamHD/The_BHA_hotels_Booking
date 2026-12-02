@@ -11,6 +11,7 @@ namespace TheBha.IntegrationTests;
 public sealed partial class ReservationCheckInMigrationTests
 {
     private const string DigestMigration = "20261130131059_AddNoShowReminderDigest";
+    private const string ArrivalRequestsMigration = "20261202081640_AddReservationArrivalRequests";
 
     private static string DigestEventSql(Guid id, string type, Guid property, string status = "Pending") =>
         $"""INSERT INTO "EmailOutboxEvents" ("Id","EventType","SchemaVersion","PropertyId","Payload","Status","FanoutAttempts","NextAttemptAtUtc","CreatedAtUtc"{(status == "Completed" ? ",\"CompletedAtUtc\"" : string.Empty)}) VALUES ('{id}','{type}',1,'{property}',jsonb_build_object('x',1),'{status}',0,now(),now(){(status == "Completed" ? ",now()" : string.Empty)})""";
@@ -55,7 +56,7 @@ public sealed partial class ReservationCheckInMigrationTests
     public async Task Digest_Down_is_refused_while_a_member_or_a_digest_event_exists_cannot_pass_an_open_writer_on_either_table_and_succeeds_when_clean()
     {
         await using var context = CreateContext();
-        await context.Database.MigrateAsync();
+        await Migrator(context).MigrateAsync(DigestMigration); // the digest is the latest migration under test: a later migration's own Down would otherwise run (and commit) before the one that refuses
         var seed = await SeedAsync(CreateContext);
         async Task<(string Schema, string Outbox)> StateAsync() => (await CatalogAsync(), await OutboxFingerprintAsync());
         async Task RefusedAsync()

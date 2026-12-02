@@ -47,6 +47,16 @@ public sealed class ReservationManagementOperationFilter : IOperationFilter
                     "arrival extension or the guest's estimate never moves it). The fixed reason is \"The booking was cancelled by the customer.\". One transaction releases the stock and assignments and records the Public Calendar " +
                     "activity; no fee, refund, folio entry or e-mail. Read the state back with GET. Antiforgery token required. Cache-Control: no-store.";
                 break;
+            case nameof(ReservationManagementController.RequestArrival):
+                operation.Summary = "Request an early check-in or an after-hours arrival (received, not approved)";
+                operation.Description =
+                    "Body: kind (exactly EarlyCheckIn or AfterHoursArrival), arrivalDate (yyyy-MM-dd) and arrivalTime (HH:mm), the property's wall clock with no offset; nothing else is accepted (400). EarlyCheckIn: the check-in date, strictly before the property's check-in time. " +
+                    "AfterHoursArrival: the check-in date or the day after, strictly after 22:00 of the check-in date (at exactly 22:00 the no-show cut-off applies) and before the check-out time. A time that does not exist or happens twice at the property is refused, and a new request must be in the future at the property's time zone. " +
+                    "Access, gate and order are those of the cancel: the signed-in owner acts alone, or a valid management session of this reservation (401 reservation.manage-session-invalid); only a Direct pay-at-property reservation at an active Property listed in Booking:ReservationManagement:ArrivalRequests:PropertyIds (default empty = off) - otherwise 404. " +
+                    "201: a new request is stored as Pending, which means received, not approved: it does not move the no-show deadline, open the check-in or hold stock. 200: the same kind and time were already Pending (the stored request, even if its time has passed). " +
+                    "409 reservation.arrival-request-exists: a Pending request of this kind has a different time (no edit, replace or withdraw here); 409 reservation.arrival-request-not-allowed: checked in, cancelled or ended as a no-show; 409 reservation.arrival-request-unavailable: the property's time zone cannot be resolved (nothing is written). " +
+                    "It writes only the request: no estimate, deadline, status, price, folio, calendar, stock or e-mail. Antiforgery token required. Cache-Control: no-store.";
+                break;
         }
 
         if (context.MethodInfo.Name != nameof(ReservationManagementController.Get) &&

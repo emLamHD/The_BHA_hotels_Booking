@@ -270,5 +270,45 @@ public sealed class ReservationManagementTests
             Caller = caller;
             return Task.FromResult(Answer);
         }
+
+        public ArrivalRequestKind Kind;
+
+        public Task<ArrivalRequestResult> RequestArrivalAsync(Guid reservationId, ReservationManagementCaller caller, ArrivalRequestKind kind, DateOnly arrivalDate, TimeOnly arrivalTime, CancellationToken cancellationToken)
+        {
+            Calls++;
+            Caller = caller;
+            Kind = kind;
+            Date = arrivalDate;
+            Time = arrivalTime;
+            return Task.FromResult(ArrivalRequestResult.Of(ArrivalRequestOutcome.NotFound, "x"));
+        }
+    }
+
+    [Fact]
+    public async Task An_arrival_request_needs_a_credential_and_an_exact_body_before_the_store_is_asked_and_a_store_answer_is_passed_on_unchanged()
+    {
+        var store = new RecordingManagementStore();
+        var guest = new ReservationManagement(new StubCustomer(false, null), store);
+        var secret = new CryptographicGuestAccessTokenGenerator().Generate();
+
+        Assert.Equal(ArrivalRequestOutcome.Unauthorized, (await guest.RequestArrivalAsync(ReservationId, null, "EarlyCheckIn", "2026-12-10", "09:00", CancellationToken.None)).Outcome);
+        Assert.Equal(ArrivalRequestOutcome.Unauthorized, (await guest.RequestArrivalAsync(ReservationId, "garbage", "EarlyCheckIn", "2026-12-10", "09:00", CancellationToken.None)).Outcome);
+        // The kind is the exact name: no number, other casing or padding, and a missing one.
+        foreach (var kind in new string?[] { null, "", "0", "1", "earlycheckin", "EARLYCHECKIN", " EarlyCheckIn", "EarlyCheckIn ", "LateCheckOut" })
+        {
+            Assert.Equal(ArrivalRequestOutcome.Invalid, (await guest.RequestArrivalAsync(ReservationId, secret, kind, "2026-12-10", "09:00", CancellationToken.None)).Outcome);
+        }
+
+        foreach (var (date, time) in new (string?, string?)[] { (null, "09:00"), ("2026-12-10T00:00", "09:00"), ("10/12/2026", "09:00"), ("2026-12-10", null), ("2026-12-10", "9:00"), ("2026-12-10", "09:00:00"), ("2026-12-10", "09:00+07:00") })
+        {
+            Assert.Equal(ArrivalRequestOutcome.Invalid, (await guest.RequestArrivalAsync(ReservationId, secret, "AfterHoursArrival", date, time, CancellationToken.None)).Outcome);
+        }
+
+        Assert.Equal(0, store.Calls);
+
+        Assert.True(ReservationManagementSecrets.TryHashSession(secret, out var hash));
+        // Like the cancel, no Hide: the store already told "no access" from "not eligible".
+        Assert.Equal(ArrivalRequestOutcome.NotFound, (await guest.RequestArrivalAsync(ReservationId, secret, "AfterHoursArrival", "2026-12-11", "00:30", CancellationToken.None)).Outcome);
+        Assert.Equal((hash, ArrivalRequestKind.AfterHoursArrival, new DateOnly(2026, 12, 11), new TimeOnly(0, 30)), (store.Caller!.SessionHash!, store.Kind, store.Date, store.Time));
     }
 }

@@ -73,6 +73,8 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddScoped<IReservationCancellationStore>(provider => provider.GetRequiredService<ReservationCancellationStore>());
         // BHA-CHECKOUT-001-PR12A: the self-cancel list (Booking:ReservationManagement:SelfCancel:PropertyIds) for POST /manage/cancel, empty = off everywhere; its own gate, independent of the pilots above.
         services.AddSingleton((configuration.GetSection(SelfCancelPilotOptions.SectionName).Get<SelfCancelPilotOptions>() ?? new SelfCancelPilotOptions()).Build());
+        // BHA-CHECKOUT-001-PR12C: the arrival-request list (Booking:ReservationManagement:ArrivalRequests:PropertyIds) for POST /manage/arrival-requests, empty = off everywhere; its own gate.
+        services.AddSingleton((configuration.GetSection(ArrivalRequestPilotOptions.SectionName).Get<ArrivalRequestPilotOptions>() ?? new ArrivalRequestPilotOptions()).Build());
         services.AddScoped<IReservationCheckInStore, ReservationCheckInStore>();
         services.AddScoped<IReservationNoShowStore, ReservationNoShowStore>();
         services.AddScoped<IReservationStaffCancellationStore, ReservationStaffCancellationStore>();

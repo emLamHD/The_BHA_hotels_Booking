@@ -111,7 +111,20 @@ public static class PublicProblemCodes
         ("Invalid estimated arrival", "arrivalTime must be a time", "validation.arrival-time-invalid"),
         ("Invalid estimated arrival", "arrivalDate must be the check-in date", "validation.arrival-out-of-window"),
         ("Invalid estimated arrival", null, "validation.arrival-time-nonexistent"),
-        ("Reservation arrival cannot be changed", null, "reservation.arrival-not-changeable")
+        ("Reservation arrival cannot be changed", null, "reservation.arrival-not-changeable"),
+
+        // BHA-CHECKOUT-001-PR12C: POST /manage/arrival-requests (the format answers reuse the estimate's codes, the stay-dependent ones are its own).
+        ("Invalid arrival request", "kind must be", "validation.arrival-request-kind-invalid"),
+        ("Invalid arrival request", "arrivalDate must be a date", "validation.arrival-date-invalid"),
+        ("Invalid arrival request", "arrivalTime must be a time", "validation.arrival-time-invalid"),
+        ("Invalid arrival request", "arrivalDate must be the check-in date", "validation.arrival-request-date-out-of-window"),
+        ("Invalid arrival request", "arrivalTime must be", "validation.arrival-request-time-out-of-window"),
+        ("Invalid arrival request", "That time does not exist", "validation.arrival-time-nonexistent"),
+        ("Invalid arrival request", "That time happens twice", "validation.arrival-time-ambiguous"),
+        ("Invalid arrival request", null, "validation.arrival-request-not-in-future"),
+        ("Arrival request already exists", null, "reservation.arrival-request-exists"),
+        ("Arrival requests unavailable", null, "reservation.arrival-request-unavailable"),
+        ("Arrival request not allowed", null, "reservation.arrival-request-not-allowed")
     ];
 
     public static string Resolve(int status, string? title, string? detail)

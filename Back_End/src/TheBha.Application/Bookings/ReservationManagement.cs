@@ -229,6 +229,12 @@ public interface IReservationManagementStore
     /// inactive Property gets <see cref="ReservationManagementStatus.NotFound"/>.
     /// </summary>
     Task<ReservationManagementResult> CancelAsync(Guid reservationId, ReservationManagementCaller caller, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// PR12C: receives one early-check-in or after-hours-arrival request as a Pending row. Same order as <see cref="CancelAsync"/> (authorize, gate, transition lock, authorize and judge again, one clock read after the
+    /// waits); it writes only the request table, so the booking, its estimate, its deadline, stock, folio, Calendar and outbox are untouched. A guest's 401 and an account's 404 are told apart by the store itself.
+    /// </summary>
+    Task<ArrivalRequestResult> RequestArrivalAsync(Guid reservationId, ReservationManagementCaller caller, ArrivalRequestKind kind, DateOnly arrivalDate, TimeOnly arrivalTime, CancellationToken cancellationToken);
 }
 
 public interface IReservationManagement
@@ -243,6 +249,8 @@ public interface IReservationManagement
         CancellationToken cancellationToken);
 
     Task<ReservationManagementResult> CancelAsync(Guid reservationId, string? sessionSecret, CancellationToken cancellationToken);
+
+    Task<ArrivalRequestResult> RequestArrivalAsync(Guid reservationId, string? sessionSecret, string? kind, string? arrivalDate, string? arrivalTime, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -335,6 +343,27 @@ public sealed class ReservationManagement(
 
         // No Hide here: the store itself tells "no access" (guest 401, account 404) from "access, but not eligible" (404).
         return await store.CancelAsync(reservationId, caller, cancellationToken);
+    }
+
+    public async Task<ArrivalRequestResult> RequestArrivalAsync(Guid reservationId, string? sessionSecret, string? kind, string? arrivalDate, string? arrivalTime, CancellationToken cancellationToken)
+    {
+        if (!TryResolve(sessionSecret, out var caller, out var error))
+        {
+            return ArrivalRequestResult.Of(ArrivalRequestOutcome.Unauthorized, error);
+        }
+
+        if (!ArrivalRequestKinds.TryParse(kind, out var parsedKind))
+        {
+            return ArrivalRequestResult.Of(ArrivalRequestOutcome.Invalid, "kind must be EarlyCheckIn or AfterHoursArrival.");
+        }
+
+        if (!EstimatedArrivalRules.TryParse(arrivalDate, arrivalTime, out var date, out var time, out var invalid))
+        {
+            return ArrivalRequestResult.Of(ArrivalRequestOutcome.Invalid, invalid);
+        }
+
+        // No Hide here, as for the cancel: the store itself tells "no access" (guest 401, account 404) from "access, but not eligible" (404).
+        return await store.RequestArrivalAsync(reservationId, caller, parsedKind, date, time, cancellationToken);
     }
 
     private bool TryResolve(string? sessionSecret, out ReservationManagementCaller caller, out string error)

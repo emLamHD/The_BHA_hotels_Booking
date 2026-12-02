@@ -103,6 +103,42 @@ It is `true` only when, at the server clock read made for this answer, all of th
 
 Reading it writes nothing, takes no lock (not the reservation transition lock) and sends no Calendar hint. It adds no endpoint, setting or private data. An older client ignores the field; a newer client treats a missing, `null` or non-boolean value as `false` and still shows the details.
 
+## Arrival requests — early check-in and after-hours arrival (PR12C)
+
+`POST /api/v1/reservations/{reservationId}/manage/arrival-requests` **receives** a request and stores it as a `Pending` row in `ReservationArrivalRequests`. **Pending means received, not approved**: nothing here promises a room, a check-in or a later no-show deadline, and no Staff screen reads the row yet (approving or declining is a later slice). Off everywhere by default.
+
+**Body** (nothing else is accepted: an unknown member, such as a zone, a Property, a fee, an actor, an extension or a note, is a `400`): `kind` exactly `EarlyCheckIn` or `AfterHoursArrival` (ordinal: no number, other casing or padding), `arrivalDate` `yyyy-MM-dd` and `arrivalTime` `HH:mm`, both the **Property's wall clock** with no offset. The server never uses its own or the browser's zone.
+
+**Window** (Property wall clock; `ReservationArrivalRequestRules`):
+
+| Kind | Date | Time |
+|---|---|---|
+| `EarlyCheckIn` | the check-in date | strictly before the Property's `CheckInTime` |
+| `AfterHoursArrival` | the check-in date or the day after | strictly after 22:00 of the check-in date (`ReservationNoShowRules.DefaultCutoff`; at exactly 22:00 the existing no-show cut-off applies, so it is not after-hours) and strictly before the check-out time on the check-out date |
+
+A time that does not exist in the Property's zone (the hour skipped when clocks go forward) or happens twice (clocks go back) is refused for both kinds, unlike the estimate, which keeps a repeated time: a request stores one resolved instant (`ArrivalAtUtc`) and never guesses. A **new** request must also be strictly in the future at the decision time. A request of 00:30 on the day after check-in keeps the booking's own dates.
+
+**Two interpretations to confirm.** (1) On a stay longer than one night, "the day after check-in" is open all day, up to the check-out time of the last day: the plain reading of the rule, with no cap of ours. (2) A Property whose time zone id the host cannot resolve answers `409 reservation.arrival-request-unavailable` and writes nothing (fail closed; not a `400`, because the client did nothing wrong).
+
+**Access and order** are the cancel's (PR12A): a signed-in account acts alone (a cookie riding along is ignored); a guest needs a live management session of this reservation and Property; no booking token, link secret or body/query credential is read. Access is proven before the lock; then the gate and an active Property decide a `404` (as for an account that does not own the booking); the reservation's transition lock (`ForReservationTransition`, the one check-in, no-show and cancel take) is taken; access and the gate are judged again; and the guest session's expiry, the booking's state, the replay and the time are all judged at **one clock read made after every wait**. Nothing about the booking is said before access is proven.
+
+| Answer | When |
+|---|---|
+| `201` | a new `Pending` request was stored (`requestId`, `kind`, `arrivalDate`, `arrivalTime`, `propertyTimeZoneId`, `submittedAtUtc`, `status`; no secret and no personal data) |
+| `200` | the same kind and the same date and time were already `Pending`: the stored request, unchanged (original id and `submittedAtUtc`), even if its time has passed since; judged after access, gate and booking state |
+| `400` | malformed or unknown body, a kind/date/time outside the window, a time that does not exist or happens twice, or a new request not in the future (`validation.arrival-request-*`, `validation.arrival-time-*`); a different time that is itself invalid is a `400`, not a conflict |
+| `401` | a guest with a missing, wrong or expired session; an invalid customer cookie (`auth.session-invalid`) |
+| `404` | an account that does not own the booking; a booking outside the gate, at an inactive Property, or a Hold-sourced one |
+| `409` | `reservation.arrival-request-exists` (a `Pending` request of this kind has a different time: no edit, replace or withdraw here); `reservation.arrival-request-not-allowed` (checked in, cancelled or ended as a no-show); `reservation.arrival-request-unavailable` (above) |
+
+Every response, refusals included, is `Cache-Control: no-store` (the `/manage` middleware), and the antiforgery token is required.
+
+**What it writes.** Only the request row, in the transaction that holds the lock: no estimate, `CancellationCutoffUtc`, `ArrivalDeadlineExtendedUntilUtc`, reservation version, status, price, folio, stock, assignment, Calendar activity or hint, or outbox. A rolled-back transaction leaves no row and a retry succeeds. If a check-in, cancel or no-show takes the lock first, the request is refused (`409`); if the request takes it first, that command is judged by its own unchanged guards (a Pending early request does not open the check-in before the check-in time, and a Pending after-hours request does not stop the no-show at 22:00). At most one `Pending` request of each kind per reservation is also a database rule (partial unique index), so two identical concurrent requests create exactly one row.
+
+**Gate.** `Booking:ReservationManagement:ArrivalRequests:PropertyIds` (default empty = off everywhere; a bad value stops the host at start-up naming the setting), independent of the self-cancel and cancellation lists. The real list is the Owner's and is never committed.
+
+**Migration.** `AddReservationArrivalRequests` (38) adds one **empty** table, nothing read or backfilled; `Down` locks it (`ACCESS EXCLUSIVE … NOWAIT`) and **refuses while any row exists**, so requests guests made are never dropped to pass a rollback. The table is operational data, listed in `ContentPackSpec.Excluded`. The public error codes have no Customer_Web catalog text yet: the page that sends the request is a later slice.
+
 ## Estimated arrival
 
 Informational only: it never changes a hold, status, inventory, price, fee, cancellation or no-show rule, folio, Calendar row or outbox event.
@@ -118,6 +154,7 @@ Informational only: it never changes a hold, status, inventory, price, fee, canc
 | Setting | Default | Effect |
 |---|---|---|
 | `Booking:ReservationManagement:SelfCancel:PropertyIds` | empty (off) | Properties where `POST /manage/cancel` works (PR12A); a bad value stops the host at start-up naming the setting. |
+| `Booking:ReservationManagement:ArrivalRequests:PropertyIds` | empty (off) | Properties where `POST /manage/arrival-requests` works (PR12C); a bad value stops the host at start-up naming the setting. |
 | `Booking:ReservationManagement:RateLimiting:PermitLimit` / `WindowSeconds` | 10 / 60 | Per connection address (forwarded headers only from the configured trusted proxy), only on the exchange route; the host does not start unless both are positive. The 429 is `booking.rate-limited` (the `/api/v1/reservations` prefix wording), `no-store`. |
 | `Authentication:Cookie:SameSite` | `Lax` | Shared with the customer and antiforgery cookies. |
 
