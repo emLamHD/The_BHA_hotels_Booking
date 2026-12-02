@@ -27,7 +27,7 @@ vi.mock("@headlessui/react", async () => {
 });
 
 import { resetCsrfStateForTests } from "@/lib/api/csrf";
-import { ApiHttpError } from "@/lib/api/errors";
+import { ApiHttpError, ApiNetworkError } from "@/lib/api/errors";
 import { loadPack, withI18n } from "@/lib/i18n/testkit";
 import ManageReservation from "../app/reservations/[reservationId]/manage/ManageReservation";
 
@@ -168,6 +168,61 @@ describe("the cancel action on the mounted page (PR12B)", () => {
     served = { ...DTO, status: "Cancelled", canSelfCancel: false };
     click(pack["customer.manage.eta.checkAgain"]);
     await vi.waitFor(() => expect(decode(dom.html())).toContain(pack["customer.manage.cancelledNotice"]));
+    expect(posts()).toBe(1);
+  });
+});
+
+describe("C1: what stays on the page while a refusal is verified (PR12B)", () => {
+  const disabledInForm = () => (/<form[\s\S]*<\/form>/.exec(dom.html())?.[0].match(/<(?:select|input|button)\b[^>]*\sdisabled=""/g) ?? []).length;
+  const gated = () => {
+    let release!: (value: unknown) => void;
+    let fail!: (error: unknown) => void;
+    const gate = new Promise((resolve, reject) => { release = resolve; fail = reject; });
+    apiGetMock.mockImplementation(async (path: string) => (path === CSRF ? { token: "t", headerName: "X-CSRF-TOKEN" } : gate));
+    return { release, fail };
+  };
+
+  it("a 404 removes the booking from the page at once, keeps it away while the GET is pending and after it fails, and a GET-only retry brings back what the server permits", async () => {
+    await mounted();
+    apiUnsafeRequestMock.mockImplementationOnce(async () => { throw new ApiHttpError(404, { title: "t", status: 404, code: "reservation.not-found" }); });
+    const gate = gated();
+    click(pack["customer.manage.cancel.action"]);
+    await flush();
+    click(pack["customer.manage.cancel.confirm"]);
+    await vi.waitFor(() => expect(dom.html()).not.toContain("BHA-1")); // gone while the GET is out
+    expect(button(pack["customer.manage.cancel.action"])).toBeNull();
+    gate.fail(new ApiNetworkError());
+    await vi.waitFor(() => expect(button(pack["customer.manage.retry"])).not.toBeNull());
+    expect(dom.html()).not.toContain("BHA-1"); // still hidden after a failed GET
+    expect(posts()).toBe(1);
+
+    const readsBefore = reads();
+    served = { ...DTO, canSelfCancel: false };
+    apiGetMock.mockImplementation(async (path: string) => (path === CSRF ? { token: "t", headerName: "X-CSRF-TOKEN" } : served));
+    click(pack["customer.manage.retry"]);
+    await vi.waitFor(() => expect(dom.html()).toContain("BHA-1"));
+    expect(reads()).toBe(readsBefore + 1);
+    expect(posts()).toBe(1); // the retry was a GET, nothing was sent again
+    expect(button(pack["customer.manage.cancel.action"])).toBeNull(); // the permitted read says no action
+  });
+
+  it("a 409 whose GET fails leaves the arrival form disabled (not an enabled save that does nothing); 'check again' reopens it", async () => {
+    await mounted();
+    apiUnsafeRequestMock.mockImplementationOnce(async () => { throw new ApiHttpError(409, { title: "t", status: 409, code: "reservation.not-cancellable" }); });
+    const gate = gated();
+    click(pack["customer.manage.cancel.action"]);
+    await flush();
+    click(pack["customer.manage.cancel.confirm"]);
+    await vi.waitFor(() => expect(decode(dom.html())).toContain(pack["customer.manage.cancel.error.conflict"]));
+    expect(disabledInForm()).toBe(3); // while the GET is out
+    gate.fail(new ApiNetworkError());
+    await vi.waitFor(() => expect(button(pack["customer.manage.eta.checkAgain"])).not.toBeNull());
+    expect(disabledInForm()).toBe(3); // the controller rejects an update here, so the form says so
+    expect(dom.html()).toContain("BHA-1");
+
+    apiGetMock.mockImplementation(async (path: string) => (path === CSRF ? { token: "t", headerName: "X-CSRF-TOKEN" } : served));
+    click(pack["customer.manage.eta.checkAgain"]);
+    await vi.waitFor(() => expect(disabledInForm()).toBe(0));
     expect(posts()).toBe(1);
   });
 });

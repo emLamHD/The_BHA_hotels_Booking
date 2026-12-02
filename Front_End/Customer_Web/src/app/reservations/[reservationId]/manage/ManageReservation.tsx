@@ -23,6 +23,7 @@ import {
 import {
   FAILURE_KEY,
   MANAGE,
+  cancelBlocksArrival,
   READ_RETRYABLE,
   arrivalDates,
   createReservationManagementController,
@@ -107,7 +108,7 @@ const ArrivalForm: FC<{ reservation: ManagedReservation; save: SaveState; cancel
   const checkingRefusal = save.status === "conflict" && save.checking;
   const busy = save.status === "saving" || save.status === "verifying" || checkingRefusal;
   // PR12B: the arrival update and the cancellation of one view exclude each other until the cancellation's result is settled enough to open this form again.
-  const cancelBusy = cancel.status === "sending" || cancel.status === "verifying" || cancel.status === "unverified" || (cancel.status === "conflict" && cancel.checking);
+  const cancelBusy = cancelBlocksArrival(cancel);
   const locked = cancelled || busy || cancelBusy || save.status === "unverified" || save.status === "conflict";
   const canCheckAgain = save.status === "unverified" || (save.status === "conflict" && !save.checking);
   const zone = reservation.propertyTimeZoneId;

@@ -2,7 +2,7 @@ import React from "react";
 import { describe, expect, it, vi } from "vitest";
 import type { ManagedReservation } from "@/lib/api/reservationManagementService";
 import { loadPack, renderWithI18n } from "@/lib/i18n/testkit";
-import { MANAGE, type CancelState, type SaveState } from "@/lib/reservationManagement";
+import { MANAGE, cancelBlocksArrival, type CancelState, type SaveState } from "@/lib/reservationManagement";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: vi.fn(), refresh: vi.fn() }) }));
 vi.mock("@/app/CustomerSessionProvider", () => ({ useCustomerSession: () => ({ state: { status: "anonymous" }, refreshSession: vi.fn() }) }));
@@ -97,5 +97,14 @@ describe("the action and the status for each state (PR12B)", () => {
       expect(disabledControls(render({ cancel })), cancel.status).toBe(3);
     }
     for (const cancel of [{ status: "idle" }, { status: "error", messageKey: MANAGE.cancelNotSent }] as CancelState[]) expect(disabledControls(render({ cancel })), cancel.status).toBe(0);
+  });
+
+  it("C1: the form is shut for exactly the states in which the controller rejects an arrival update (one shared rule), including a conflict whose check failed", () => {
+    const every: CancelState[] = [
+      { status: "idle" }, { status: "sending" }, { status: "verifying" }, { status: "unverified" }, { status: "done" },
+      { status: "conflict", messageKey: MANAGE.cancelConflict, checking: true }, { status: "conflict", messageKey: MANAGE.cancelConflict, checking: false },
+      { status: "error", messageKey: MANAGE.cancelNotSent },
+    ];
+    for (const cancel of every) expect(disabledControls(render({ cancel })) === 3, `${cancel.status}${"checking" in cancel ? ` checking=${cancel.checking}` : ""}`).toBe(cancelBlocksArrival(cancel));
   });
 });

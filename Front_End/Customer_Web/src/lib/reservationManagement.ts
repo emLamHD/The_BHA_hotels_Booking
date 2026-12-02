@@ -220,6 +220,9 @@ export type CancelState =
   | { status: "error"; messageKey: string };
 
 /** The one rule for showing the "Cancel booking" action AND for accepting a confirmation: the server's hint, a Confirmed booking, no cancellation of this view unsettled, and no arrival update in the way. */
+/** An arrival update waits while this view's cancellation is anything but idle or a plain error; the controller and the form read the same rule, so the form never shows a save that would silently do nothing. */
+export const cancelBlocksArrival = (cancel: CancelState): boolean => cancel.status !== "idle" && cancel.status !== "error";
+
 export function cancelOffered(reservation: ManagedReservation | null, save: SaveState, cancel: CancelState): boolean {
   return (
     reservation !== null && reservation.status === "Confirmed" && reservation.canSelfCancel === true &&
@@ -726,7 +729,7 @@ export function createReservationManagementController(deps: ReservationManagemen
       const viewKey = keyOf(ctx);
       if (writeHolds.has(viewKey) || ["saving", "verifying", "unverified", "conflict"].includes(state.save.status)) return;
       // PR12B: an arrival update and a cancellation of the same view exclude each other from the moment one is accepted until its result is settled enough to open the other again.
-      if (cancelHolds.has(viewKey) || (state.cancel.status !== "idle" && state.cancel.status !== "error")) return;
+      if (cancelHolds.has(viewKey) || cancelBlocksArrival(state.cancel)) return;
       const invalid = validateArrival(input, reservation.checkIn);
       if (invalid) {
         publish({ ...state, save: { status: "error", messageKey: invalid === "date" ? MANAGE.etaInvalidDate : MANAGE.etaInvalidTime } });
@@ -810,7 +813,7 @@ export function createReservationManagementController(deps: ReservationManagemen
           if ([400, 401, 403, 404, 409, 429].includes(status) || neverSent) release();
           if (!current(at)) return;
           if (status === 409) return refreshAfterCancelRefusal(at, MANAGE.cancelConflict);
-          if (status === 404) return refreshAfterCancelRefusal(at, MANAGE.cancelUnavailable);
+          if (status === 404) return refreshAfterCancelUnavailable(at);
           if (status === 401 || status === 403) return failRead(error); // access lost: nothing private stays on screen
           if (status === 400 || status === 429) {
             const code = error instanceof ApiHttpError ? error.problem.code : undefined;
@@ -897,7 +900,24 @@ export function createReservationManagementController(deps: ReservationManagemen
     }
   }
 
-  /** After a 409 or 404 the refusal is shown and the booking is read once: the action returns only if that read says it is still possible and no cancellation of this view is unsettled (the refusal released its own hold before reading). */
+  /**
+   * After a 404 (the pilot was switched off, or access changed) what the page showed may no longer be the guest's to see: the details leave at once and come back only from a permitted read.
+   * A read that fails keeps them hidden (the page's own read failure, whose retry is a GET); only a successful one shows the booking, with the refusal's text.
+   */
+  async function refreshAfterCancelUnavailable(at: number): Promise<void> {
+    publish({ ...WAITING, phase: "loading" });
+    try {
+      const result = await read(at);
+      if (!result || !current(at)) return;
+      sessionInvalid = null;
+      const settled = cancelStateOf(result);
+      publish({ phase: "ready", failure: null, reservation: result.reservation, save: saveStateOf(result), cancel: settled.status === "idle" && result.reservation.status !== "Cancelled" ? { status: "error", messageKey: MANAGE.cancelUnavailable } : settled });
+    } catch (error) {
+      if (current(at)) failRead(error);
+    }
+  }
+
+  /** After a 409 the refusal is shown and the booking is read once: the action returns only if that read says it is still possible and no cancellation of this view is unsettled (the refusal released its own hold before reading). */
   async function refreshAfterCancelRefusal(at: number, messageKey: string): Promise<void> {
     publish({ ...state, cancel: { status: "conflict", messageKey, checking: true } });
     try {

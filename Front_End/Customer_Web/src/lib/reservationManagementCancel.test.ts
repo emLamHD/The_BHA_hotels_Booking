@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { ApiHttpError, ApiNetworkError } from "@/lib/api/errors";
 import { CsrfTokenUnavailableError, RequestSupersededError } from "@/lib/api/csrf";
 import { ManagementContractError, type ManagedReservation } from "@/lib/api/reservationManagementService";
-import { MANAGE, cancelOffered, createReservationManagementController, type ManageContext, type ReservationManagementController } from "./reservationManagement";
+import { MANAGE, cancelBlocksArrival, cancelOffered, createReservationManagementController, type ManageContext, type ReservationManagementController } from "./reservationManagement";
 
 // BHA-CHECKOUT-001-PR12B: the guest's own cancellation in the controller (one body-less POST, then reads; never a second POST of its own).
 const ID = "7b1f6c52-0a43-4d2e-9c1f-3d8a5e6b7c90";
@@ -361,6 +361,73 @@ describe("the view changes while a cancellation is under way (PR12B)", () => {
     post.resolve();
     await tick();
     expect(t.reads()).toBe(reads);
+    expect(t.cancel).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("C1: a refusal whose verification read is pending or fails (PR12B)", () => {
+  it.each([
+    ["a network failure", () => new ApiNetworkError(), "network"],
+    ["a 503", () => problem(503), "server"],
+  ] as const)("404 hides the old details at once and keeps them hidden while the GET is pending or fails with %s; only a permitted GET brings the booking back", async (_name, error, failure) => {
+    const t = await rig();
+    t.cancel.mockRejectedValueOnce(problem(404, "reservation.not-found"));
+    const gate = deferred<ManagedReservation>();
+    t.serve(() => gate.promise);
+    const before = t.reads();
+    t.controller.submitCancel(ID);
+    await vi.waitFor(() => expect(t.state().phase).toBe("loading"));
+    expect(t.state().reservation).toBeNull(); // the stale details are gone while the GET is out
+    t.controller.submitCancel(ID);
+    t.controller.submitArrival({ arrivalDate: "2026-12-01", arrivalTime: "21:00" });
+    await tick();
+    expect(t.cancel).toHaveBeenCalledTimes(1);
+    expect(t.update).not.toHaveBeenCalled();
+
+    gate.reject(error());
+    await vi.waitFor(() => expect(t.state().phase).toBe("failed"));
+    expect(t.state().failure).toBe(failure);
+    expect(t.state().reservation).toBeNull(); // still hidden: nothing was permitted
+    expect(t.reads()).toBe(before + 1);
+
+    t.serve(async () => ({ ...RES, canSelfCancel: false }));
+    t.controller.retry(); // the page's "try again": a GET
+    await vi.waitFor(() => expect(t.state().phase).toBe("ready"));
+    expect(t.state().reservation?.canSelfCancel).toBe(false);
+    expect(t.offered()).toBe(false);
+    expect(t.reads()).toBe(before + 2);
+    expect(t.cancel).toHaveBeenCalledTimes(1); // no POST of any kind came from the reads
+    expect(t.update).not.toHaveBeenCalled();
+  });
+
+  it("409 then a failing verification GET keeps the arrival form shut in the controller, until a successful 'check again' (a GET) opens it; one update goes out then", async () => {
+    const t = await rig();
+    t.cancel.mockRejectedValueOnce(problem(409, "reservation.not-cancellable"));
+    const gate = deferred<ManagedReservation>();
+    t.serve(() => gate.promise);
+    const input = { arrivalDate: "2026-12-01", arrivalTime: "21:00" };
+    t.controller.submitCancel(ID);
+    await vi.waitFor(() => expect(t.state().cancel).toEqual({ status: "conflict", messageKey: MANAGE.cancelConflict, checking: true }));
+    expect(cancelBlocksArrival(t.state().cancel)).toBe(true);
+    t.controller.submitArrival(input);
+    gate.reject(new ApiNetworkError());
+    await vi.waitFor(() => expect(t.state().cancel).toEqual({ status: "conflict", messageKey: MANAGE.cancelConflict, checking: false }));
+    expect(cancelBlocksArrival(t.state().cancel)).toBe(true); // the form must say so too: the controller rejects here
+    t.controller.submitArrival(input);
+    await tick();
+    expect(t.update).not.toHaveBeenCalled();
+    expect(t.state().save).toEqual({ status: "idle" }); // nothing was started silently
+
+    const readsBefore = t.reads();
+    t.serve(async () => ({ ...RES }));
+    t.controller.verifyCancel();
+    await vi.waitFor(() => expect(t.state().cancel).toEqual({ status: "error", messageKey: MANAGE.cancelConflict }));
+    expect(t.reads()).toBe(readsBefore + 1);
+    expect(cancelBlocksArrival(t.state().cancel)).toBe(false);
+    t.update.mockResolvedValueOnce({ ...RES, estimatedArrival: { ...input, timeZoneId: "Asia/Ho_Chi_Minh", updatedAtUtc: "u" } });
+    t.controller.submitArrival(input);
+    await vi.waitFor(() => expect(t.state().save.status).toBe("saved"));
+    expect(t.update).toHaveBeenCalledTimes(1);
     expect(t.cancel).toHaveBeenCalledTimes(1);
   });
 });
