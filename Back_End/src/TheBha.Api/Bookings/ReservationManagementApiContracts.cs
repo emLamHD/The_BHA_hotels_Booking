@@ -13,6 +13,13 @@ public sealed record ReservationManagementSessionApiResponse(Guid ReservationId,
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record UpdateEstimatedArrivalApiRequest(string? ArrivalDate, string? ArrivalTime);
 
+/// <summary>
+/// BHA-CHECKOUT-001-PR12C: the body of <c>POST /manage/arrival-requests</c>. <c>kind</c> is exactly <c>EarlyCheckIn</c> or <c>AfterHoursArrival</c>; <c>arrivalDate</c> <c>yyyy-MM-dd</c> and <c>arrivalTime</c> <c>HH:mm</c> are the
+/// Property's wall clock, no offset. Nothing else is accepted: no zone, Property, fee, actor, extension or note.
+/// </summary>
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record ArrivalRequestApiRequest(string? Kind, string? ArrivalDate, string? ArrivalTime);
+
 /// <summary>BHA-CHECKOUT-001-PR06: the limit on the exchange route, per client address. Bound from <c>Booking:ReservationManagement:RateLimiting</c>.</summary>
 public sealed class ReservationManagementRateLimitOptions
 {

@@ -100,7 +100,8 @@ internal sealed class ReservationManagementStore(
     TimeProvider timeProvider,
     IFolioReader folioReader,
     ReservationCancellationStore cancellation,
-    SelfCancelPilot selfCancelPilot) : IReservationManagementStore
+    SelfCancelPilot selfCancelPilot,
+    ArrivalRequestPilot arrivalRequestPilot) : IReservationManagementStore
 {
     private const string NotFound = "The requested Reservation does not exist.";
 
@@ -287,14 +288,158 @@ internal sealed class ReservationManagementStore(
         };
     }
 
+    /// <summary>
+    /// PR12C. Same skeleton as <see cref="CancelAsync"/>: an account acts alone, access is proven before the lock, the gate and an active Property decide a 404, the reservation's transition lock is taken, access and the gate
+    /// are judged again on what the lock shows, and the guest's session expiry and the proposed instant are judged at the one clock read made after every wait. The existing Pending row of this kind is read only after the
+    /// lock (read before it, two identical requests would both see none). A row is written only when the request is new, and only this table.
+    /// </summary>
+    public async Task<ArrivalRequestResult> RequestArrivalAsync(
+        Guid reservationId,
+        ReservationManagementCaller caller,
+        ArrivalRequestKind kind,
+        DateOnly arrivalDate,
+        TimeOnly arrivalTime,
+        CancellationToken cancellationToken)
+    {
+        if (caller.CustomerAccountId is not null)
+        {
+            caller = caller with { SessionHash = null };
+        }
+
+        await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
+
+        var owned = await Accessible(reservationId, caller, ReservationManagementRules.TruncateToMicroseconds(timeProvider.GetUtcNow()))
+            .AsNoTracking()
+            .Select(item => new { item.PropertyId })
+            .SingleOrDefaultAsync(cancellationToken);
+        if (owned is null)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return NoArrivalAccess(caller);
+        }
+
+        if (!arrivalRequestPilot.Allows(owned.PropertyId) || !await ActiveAsync(owned.PropertyId, cancellationToken))
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return ArrivalRequestResult.Of(ArrivalRequestOutcome.NotFound, NotFound);
+        }
+
+        await AdvisoryLockCoordinator.AcquireKeyAsync(dbContext, BookingAdvisoryLockKeys.ForReservationTransition(reservationId), cancellationToken);
+
+        var reservation = await OwnedBy(reservationId, caller)
+            .AsNoTracking()
+            .Select(item => new { item.PropertyId, item.CheckIn, item.CheckOut, item.Status, item.CheckedInAtUtc })
+            .SingleOrDefaultAsync(cancellationToken);
+        if (reservation is null)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return NoArrivalAccess(caller);
+        }
+
+        DateTimeOffset? sessionExpiresAt = null;
+        if (caller.CustomerAccountId is null)
+        {
+            sessionExpiresAt = await dbContext.ReservationManagementSessions
+                .AsNoTracking()
+                .Where(session => session.SessionHash == caller.SessionHash && session.ReservationId == reservationId && session.PropertyId == reservation.PropertyId)
+                .Select(session => (DateTimeOffset?)session.ExpiresAtUtc)
+                .SingleOrDefaultAsync(cancellationToken);
+        }
+
+        var allowed = arrivalRequestPilot.Allows(reservation.PropertyId) && await ActiveAsync(reservation.PropertyId, cancellationToken);
+        var property = await dbContext.Properties
+            .AsNoTracking()
+            .Where(item => item.Id == reservation.PropertyId)
+            .Select(item => new { item.TimeZone, item.CheckInTime, item.CheckOutTime })
+            .SingleAsync(cancellationToken);
+        var existing = await dbContext.ReservationArrivalRequests
+            .AsNoTracking()
+            .SingleOrDefaultAsync(item => item.ReservationId == reservationId && item.Kind == kind && item.Status == ArrivalRequestStatus.Pending, cancellationToken);
+
+        // The one clock read, after every query that could have waited.
+        var decidedAt = ReservationManagementRules.TruncateToMicroseconds(timeProvider.GetUtcNow());
+        var result = Decide();
+        if (result.Outcome != ArrivalRequestOutcome.Created)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return result;
+        }
+
+        await dbContext.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return result;
+
+        ArrivalRequestResult Decide()
+        {
+            if (sessionExpiresAt is { } expires && decidedAt >= expires)
+            {
+                return ArrivalRequestResult.Of(ArrivalRequestOutcome.Unauthorized, "A valid reservation management session is required.");
+            }
+
+            if (!allowed)
+            {
+                return ArrivalRequestResult.Of(ArrivalRequestOutcome.NotFound, NotFound);
+            }
+
+            // Access is proven by now, so the booking's state may be named. A no-show is stored as Cancelled too.
+            if (reservation.Status != ReservationStatus.Confirmed || reservation.CheckedInAtUtc is not null)
+            {
+                return ArrivalRequestResult.Of(ArrivalRequestOutcome.NotAllowed, "An arrival request cannot be made for a Reservation that is cancelled, ended as a no-show or has checked in.");
+            }
+
+            // A replay of what is already Pending answers with the stored row, even if its time has passed since.
+            if (existing is not null && existing.ArrivalDate == arrivalDate && existing.ArrivalTime == arrivalTime)
+            {
+                return ArrivalRequestResult.Replayed(ToDto(existing));
+            }
+
+            if (!TimeZoneInfo.TryFindSystemTimeZoneById(property.TimeZone, out var zone))
+            {
+                return ArrivalRequestResult.Of(ArrivalRequestOutcome.Unavailable, "Arrival requests are not available for this property right now.");
+            }
+
+            var refusal = ReservationArrivalRequestRules.Resolve(
+                kind, reservation.CheckIn, reservation.CheckOut, property.CheckInTime, property.CheckOutTime, zone, arrivalDate, arrivalTime, out var arrivalAtUtc);
+            if (refusal != ArrivalRequestRefusal.None)
+            {
+                return ArrivalRequestResult.Of(ArrivalRequestOutcome.Invalid, ArrivalRequestKinds.Describe(refusal, kind));
+            }
+
+            if (!ReservationArrivalRequestRules.IsAhead(arrivalAtUtc, decidedAt))
+            {
+                return ArrivalRequestResult.Of(ArrivalRequestOutcome.Invalid, "The requested arrival is no longer in the future.");
+            }
+
+            if (existing is not null)
+            {
+                return ArrivalRequestResult.Of(ArrivalRequestOutcome.Exists, "A request of this kind is already waiting with a different time; it cannot be changed or replaced here.");
+            }
+
+            var created = new ReservationArrivalRequest(
+                Guid.NewGuid(), reservation.PropertyId, reservationId, kind, arrivalDate, arrivalTime, property.TimeZone, arrivalAtUtc, decidedAt);
+            dbContext.ReservationArrivalRequests.Add(created);
+            return ArrivalRequestResult.Created(ToDto(created));
+        }
+    }
+
+    private static ArrivalRequestDto ToDto(ReservationArrivalRequest request) => new(
+        request.Id, request.Kind, request.ArrivalDate, request.ArrivalTime.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture), request.TimeZoneId, request.SubmittedAtUtc, request.Status);
+
+    private static ArrivalRequestResult NoArrivalAccess(ReservationManagementCaller caller) =>
+        caller.CustomerAccountId is null
+            ? ArrivalRequestResult.Of(ArrivalRequestOutcome.Unauthorized, "A valid reservation management session is required.")
+            : ArrivalRequestResult.Of(ArrivalRequestOutcome.NotFound, NotFound);
+
     private static ReservationManagementResult NoAccess(ReservationManagementCaller caller) =>
         caller.CustomerAccountId is null
             ? ReservationManagementResult.Unauthorized("A valid reservation management session is required.")
             : ReservationManagementResult.NotFound(NotFound);
 
     private async Task<bool> EligibleAsync(Guid propertyId, CancellationToken cancellationToken) =>
-        selfCancelPilot.Allows(propertyId) &&
-        await dbContext.Properties.AsNoTracking().AnyAsync(property => property.Id == propertyId && property.IsActive, cancellationToken);
+        selfCancelPilot.Allows(propertyId) && await ActiveAsync(propertyId, cancellationToken);
+
+    private Task<bool> ActiveAsync(Guid propertyId, CancellationToken cancellationToken) =>
+        dbContext.Properties.AsNoTracking().AnyAsync(property => property.Id == propertyId && property.IsActive, cancellationToken);
 
     /// <summary>The Direct reservation this caller owns, with no time condition (see <see cref="CancelAsync"/>): an account by its id, a guest by a session of this very reservation and Property.</summary>
     private IQueryable<Reservation> OwnedBy(Guid reservationId, ReservationManagementCaller caller)
