@@ -660,8 +660,10 @@ public sealed class BookingPersistenceTests(PostgreSqlWebApplicationFactory fact
                 "/api/v1/reservations",
                 "/api/v1/reservations/{reservationId}",
                 "/api/v1/reservations/{reservationId}/cancel",
-                // BHA-CHECKOUT-001-PR06: guest reservation management (exchange, private read, estimated arrival): exactly these three routes, plus PR12A's cancel below, no issuance/search/resend route.
+                // BHA-CHECKOUT-001-PR06: guest reservation management (exchange, private read, estimated arrival): exactly these three routes, plus PR12A's cancel and PR12C's arrival-requests below, no issuance/search/resend route.
                 "/api/v1/reservations/{reservationId}/manage",
+                // BHA-CHECKOUT-001-PR12C: the guest's early-check-in / after-hours-arrival request: one POST, off by default (Booking:ReservationManagement:ArrivalRequests:PropertyIds).
+                "/api/v1/reservations/{reservationId}/manage/arrival-requests",
                 // BHA-CHECKOUT-001-PR12A: the guest's own cancellation: one POST, off by default (Booking:ReservationManagement:SelfCancel:PropertyIds).
                 "/api/v1/reservations/{reservationId}/manage/cancel",
                 "/api/v1/reservations/{reservationId}/manage/estimated-arrival",
@@ -671,6 +673,7 @@ public sealed class BookingPersistenceTests(PostgreSqlWebApplicationFactory fact
         Assert.Equal(new[] { "get" }, paths.GetProperty("/api/v1/reservations/{reservationId}/manage").EnumerateObject().Select(method => method.Name).ToArray());
         Assert.Equal(new[] { "post" }, paths.GetProperty("/api/v1/reservations/{reservationId}/manage/exchange").EnumerateObject().Select(method => method.Name).ToArray());
         Assert.Equal(new[] { "post" }, paths.GetProperty("/api/v1/reservations/{reservationId}/manage/cancel").EnumerateObject().Select(method => method.Name).ToArray());
+        Assert.Equal(new[] { "post" }, paths.GetProperty("/api/v1/reservations/{reservationId}/manage/arrival-requests").EnumerateObject().Select(method => method.Name).ToArray());
         Assert.Equal(new[] { "post" }, paths.GetProperty("/api/v1/reservations/{reservationId}/manage/estimated-arrival").EnumerateObject().Select(method => method.Name).ToArray());
         var directCreate = paths.GetProperty("/api/v1/reservations");
         Assert.Equal(new[] { "post" }, directCreate.EnumerateObject().Select(method => method.Name).ToArray());
