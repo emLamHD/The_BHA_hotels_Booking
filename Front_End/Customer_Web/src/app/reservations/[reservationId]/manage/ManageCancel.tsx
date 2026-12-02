@@ -28,7 +28,7 @@ const ManageCancel: FC<{
   const statusRef = useRef<HTMLDivElement>(null);
   const offered = cancelOffered(reservation, save, cancel);
 
-  // The action leaves the page as soon as the cancellation starts, so focus moves to the status line instead of being lost with the button.
+  // The action leaves the page as soon as the cancellation starts, so focus moves to the status line instead of being lost with the button (again one tick after the dialog has finished leaving: its focus trap otherwise drops focus to the page when it unmounts, seen in the browser smoke).
   useEffect(() => {
     if (cancel.status === "sending" || cancel.status === "done") statusRef.current?.focus();
   }, [cancel.status]);
@@ -58,7 +58,7 @@ const ManageCancel: FC<{
         {canCheckAgain && <ButtonSecondary type="button" onClick={onCheckAgain}>{t(MANAGE.etaCheckAgain)}</ButtonSecondary>}
         {offered && <ButtonSecondary type="button" onClick={() => setOpen(true)}>{t(MANAGE.cancelAction)}</ButtonSecondary>}
       </div>
-      <Transition appear show={open && offered} as={Fragment}>
+      <Transition appear show={open && offered} as={Fragment} afterLeave={() => { if (statusKey) setTimeout(() => statusRef.current?.focus(), 0); }}>
         <Dialog as="div" className="relative z-50" onClose={() => setOpen(false)} initialFocus={keepRef}>
           <Transition.Child as={Fragment} enter="duration-200" enterFrom="opacity-0" enterTo="opacity-100" leave="duration-150" leaveFrom="opacity-100" leaveTo="opacity-0">
             <div className="fixed inset-0 bg-black/60 dark:bg-black/70" aria-hidden="true" />
