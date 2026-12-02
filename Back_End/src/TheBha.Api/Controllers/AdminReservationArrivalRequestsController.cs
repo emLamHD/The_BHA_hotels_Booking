@@ -26,7 +26,13 @@ public sealed class AdminReservationArrivalRequestsController(IStaffArrivalReque
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
     [ProducesResponseType(typeof(void), StatusCodes.Status404NotFound)]
-    public async Task<ActionResult<StaffArrivalRequestsDto>> Get(Guid propertyId, CancellationToken cancellationToken)
+    public async Task<ActionResult<StaffArrivalRequestsDto>> Get(
+        Guid propertyId,
+        // Declared only so OpenAPI publishes them: they are strings so binding can never fail (an early 400 before the gate), and TryReadPaging re-reads Request.Query to see empty and repeated values.
+        [FromQuery] string? limit,
+        [FromQuery] string? afterArrivalAtUtc,
+        [FromQuery] string? afterRequestId,
+        CancellationToken cancellationToken)
     {
         Response.Headers.CacheControl = "no-store";
         if (!pilot.Allows(propertyId))
@@ -34,7 +40,7 @@ public sealed class AdminReservationArrivalRequestsController(IStaffArrivalReque
             return NotFound();
         }
 
-        if (!TryReadPaging(out var limit, out var after))
+        if (!TryReadPaging(out var pageSize, out var after))
         {
             return Problem(
                 statusCode: StatusCodes.Status400BadRequest,
@@ -42,7 +48,7 @@ public sealed class AdminReservationArrivalRequestsController(IStaffArrivalReque
                 detail: $"limit must be a whole number from 1 to {MaxLimit}, and afterArrivalAtUtc and afterRequestId must be sent together, as a UTC instant and a GUID.");
         }
 
-        var result = await query.GetAsync(propertyId, limit, after, cancellationToken);
+        var result = await query.GetAsync(propertyId, pageSize, after, cancellationToken);
         return result is null ? NotFound() : Ok(result);
     }
 
@@ -51,15 +57,15 @@ public sealed class AdminReservationArrivalRequestsController(IStaffArrivalReque
     {
         limit = DefaultLimit;
         after = null;
-        var query = Request.Query;
-        if (query.TryGetValue("limit", out var rawLimit) &&
+        var values = Request.Query;
+        if (values.TryGetValue("limit", out var rawLimit) &&
             !(rawLimit.Count == 1 && int.TryParse(rawLimit[0], NumberStyles.None, CultureInfo.InvariantCulture, out limit) && limit is >= 1 and <= MaxLimit))
         {
             return false;
         }
 
-        var hasAt = query.TryGetValue("afterArrivalAtUtc", out var rawAt);
-        var hasId = query.TryGetValue("afterRequestId", out var rawId);
+        var hasAt = values.TryGetValue("afterArrivalAtUtc", out var rawAt);
+        var hasId = values.TryGetValue("afterRequestId", out var rawId);
         if (hasAt != hasId)
         {
             return false;

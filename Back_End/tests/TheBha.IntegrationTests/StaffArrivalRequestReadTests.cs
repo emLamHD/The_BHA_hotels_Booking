@@ -357,6 +357,9 @@ public sealed partial class ReservationCheckInTests
         var paths = swagger.GetProperty("paths");
         var route = paths.GetProperty("/api/admin/v1/properties/{propertyId}/arrival-requests");
         Assert.Equal(["get"], route.EnumerateObject().Select(operation => operation.Name).ToArray());
+        var query = route.GetProperty("get").GetProperty("parameters").EnumerateArray().Where(parameter => parameter.GetProperty("in").GetString() == "query").ToArray();
+        Assert.Equal(["afterArrivalAtUtc", "afterRequestId", "limit"], query.Select(parameter => parameter.GetProperty("name").GetString()!).Order(StringComparer.Ordinal).ToArray());
+        Assert.All(query, parameter => Assert.False(parameter.TryGetProperty("required", out var required) && required.GetBoolean())); // all optional
         Assert.Equal(["200", "400", "401", "403", "404"], route.GetProperty("get").GetProperty("responses").EnumerateObject().Select(response => response.Name).Order().ToArray());
         Assert.Equal(["/api/admin/v1/properties/{propertyId}/arrival-requests"], paths.EnumerateObject().Select(path => path.Name).Where(name => name.Contains("arrival-requests", StringComparison.Ordinal) && name.StartsWith("/api/admin/", StringComparison.Ordinal)).ToArray());
         var schemas = swagger.GetProperty("components").GetProperty("schemas");
