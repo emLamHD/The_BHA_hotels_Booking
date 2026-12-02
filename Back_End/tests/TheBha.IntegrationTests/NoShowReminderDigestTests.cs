@@ -233,6 +233,23 @@ public sealed class NoShowReminderDigestTests(PostgreSqlWebApplicationFactory fa
         ExecuteAsync(
             $"""INSERT INTO "EmailOutboxEvents" ("Id","EventType","SchemaVersion","PropertyId","Payload","Status","FanoutAttempts","NextAttemptAtUtc","CreatedAtUtc"{(status == "Completed" ? ",\"CompletedAtUtc\",\"LastOutcome\"" : string.Empty)}) VALUES ('{BookingEmailEvents.NoShowReviewDueEventId(property ?? PropertyId, reservation, deadline)}','{SourceType}',1,'{property ?? PropertyId}','{PayloadOf(reservation, deadline).Replace("{", "{{").Replace("}", "}}")}'::jsonb,'{status ?? "Pending"}',0,'{createdAt}','{createdAt}'{(status == "Completed" ? ",now(),'fanned-out'" : string.Empty)})""");
 
+    /// <summary>BHA-CHECKOUT-001-PR12E: a Manager approves the booking's after-hours request (the check-in date at 23:30) through the real decision store, which extends the booking's no-show deadline to that time.</summary>
+    private async Task ApproveAfterHoursAsync(WebApplicationFactory<Program> host, Guid reservation)
+    {
+        var staff = await AddStaffAsync("approver@example.com", StaffRole.Manager, null);
+        var request = new ReservationArrivalRequest(Guid.NewGuid(), PropertyId, reservation, ArrivalRequestKind.AfterHoursArrival, CheckIn, new TimeOnly(23, 30), "Asia/Ho_Chi_Minh", Local(CheckIn, "23:30"), FixedUtc);
+        await using (var context = Factory.CreateDbContext())
+        {
+            context.Add(request);
+            await context.SaveChangesAsync();
+        }
+
+        await using var scope = host.Services.CreateAsyncScope();
+        var result = await scope.ServiceProvider.GetRequiredService<IStaffArrivalRequestDecisionStore>().DecideAsync(PropertyId, request.Id, staff, ArrivalRequestDecision.Approve, CancellationToken.None);
+        Assert.Equal(StaffArrivalRequestDecisionStatus.Decided, result.Status);
+        Assert.Equal(Local(CheckIn, "23:30"), result.Decision!.NoShowDeadlineUtc);
+    }
+
     private Task SetExtensionAsync(Guid reservation, DateTimeOffset until) =>
         ExecuteAsync($"""UPDATE "Reservations" SET "ArrivalDeadlineExtendedUntilUtc" = '{until:O}' WHERE "Id" = '{reservation}'""");
 
@@ -997,6 +1014,7 @@ public sealed class NoShowReminderDigestTests(PostgreSqlWebApplicationFactory fa
     [Theory]
     [InlineData("checked-in", "stale-reservation-checked-in")]
     [InlineData("extended-later", "stale-deadline-changed")]
+    [InlineData("approved-after-hours", "stale-deadline-changed")] // PR12E: the extension is written by a real Manager approval, not by SQL
     [InlineData("cancelled", "stale-reservation-not-confirmed")]
     [InlineData("time-zone-unavailable", "stale-time-zone-unavailable")]
     [InlineData("window-closed", "stale-window-closed")]
@@ -1006,7 +1024,7 @@ public sealed class NoShowReminderDigestTests(PostgreSqlWebApplicationFactory fa
         await SeedAsync();
         await AddStaffAsync("desk.login@example.com", StaffRole.FrontDesk, DeskMail);
         var stub = new ResendStub();
-        using var host = Stack(stub);
+        using var host = Stack(stub, extra: change == "approved-after-hours" ? new[] { ("Booking:ReservationManagement:ArrivalRequests:PropertyIds:0", PropertyId.ToString()) } : Array.Empty<(string, string)>());
         var (reservation, token) = await BookWithTokenAsync(host, "stale-" + change);
         if (change == "cancelled") await CancelAsync(host, reservation, token); // before the cut-off, so the API allows it
         await InsertSourceAsync(reservation, Standard);
@@ -1014,6 +1032,7 @@ public sealed class NoShowReminderDigestTests(PostgreSqlWebApplicationFactory fa
         {
             case "checked-in": await CheckInAsync(reservation); break;
             case "extended-later": await SetExtensionAsync(reservation, Local(CheckIn.AddDays(1), "01:30")); break;
+            case "approved-after-hours": await ApproveAfterHoursAsync(host, reservation); break;
             case "time-zone-unavailable": await ExecuteAsync($"""UPDATE "Properties" SET "TimeZone" = 'Not/AZone' WHERE "Id" = '{PropertyId}'"""); break;
         }
 

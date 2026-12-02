@@ -1280,6 +1280,9 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<DateTimeOffset?>("ApprovedNoShowDeadlineUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<DateTimeOffset>("ArrivalAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -1288,6 +1291,12 @@ namespace TheBha.Infrastructure.Persistence.Migrations
 
                     b.Property<TimeOnly>("ArrivalTime")
                         .HasColumnType("time without time zone");
+
+                    b.Property<DateTimeOffset?>("DecidedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("DecidedByStaffId")
+                        .HasColumnType("uuid");
 
                     b.Property<string>("Kind")
                         .IsRequired()
@@ -1315,6 +1324,8 @@ namespace TheBha.Infrastructure.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("DecidedByStaffId");
+
                     b.HasIndex("PropertyId", "ReservationId");
 
                     b.HasIndex("ReservationId", "Kind")
@@ -1323,11 +1334,13 @@ namespace TheBha.Infrastructure.Persistence.Migrations
 
                     b.ToTable("ReservationArrivalRequests", null, t =>
                         {
+                            t.HasCheckConstraint("CK_ReservationArrivalRequests_Decision", "(\"Status\" = 'Pending' AND \"DecidedByStaffId\" IS NULL AND \"DecidedAtUtc\" IS NULL AND \"ApprovedNoShowDeadlineUtc\" IS NULL) OR (\"Status\" IN ('Approved', 'Declined') AND \"Kind\" = 'AfterHoursArrival' AND \"DecidedByStaffId\" IS NOT NULL AND \"DecidedByStaffId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"DecidedAtUtc\" IS NOT NULL AND \"DecidedAtUtc\" >= \"SubmittedAtUtc\" AND \"DecidedAtUtc\" < \"ArrivalAtUtc\" AND ((\"Status\" = 'Approved' AND \"ApprovedNoShowDeadlineUtc\" IS NOT NULL AND \"ApprovedNoShowDeadlineUtc\" >= \"ArrivalAtUtc\") OR (\"Status\" = 'Declined' AND \"ApprovedNoShowDeadlineUtc\" IS NULL)))");
+
                             t.HasCheckConstraint("CK_ReservationArrivalRequests_Ids", "\"Id\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"PropertyId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"ReservationId\" <> '00000000-0000-0000-0000-000000000000'::uuid");
 
                             t.HasCheckConstraint("CK_ReservationArrivalRequests_Kind", "\"Kind\" IN ('EarlyCheckIn', 'AfterHoursArrival')");
 
-                            t.HasCheckConstraint("CK_ReservationArrivalRequests_Status", "\"Status\" IN ('Pending')");
+                            t.HasCheckConstraint("CK_ReservationArrivalRequests_Status", "\"Status\" IN ('Pending', 'Approved', 'Declined')");
 
                             t.HasCheckConstraint("CK_ReservationArrivalRequests_TimeZone", "btrim(\"TimeZoneId\") <> ''");
 
@@ -4696,6 +4709,11 @@ namespace TheBha.Infrastructure.Persistence.Migrations
 
             modelBuilder.Entity("TheBha.Domain.Bookings.ReservationArrivalRequest", b =>
                 {
+                    b.HasOne("TheBha.Infrastructure.Identity.StaffAccount", null)
+                        .WithMany()
+                        .HasForeignKey("DecidedByStaffId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("TheBha.Domain.Bookings.Reservation", null)
                         .WithMany()
                         .HasForeignKey("PropertyId", "ReservationId")

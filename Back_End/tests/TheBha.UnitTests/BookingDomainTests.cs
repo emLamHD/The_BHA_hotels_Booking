@@ -907,6 +907,29 @@ public sealed class BookingDomainTests
         Assert.Null(cancelled.NoShowAtUtc);
     }
 
+    [Fact]
+    public void A_reservation_arrival_deadline_only_moves_later_and_only_for_a_Confirmed_booking_that_has_not_checked_in()
+    {
+        var reservation = CreateReservation();
+        var until = CreatedAt.AddDays(9);
+        var rowBefore = (reservation.Status, reservation.CheckedInAtUtc, reservation.NoShowAtUtc, reservation.CancellationCutoffUtc);
+
+        reservation.ExtendArrivalDeadline(until);
+        Assert.Equal(until, reservation.ArrivalDeadlineExtendedUntilUtc);
+        reservation.ExtendArrivalDeadline(until.AddMinutes(1));
+        Assert.Equal(until.AddMinutes(1), reservation.ArrivalDeadlineExtendedUntilUtc);
+        Assert.Throws<DomainException>(() => reservation.ExtendArrivalDeadline(until.AddMinutes(1))); // equal is not later
+        Assert.Throws<DomainException>(() => reservation.ExtendArrivalDeadline(until)); // never earlier
+        Assert.Throws<DomainException>(() => reservation.ExtendArrivalDeadline(until.AddHours(1).ToOffset(TimeSpan.FromHours(7)))); // not UTC
+        Assert.Equal(until.AddMinutes(1), reservation.ArrivalDeadlineExtendedUntilUtc);
+        Assert.Equal(rowBefore, (reservation.Status, reservation.CheckedInAtUtc, reservation.NoShowAtUtc, reservation.CancellationCutoffUtc)); // nothing else moved
+
+        var cancelled = CreateReservation();
+        cancelled.Cancel("changed plans", CreatedAt.AddHours(1), CheckIn.AddDays(-1));
+        Assert.Throws<DomainException>(() => cancelled.ExtendArrivalDeadline(until));
+        Assert.Null(cancelled.ArrivalDeadlineExtendedUntilUtc);
+    }
+
     private static Reservation CreateReservation(
         Guid? id = null,
         string? confirmationNumber = "bha-guest-0001",
