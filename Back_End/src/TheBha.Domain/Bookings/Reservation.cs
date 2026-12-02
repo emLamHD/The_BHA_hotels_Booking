@@ -344,23 +344,24 @@ public sealed class Reservation
         CancellationCutoffUtc = BookingGuard.RequireUtc(cutoffUtc, nameof(cutoffUtc));
     }
 
+    /// <summary>
+    /// The pure window rule behind every cancellation (PR10C, shared with the read signal of PR12B): with a saved <see cref="CancellationCutoffUtc"/> strictly before that instant, otherwise strictly before the
+    /// Property-local check-in date. It looks at neither status nor check-in, which the callers judge first.
+    /// </summary>
+    public bool IsWithinCancellationWindow(DateTimeOffset utcNow, DateOnly propertyLocalDate) =>
+        CancellationCutoffUtc is { } cutoff ? utcNow < cutoff : propertyLocalDate < CheckIn;
+
     private void RequireWithinCancellationWindow(DateTimeOffset utcNow, DateOnly propertyLocalDate)
     {
-        if (CancellationCutoffUtc is { } cutoff)
+        if (IsWithinCancellationWindow(utcNow, propertyLocalDate))
         {
-            if (utcNow >= cutoff)
-            {
-                throw new DomainException("The cancellation cut-off of this Reservation has passed.");
-            }
-
             return;
         }
 
-        if (propertyLocalDate >= CheckIn)
-        {
-            throw new DomainException(
-                "The Reservation cannot be cancelled on or after the Property-local check-in date.");
-        }
+        throw new DomainException(
+            CancellationCutoffUtc is not null
+                ? "The cancellation cut-off of this Reservation has passed."
+                : "The Reservation cannot be cancelled on or after the Property-local check-in date.");
     }
 
     /// <summary>

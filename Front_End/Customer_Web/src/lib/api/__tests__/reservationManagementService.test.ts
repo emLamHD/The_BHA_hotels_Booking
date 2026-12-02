@@ -9,6 +9,7 @@ vi.mock("../httpClient", () => ({ apiGet: (...a: unknown[]) => apiGetMock(...a),
 import {
   ManagementContractError,
   canonicalReservationId,
+  cancelManagedReservation,
   exchangeManagementLink,
   exchangeOnce,
   readManagedReservation,
@@ -23,7 +24,7 @@ const DTO = {
   roomTypeId: "r", ratePlanId: "p", fullName: "Jane Doe", checkIn: "2026-12-01", checkOut: "2026-12-03", adults: 2, children: 0, rooms: 1,
   currencyCode: "VND", totalAmount: 3000000, confirmedAtUtc: "2026-11-25T02:00:00Z", cancelledAtUtc: null, cancellationReason: null, nights: [],
   paymentMethod: "PayAtProperty", ledgerState: "Recorded", receivableAmount: 3000000, collectedAmount: 0, balanceDueAmount: 3000000,
-  propertyTimeZoneId: "Asia/Ho_Chi_Minh", estimatedArrival: null,
+  propertyTimeZoneId: "Asia/Ho_Chi_Minh", estimatedArrival: null, canSelfCancel: false,
 };
 
 beforeEach(() => { once.mockReset(); apiGetMock.mockReset(); });
@@ -153,7 +154,7 @@ describe("reads and the arrival update", () => {
     apiGetMock.mockResolvedValue(DTO);
     const r = await readManagedReservation(ID);
     expect(apiGetMock.mock.calls[0][0]).toBe(`/api/v1/reservations/${ID}/manage`);
-    expect(r).toMatchObject({ confirmationNumber: "BHA-1", ledgerState: "Recorded", collectedAmount: 0, balanceDueAmount: 3000000, estimatedArrival: null });
+    expect(r).toMatchObject({ confirmationNumber: "BHA-1", ledgerState: "Recorded", collectedAmount: 0, balanceDueAmount: 3000000, estimatedArrival: null, canSelfCancel: false });
     expect(JSON.stringify(r)).not.toMatch(/Jane|roomTypeId|ratePlanId|fullName/);
   });
 
@@ -202,8 +203,8 @@ describe("reads and the arrival update", () => {
     });
 
     it("a READ may still have no estimate (the read parser is unchanged)", async () => {
-      expect(toManagedReservation({ ...DTO, estimatedArrival: null }, ID).estimatedArrival).toBeNull();
-      expect(toManagedReservation((({ estimatedArrival: _omitted, ...rest }) => rest)(DTO), ID)).toMatchObject({ estimatedArrival: null });
+      expect(toManagedReservation({ ...DTO, estimatedArrival: null, canSelfCancel: false }, ID).estimatedArrival).toBeNull();
+      expect(toManagedReservation((({ estimatedArrival: _omitted, ...rest }) => rest)(DTO), ID)).toMatchObject({ estimatedArrival: null, canSelfCancel: false });
     });
   });
 
@@ -213,5 +214,42 @@ describe("reads and the arrival update", () => {
     await expect(updateEstimatedArrival(ID, { arrivalDate: "2026-12-09", arrivalTime: "10:00" })).rejects.toBe(refusal);
     once.mockResolvedValue({ status: 200, data: { nope: true } });
     await expect(updateEstimatedArrival(ID, { arrivalDate: "2026-12-01", arrivalTime: "10:00" })).rejects.toBeInstanceOf(ManagementContractError);
+  });
+});
+
+// BHA-CHECKOUT-001-PR12B: the server's display hint and the one cancel POST.
+describe("canSelfCancel (PR12B)", () => {
+  it("is true only for a literal true: a missing, null or mistyped field (an older server) is false and the booking is still read", () => {
+    expect(toManagedReservation({ ...DTO, canSelfCancel: true }, ID).canSelfCancel).toBe(true);
+    expect(toManagedReservation({ ...DTO, canSelfCancel: false }, ID).canSelfCancel).toBe(false);
+    for (const bad of [undefined, null, "true", 1, "", [], {}]) {
+      const body = { ...DTO, canSelfCancel: bad } as Record<string, unknown>;
+      if (bad === undefined) delete body.canSelfCancel;
+      expect(toManagedReservation(body, ID), String(bad)).toMatchObject({ canSelfCancel: false, confirmationNumber: "BHA-1" });
+    }
+  });
+});
+
+describe("cancelManagedReservation (PR12B)", () => {
+  it("POSTs to the canonical /manage/cancel with no body and no token of its own, once, through the no-retry CSRF path", async () => {
+    once.mockResolvedValue({ status: 204, data: undefined });
+    const current = () => true;
+    await cancelManagedReservation(ID, current);
+    expect(once).toHaveBeenCalledTimes(1);
+    expect(once).toHaveBeenCalledWith(`/api/v1/reservations/${ID}/manage/cancel`, "POST", undefined, {}, current);
+  });
+
+  it("only a 204 is success: any other 2xx is an unknown outcome (ManagementContractError), never 'cancelled'", async () => {
+    for (const status of [200, 201, 202, 203]) {
+      once.mockResolvedValueOnce({ status, data: { ...DTO, status: "Cancelled" } });
+      await expect(cancelManagedReservation(ID), String(status)).rejects.toBeInstanceOf(ManagementContractError);
+    }
+  });
+
+  it("passes an HTTP refusal through unchanged for the controller to classify, and never retries by itself", async () => {
+    const refusal = new ApiHttpError(409, { title: "t", status: 409, code: "reservation.not-cancellable" });
+    once.mockRejectedValue(refusal);
+    await expect(cancelManagedReservation(ID)).rejects.toBe(refusal);
+    expect(once).toHaveBeenCalledTimes(1);
   });
 });

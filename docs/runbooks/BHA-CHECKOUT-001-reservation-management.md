@@ -61,7 +61,7 @@ If Customer_Web and the API are different **sites**, the existing `Authenticatio
 
 **Interpretation to confirm:** the management resource serves **Direct reservations only**, for the owner account too. A Hold-sourced reservation answers `404` here (its cancellation lock is the Hold's, not the reservation transition lock this resource must take; the existing `GET /api/v1/reservations/{id}` is unchanged and still serves it).
 
-`ReservationManagementDto` (its own shape; `ReservationDto` is unchanged): the reservation as the guest booked it (`reservationId`, `confirmationNumber`, `status`, `propertyId`, `roomTypeId`, `ratePlanId`, `fullName`, dates, occupancy, `rooms`, `currencyCode`, prices, nights, promotion, cancellation fields), `paymentMethod` (`PayAtProperty`), the folio balance from `IFolioReader` (`ledgerState`, `receivableAmount`, `collectedAmount`, `balanceDueAmount`; `NotRecorded` means no amount), `propertyTimeZoneId`, and `estimatedArrival` (`null` or `{ arrivalDate, arrivalTime, timeZoneId, updatedAtUtc }`). **No e-mail address, phone number, token, hash or customer id.** It offers no cancel action and the session cannot cancel (PR 09 or later).
+`ReservationManagementDto` (its own shape; `ReservationDto` is unchanged): the reservation as the guest booked it (`reservationId`, `confirmationNumber`, `status`, `propertyId`, `roomTypeId`, `ratePlanId`, `fullName`, dates, occupancy, `rooms`, `currencyCode`, prices, nights, promotion, cancellation fields), `paymentMethod` (`PayAtProperty`), the folio balance from `IFolioReader` (`ledgerState`, `receivableAmount`, `collectedAmount`, `balanceDueAmount`; `NotRecorded` means no amount), `propertyTimeZoneId`, and `estimatedArrival` (`null` or `{ arrivalDate, arrivalTime, timeZoneId, updatedAtUtc }`). **No e-mail address, phone number, token, hash or customer id.** Since PR12B it also carries `canSelfCancel` (below), a display hint and nothing more; the session still cancels only through `POST …/manage/cancel`.
 
 ## Self-cancel (PR12A)
 
@@ -88,7 +88,20 @@ If Customer_Web and the API are different **sites**, the existing `Authenticatio
 
 **Races.** Two POSTs, or a POST against the public or Staff cancel, release and record once (the Staff cancel that loses answers its existing `409`). A check-in that wins makes the cancel `409`; a cancel that wins makes the check-in `409`. A failure inside the transaction rolls everything back and a retry applies it exactly once.
 
-**Not done here.** No Customer_Web action, no fee or refund, no e-mail to the guest, no change to Staff RBAC, cookie scope, session lifetime or CORS.
+**Not done here.** No fee or refund, no e-mail to the guest, no change to Staff RBAC, cookie scope, session lifetime or CORS. The Customer_Web action is PR12B (below).
+
+## Self-cancel hint `canSelfCancel` (PR12B)
+
+`GET /manage` and the answer of `POST /manage/estimated-arrival` carry one more boolean, `canSelfCancel`, computed the same way for both. It is **a snapshot for showing the "Cancel booking" action, never an authorization**: `POST /manage/cancel` keeps its own contract, access check, locks, clock read and transaction, and decides again.
+
+It is `true` only when, at the server clock read made for this answer, all of these hold:
+
+- the principal is the one the POST accepts: the signed-in account that owns the reservation, or (with no account signed in) a guest management session of this very reservation and Property that has not expired. A request that carries **both** credentials uses the account only, exactly like the POST, so an account that does not own the booking and merely reads it through a guest cookie gets `false`;
+- the Property is in `Booking:ReservationManagement:SelfCancel:PropertyIds` (default empty = `false` everywhere) and is active;
+- the reservation is Direct pay-at-property (the only kind this resource serves), `Confirmed` and not checked in (a cancelled, no-show or checked-in booking is `false`);
+- it is inside the cancellation window, by the same pure rule the cancel uses (`Reservation.IsWithinCancellationWindow`): strictly before the stored `CancellationCutoffUtc` when there is one, otherwise strictly before the Property-local check-in date. The estimated arrival and a no-show extension never move it.
+
+Reading it writes nothing, takes no lock (not the reservation transition lock) and sends no Calendar hint. It adds no endpoint, setting or private data. An older client ignores the field; a newer client treats a missing, `null` or non-boolean value as `false` and still shows the details.
 
 ## Estimated arrival
 

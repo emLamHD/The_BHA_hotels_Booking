@@ -4786,6 +4786,66 @@
    "placeholders": []
   },
   {
+   "key": "customer.manage.cancel.action",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.cancel.title",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.cancel.body",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.cancel.keep",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.cancel.confirm",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.cancel.sending",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.cancel.verifying",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.cancel.unverified",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.cancel.done",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.cancel.error.notSent",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.cancel.error.conflict",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.cancel.error.unavailable",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
    "key": "customer.manage.cancelledNotice",
    "scope": "customer",
    "placeholders": []

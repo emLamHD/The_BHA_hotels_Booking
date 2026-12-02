@@ -20,7 +20,7 @@ import { Details } from "../app/reservations/[reservationId]/manage/ManageReserv
 const base: ManagedReservation = {
   reservationId: "0b8f6c1e-5f3a-4b0e-9a57-0c2f6f6a1d11", confirmationNumber: "BHA-TEST-0001", status: "Confirmed", propertyId: RIVERSIDE.id,
   checkIn: "2026-12-10", checkOut: "2026-12-12", adults: 2, children: 0, rooms: 1, currencyCode: "VND", totalAmount: 2000000, confirmedAtUtc: "2026-11-25T03:00:00Z",
-  paymentMethod: "PayAtProperty", ledgerState: "Recorded", collectedAmount: 0, balanceDueAmount: 2000000, propertyTimeZoneId: "Asia/Ho_Chi_Minh", estimatedArrival: null,
+  paymentMethod: "PayAtProperty", ledgerState: "Recorded", collectedAmount: 0, balanceDueAmount: 2000000, propertyTimeZoneId: "Asia/Ho_Chi_Minh", estimatedArrival: null, canSelfCancel: false,
 };
 const render = (reservation: ManagedReservation) =>
   renderWithI18n(React.createElement(Details, { reservation, save: { status: "idle" } as never, onSubmit: () => {}, onCheckAgain: () => {} }), "en");

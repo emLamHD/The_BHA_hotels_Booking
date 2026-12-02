@@ -14,7 +14,7 @@ import { Details, Problem } from "../app/reservations/[reservationId]/manage/Man
 const RESERVATION: ManagedReservation = {
   reservationId: "0b8f6c1e-5f3a-4b0e-9a57-0c2f6f6a1d11", confirmationNumber: "BHA-TEST-0001", status: "Confirmed", propertyId: "00000000-0000-0000-0000-000000000001",
   checkIn: "2026-12-10", checkOut: "2026-12-12", adults: 2, children: 0, rooms: 1, currencyCode: "VND", totalAmount: 2000000, confirmedAtUtc: "2026-11-25T03:00:00Z",
-  paymentMethod: "PayAtProperty", ledgerState: "Recorded", collectedAmount: 0, balanceDueAmount: 2000000, propertyTimeZoneId: "Asia/Ho_Chi_Minh", estimatedArrival: null,
+  paymentMethod: "PayAtProperty", ledgerState: "Recorded", collectedAmount: 0, balanceDueAmount: 2000000, propertyTimeZoneId: "Asia/Ho_Chi_Minh", estimatedArrival: null, canSelfCancel: false,
 };
 const PHONE: ContactChoice = { status: "channel", kind: "phone", href: "tel:+84000000000" };
 const ZALO: ContactChoice = { status: "channel", kind: "zalo", href: "https://zalo.me/0000000000" };

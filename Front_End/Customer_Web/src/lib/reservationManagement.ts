@@ -38,6 +38,18 @@ export const MANAGE = {
   etaUnverified: "customer.manage.eta.unverified",
   etaCheckAgain: "customer.manage.eta.checkAgain",
   etaCancelled: "customer.manage.eta.cancelled",
+  cancelAction: "customer.manage.cancel.action",
+  cancelTitle: "customer.manage.cancel.title",
+  cancelBody: "customer.manage.cancel.body",
+  cancelKeep: "customer.manage.cancel.keep",
+  cancelConfirm: "customer.manage.cancel.confirm",
+  cancelSending: "customer.manage.cancel.sending",
+  cancelVerifying: "customer.manage.cancel.verifying",
+  cancelUnverified: "customer.manage.cancel.unverified",
+  cancelDone: "customer.manage.cancel.done",
+  cancelNotSent: "customer.manage.cancel.error.notSent",
+  cancelConflict: "customer.manage.cancel.error.conflict",
+  cancelUnavailable: "customer.manage.cancel.error.unavailable",
   etaInvalidDate: "customer.manage.eta.error.date",
   etaInvalidTime: "customer.manage.eta.error.time",
   etaNotSent: "customer.manage.eta.error.notSent",
@@ -193,6 +205,32 @@ export type SaveState =
   /** A 409 was shown and the booking is being read again (`checking`) or that read failed (`!checking`: only another read is offered). Nothing can be submitted. */
   | { status: "conflict"; messageKey: string; checking: boolean };
 
+/**
+ * PR12B: the guest's own cancellation of this view. `sending`: the POST is out or waiting for its CSRF token. `verifying`: it answered 204 (or its answer was unknown) and the booking is being read.
+ * `done`: that read showed Cancelled after a 204. `unverified`: the outcome is not established (a lost answer, an unusable one, a failed read, or a request that may still be applied): nothing can be sent,
+ * only another read is offered. `conflict`: a refusal (409 / 404) was shown and the booking is being read again (`checking`) or that read failed. `error`: a known refusal before anything was written.
+ */
+export type CancelState =
+  | { status: "idle" }
+  | { status: "sending" }
+  | { status: "verifying" }
+  | { status: "done" }
+  | { status: "unverified" }
+  | { status: "conflict"; messageKey: string; checking: boolean }
+  | { status: "error"; messageKey: string };
+
+/** The one rule for showing the "Cancel booking" action AND for accepting a confirmation: the server's hint, a Confirmed booking, no cancellation of this view unsettled, and no arrival update in the way. */
+/** An arrival update waits while this view's cancellation is anything but idle or a plain error; the controller and the form read the same rule, so the form never shows a save that would silently do nothing. */
+export const cancelBlocksArrival = (cancel: CancelState): boolean => cancel.status !== "idle" && cancel.status !== "error";
+
+export function cancelOffered(reservation: ManagedReservation | null, save: SaveState, cancel: CancelState): boolean {
+  return (
+    reservation !== null && reservation.status === "Confirmed" && reservation.canSelfCancel === true &&
+    (cancel.status === "idle" || cancel.status === "error") &&
+    (save.status === "idle" || save.status === "saved" || save.status === "error")
+  );
+}
+
 export interface ManageContext {
   /** Canonical lowercase id. */
   reservationId: string;
@@ -205,6 +243,8 @@ export interface ManageState {
   failure: ManageFailure | null;
   reservation: ManagedReservation | null;
   save: SaveState;
+  /** PR12B: this view's cancellation (see {@link CancelState}). */
+  cancel: CancelState;
   /** The context this state belongs to. A render for any other reservation or identity must not show `reservation` (it may be one frame behind). */
   bound: ManageContext | null;
   /**
@@ -215,7 +255,8 @@ export interface ManageState {
   openFailure: { reservationId: string; failure: ManageFailure } | null;
 }
 
-type Draft = Omit<ManageState, "bound" | "openFailure">;
+/** `cancel` is left out by everything that is not about a cancellation: it is then derived from the unsettled cancellations of this view (see `publish`). */
+type Draft = Omit<ManageState, "bound" | "openFailure" | "cancel"> & { cancel?: CancelState };
 const WAITING: Draft = { phase: "waiting", failure: null, reservation: null, save: { status: "idle" } };
 
 /** True when `state` was produced for exactly this reservation and verified identity. */
@@ -236,6 +277,8 @@ export interface ReservationManagementDeps {
   read: (reservationId: string, signal: AbortSignal) => Promise<ManagedReservation>;
   /** The arrival update, with the same `stillCurrent` rule: a superseded request is never sent (it rejects with `RequestSupersededError`). */
   update: (reservationId: string, input: ArrivalInput, stillCurrent: () => boolean) => Promise<ManagedReservation>;
+  /** PR12B: `POST /manage/cancel`, once, with the same `stillCurrent` rule. Resolves only for the documented 204; anything else rejects. Not wired = the page can never send a cancellation. */
+  cancel?: (reservationId: string, stillCurrent: () => boolean) => Promise<void>;
   /** The customer session is read again (an invalid customer cookie asks for it). */
   requestSessionRefresh: () => void;
   /**
@@ -267,6 +310,13 @@ export interface ReservationManagementController {
   submitArrival: (input: ArrivalInput) => void;
   /** Reads the server again to settle an unknown arrival result. */
   verifySave: () => void;
+  /**
+   * PR12B: the guest confirmed the cancellation of `reservationId`: exactly one body-less POST, only for the reservation and identity the view shows, only while {@link cancelOffered} says so, and never replayed.
+   * Everything after the hand-over is settled by reading the booking, never by sending again.
+   */
+  submitCancel: (reservationId: string) => void;
+  /** Only ever a READ: settles an unknown cancellation result or repeats the read after a refusal. */
+  verifyCancel: () => void;
   dispose: () => void;
 }
 
@@ -282,7 +332,7 @@ interface Held {
 
 export function createReservationManagementController(deps: ReservationManagementDeps): ReservationManagementController {
   let context: ManageContext | null = null;
-  let state: ManageState = { ...WAITING, bound: null, openFailure: null };
+  let state: ManageState = { ...WAITING, cancel: { status: "idle" }, bound: null, openFailure: null };
   let linkNotice: { reservationId: string; failure: ManageFailure } | null = null;
   let epoch = 0;
   let link: LinkOffer = { kind: "none" };
@@ -323,8 +373,14 @@ export function createReservationManagementController(deps: ReservationManagemen
 
   const keyOf = (c: ManageContext) => `${c.reservationId}|${c.identityKey}`;
 
+  /**
+   * Cancellations whose result is not settled, per view key: set when the confirmation is accepted, released only by a definite refusal of THAT request (never by a read, never by a change of epoch) or by a
+   * read that shows the booking Cancelled (nothing is left to hold back). Like `writeHolds` it survives the view going through loading and coming back, because the POST may still be applied.
+   */
+  const cancelHolds = new Map<string, object>();
+
   function publish(next: Draft): void {
-    state = { phase: next.phase, failure: next.failure, reservation: next.reservation, save: next.save, bound: context, openFailure: linkNotice };
+    state = { phase: next.phase, failure: next.failure, reservation: next.reservation, save: next.save, cancel: next.cancel ?? { status: "idle" }, bound: context, openFailure: linkNotice };
     listeners.forEach((listener) => listener());
   }
 
@@ -372,6 +428,8 @@ export function createReservationManagementController(deps: ReservationManagemen
   interface ReadResult {
     reservation: ManagedReservation;
     underHold: boolean;
+    /** PR12B: a cancellation of this view was unsettled when the GET began, so it may predate that POST's effect and can not open the action again. */
+    underCancelHold: boolean;
   }
 
   async function read(at: number): Promise<ReadResult | null> {
@@ -382,12 +440,13 @@ export function createReservationManagementController(deps: ReservationManagemen
     const controller = new AbortController();
     reading = controller;
     const underHold = writeHolds.has(keyOf(ctx));
+    const underCancelHold = cancelHolds.has(keyOf(ctx));
     try {
       const reservation = await deps.read(ctx.reservationId, controller.signal);
       if (!current(at)) return null;
       // Defence in depth (the service already checks): an answer for any other reservation is never shown.
       if (reservation.reservationId !== ctx.reservationId) throw new ManagementContractError();
-      return { reservation, underHold };
+      return { reservation, underHold, underCancelHold };
     } catch (error) {
       if (!current(at) || isRequestCancelledError(error)) return null;
       throw error;
@@ -396,7 +455,20 @@ export function createReservationManagementController(deps: ReservationManagemen
 
   function showRead(result: ReadResult): void {
     sessionInvalid = null; // a successful read ends any session-recovery pass
-    publish({ phase: "ready", failure: null, reservation: result.reservation, save: saveStateOf(result) });
+    publish({ phase: "ready", failure: null, reservation: result.reservation, save: saveStateOf(result), cancel: cancelStateOf(result) });
+  }
+
+  /**
+   * What a read of the current view says about its cancellation: a Cancelled booking has nothing left to hold back (the hold is released), otherwise a cancellation of this view that was unsettled when the read began
+   * or is now keeps it unsettled. Only the reads of a cancellation or of a view (re)opening publish through it; the arrival update's own publishes can not meet a hold (the two exclude each other).
+   */
+  function cancelStateOf(result: ReadResult): CancelState {
+    const key = keyOf(context!);
+    if (result.reservation.status === "Cancelled") {
+      cancelHolds.delete(key);
+      return { status: "idle" };
+    }
+    return result.underCancelHold || cancelHolds.has(key) ? { status: "unverified" } : { status: "idle" };
   }
 
   async function load(at: number): Promise<void> {
@@ -656,6 +728,8 @@ export function createReservationManagementController(deps: ReservationManagemen
       if (!ctx || state.phase !== "ready" || !reservation || reservation.status === "Cancelled" || saveLock) return;
       const viewKey = keyOf(ctx);
       if (writeHolds.has(viewKey) || ["saving", "verifying", "unverified", "conflict"].includes(state.save.status)) return;
+      // PR12B: an arrival update and a cancellation of the same view exclude each other from the moment one is accepted until its result is settled enough to open the other again.
+      if (cancelHolds.has(viewKey) || cancelBlocksArrival(state.cancel)) return;
       const invalid = validateArrival(input, reservation.checkIn);
       if (invalid) {
         publish({ ...state, save: { status: "error", messageKey: invalid === "date" ? MANAGE.etaInvalidDate : MANAGE.etaInvalidTime } });
@@ -715,6 +789,51 @@ export function createReservationManagementController(deps: ReservationManagemen
       if (state.save.status === "unverified") void settle(epoch);
       else if (state.save.status === "conflict" && !state.save.checking) void refreshAfterRefusal(epoch, state.save.messageKey);
     },
+    submitCancel: (reservationId) => {
+      const ctx = context;
+      const reservation = state.reservation;
+      if (!deps.cancel || !ctx || state.phase !== "ready" || ctx.reservationId !== reservationId || reservation?.reservationId !== reservationId || !cancelOffered(reservation, state.save, state.cancel)) return;
+      const viewKey = keyOf(ctx);
+      if (cancelHolds.has(viewKey) || writeHolds.has(viewKey) || saveLock) return;
+      const cancel = deps.cancel;
+      const at = epoch;
+      const mine = {};
+      cancelHolds.set(viewKey, mine);
+      const release = () => {
+        if (cancelHolds.get(viewKey) === mine) cancelHolds.delete(viewKey);
+      };
+      publish({ ...state, cancel: { status: "sending" } }); // synchronous: a second click or Enter in the same tick finds it and sends nothing
+      void (async () => {
+        try {
+          await cancel(ctx.reservationId, () => current(at));
+        } catch (error) {
+          // Definite: a refusal, or a request that never left (no token, or the view was gone before the hand-over). Anything else (network, 5xx, an unusable answer) is unknown and keeps the hold.
+          const neverSent = error instanceof CsrfTokenUnavailableError || error instanceof RequestSupersededError;
+          const status = error instanceof ApiHttpError ? error.status : 0;
+          if ([400, 401, 403, 404, 409, 429].includes(status) || neverSent) release();
+          if (!current(at)) return;
+          if (status === 409) return refreshAfterCancelRefusal(at, MANAGE.cancelConflict);
+          if (status === 404) return refreshAfterCancelUnavailable(at);
+          if (status === 401 || status === 403) return failRead(error); // access lost: nothing private stays on screen
+          if (status === 400 || status === 429) {
+            const code = error instanceof ApiHttpError ? error.problem.code : undefined;
+            publish({ ...state, cancel: { status: "error", messageKey: status === 429 ? "shared.apiError.auth.rate-limited" : code ? `shared.apiError.${code}` : "shared.apiError.error.unknown" } });
+            return;
+          }
+          if (neverSent) {
+            publish({ ...state, cancel: { status: "error", messageKey: MANAGE.cancelNotSent } }); // nothing reached the transport: the guest decides again
+            return;
+          }
+          return verifyCancelled(at, false); // unknown: read, never send again
+        }
+        if (current(at)) await verifyCancelled(at, true);
+      })();
+    },
+    verifyCancel: () => {
+      if (!context || state.phase !== "ready") return;
+      if (state.cancel.status === "unverified") void verifyCancelled(epoch, false);
+      else if (state.cancel.status === "conflict" && !state.cancel.checking) void refreshAfterCancelRefusal(epoch, state.cancel.messageKey);
+    },
     // Unmount: answers still on their way are dropped. The controller can be bound again (a re-mount), it is never poisoned.
     dispose: () => {
       invalidate();
@@ -758,6 +877,60 @@ export function createReservationManagementController(deps: ReservationManagemen
       const failure = classifyReadError(error);
       if (failure === "no-access" || failure === "session-invalid") failRead(error);
       else publish({ ...state, save: { status: "conflict", messageKey, checking: false } });
+    }
+  }
+
+  /**
+   * After a 204, or an answer that is unknown: read the booking and show what it holds. A Cancelled booking ends the matter (`done` only after a 204; an unknown result is not credited to this click). Anything else
+   * keeps the cancellation unsettled: the action stays shut and only another read is offered, because the POST may still be applied.
+   */
+  async function verifyCancelled(at: number, afterNoContent: boolean): Promise<void> {
+    publish({ ...state, cancel: { status: "verifying" } });
+    try {
+      const result = await read(at);
+      if (!result || !current(at)) return;
+      sessionInvalid = null;
+      const settled = cancelStateOf(result); // releases the hold when the booking is Cancelled
+      publish({ phase: "ready", failure: null, reservation: result.reservation, save: saveStateOf(result), cancel: afterNoContent && result.reservation.status === "Cancelled" ? { status: "done" } : settled });
+    } catch (error) {
+      if (!current(at)) return;
+      const failure = classifyReadError(error);
+      if (failure === "no-access" || failure === "session-invalid") failRead(error);
+      else publish({ ...state, cancel: { status: "unverified" } });
+    }
+  }
+
+  /**
+   * After a 404 (the pilot was switched off, or access changed) what the page showed may no longer be the guest's to see: the details leave at once and come back only from a permitted read.
+   * A read that fails keeps them hidden (the page's own read failure, whose retry is a GET); only a successful one shows the booking, with the refusal's text.
+   */
+  async function refreshAfterCancelUnavailable(at: number): Promise<void> {
+    publish({ ...WAITING, phase: "loading" });
+    try {
+      const result = await read(at);
+      if (!result || !current(at)) return;
+      sessionInvalid = null;
+      const settled = cancelStateOf(result);
+      publish({ phase: "ready", failure: null, reservation: result.reservation, save: saveStateOf(result), cancel: settled.status === "idle" && result.reservation.status !== "Cancelled" ? { status: "error", messageKey: MANAGE.cancelUnavailable } : settled });
+    } catch (error) {
+      if (current(at)) failRead(error);
+    }
+  }
+
+  /** After a 409 the refusal is shown and the booking is read once: the action returns only if that read says it is still possible and no cancellation of this view is unsettled (the refusal released its own hold before reading). */
+  async function refreshAfterCancelRefusal(at: number, messageKey: string): Promise<void> {
+    publish({ ...state, cancel: { status: "conflict", messageKey, checking: true } });
+    try {
+      const result = await read(at);
+      if (!result || !current(at)) return;
+      sessionInvalid = null;
+      const settled = cancelStateOf(result);
+      publish({ phase: "ready", failure: null, reservation: result.reservation, save: saveStateOf(result), cancel: settled.status === "idle" && result.reservation.status !== "Cancelled" ? { status: "error", messageKey } : settled });
+    } catch (error) {
+      if (!current(at)) return;
+      const failure = classifyReadError(error);
+      if (failure === "no-access" || failure === "session-invalid") failRead(error);
+      else publish({ ...state, cancel: { status: "conflict", messageKey, checking: false } });
     }
   }
 }

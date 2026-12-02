@@ -52,6 +52,8 @@ export interface ManagedReservation {
   balanceDueAmount: number | null;
   propertyTimeZoneId: string;
   estimatedArrival: EstimatedArrival | null;
+  /** PR12B: the server's display hint that `POST /manage/cancel` would be accepted right now. Only a literal `true` counts; a missing, null or mistyped field (an older server) is false. */
+  canSelfCancel: boolean;
 }
 
 const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
@@ -112,6 +114,7 @@ export function toManagedReservation(data: unknown, reservationId: string): Mana
         balanceDueAmount: recorded ? (r.balanceDueAmount as number) : null,
         propertyTimeZoneId: r.propertyTimeZoneId as string,
         estimatedArrival: toEstimatedArrival(r.estimatedArrival),
+        canSelfCancel: r.canSelfCancel === true,
       };
     }
   }
@@ -164,6 +167,15 @@ export async function updateEstimatedArrival(reservationId: string, input: Arriv
   // else (missing, null, another date or time) is not "saved": it is an unusable answer, and the caller takes its unknown-result path.
   if (updated.estimatedArrival?.arrivalDate !== input.arrivalDate || updated.estimatedArrival?.arrivalTime !== input.arrivalTime) throw new ManagementContractError();
   return updated;
+}
+
+/**
+ * `POST /manage/cancel` (PR12A): no body, no token, once (never replayed here), and only while `stillCurrent` (the initiating view) says so. The API answers exactly `204` for a cancellation and for a replay;
+ * any other 2xx is not a documented answer, so the outcome is unknown ({@link ManagementContractError}) and the caller reads the booking instead of assuming.
+ */
+export async function cancelManagedReservation(reservationId: string, stillCurrent?: () => boolean): Promise<void> {
+  const response = await submitCsrfProtectedRequestOnce<unknown>(`${managePath(reservationId)}/cancel`, "POST", undefined, {}, stillCurrent);
+  if (response.status !== 204) throw new ManagementContractError();
 }
 
 /**
