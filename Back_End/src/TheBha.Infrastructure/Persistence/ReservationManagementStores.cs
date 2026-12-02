@@ -371,7 +371,8 @@ internal sealed class ReservationManagementStore(
 
         ArrivalRequestResult Decide()
         {
-            if (sessionExpiresAt is { } expires && decidedAt >= expires)
+            // A guest proceeds only on a session of this reservation and Property that is still found here and ends strictly after this clock read: one that vanished since the access check above is no session (never a pass).
+            if (caller.CustomerAccountId is null && (sessionExpiresAt is not { } expires || decidedAt >= expires))
             {
                 return ArrivalRequestResult.Of(ArrivalRequestOutcome.Unauthorized, "A valid reservation management session is required.");
             }

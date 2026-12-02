@@ -1,7 +1,12 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Data.Common;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
 using TheBha.Infrastructure.Persistence;
 
 namespace TheBha.IntegrationTests;
@@ -393,6 +398,82 @@ public sealed partial class ReservationCheckInTests
         Assert.Equal(2, await ArrivalRowsAsync());
         Assert.Equal(before, (await WrittenStateAsync(), await UntouchedAsync(), await SoldStateAsync(), await XminAsync(id), await StatusAsync(id)));
         Assert.Empty(_hints);
+    }
+
+    /// <summary>Once armed, deletes the guest's session rows through another connection just before the read of the session's expiry that follows the lock and the ownership re-read: the session was there for every earlier read and is gone for this one.</summary>
+    private sealed class SessionVanishesBeforeExpiryRead(string connectionString) : DbCommandInterceptor
+    {
+        private volatile bool _armed;
+        private int _tripped;
+        public int Trips => Volatile.Read(ref _tripped);
+
+        public void Arm() => _armed = true;
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (_armed && eventData.Context?.Database.CurrentTransaction is not null
+                && command.CommandText.Contains("FROM \"ReservationManagementSessions\"", StringComparison.Ordinal) && !command.CommandText.Contains("FROM \"Reservations\"", StringComparison.Ordinal))
+            {
+                _armed = false;
+                Interlocked.Increment(ref _tripped);
+                await using var other = new NpgsqlConnection(connectionString);
+                await other.OpenAsync(cancellationToken);
+                await using var delete = new NpgsqlCommand("""DELETE FROM "ReservationManagementSessions" """, other);
+                await delete.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            return result;
+        }
+    }
+
+    [Fact]
+    public async Task A_guest_session_that_is_gone_when_it_is_read_again_after_the_lock_is_a_401_and_neither_inserts_nor_replays()
+    {
+        var vanish = new SessionVanishesBeforeExpiryRead(Factory.ConnectionString);
+        using var rig = await StartAsync(arrivalPilot: true, services: services => services.AddScoped(_ => new TheBhaDbContext(
+            new DbContextOptionsBuilder<TheBhaDbContext>().UseNpgsql(Factory.ConnectionString).AddInterceptors(vanish).Options)));
+        var (id, cookie) = await GuestBookingAsync(rig, "ar-gone-1");
+        using var client = Https(rig.Host);
+        var created = await CreatedAsync(await ArrivalAsync(client, id, cookie, After("00:30")), "AfterHoursArrival"); // a stored request that a replay would answer
+        var stored = await ArrivalDumpAsync();
+        var before = (await WrittenStateAsync(), await UntouchedAsync());
+        _hints.Clear();
+
+        // A replay of the stored request: the session vanishes after the pre-lock access check and the ownership re-read, so there is no 200 and no payload.
+        vanish.Arm();
+        var replay = await ArrivalAsync(client, id, cookie, After("00:30"));
+        var body = await replay.Content.ReadAsStringAsync();
+
+        Assert.Equal(1, vanish.Trips);
+        Assert.Equal(HttpStatusCode.Unauthorized, replay.StatusCode);
+        Assert.Equal(NoSession, Code(JsonDocument.Parse(body).RootElement));
+        Assert.DoesNotContain(created.GetProperty("requestId").GetString()!, body);
+        AssertNoStore(replay);
+        Assert.Equal(stored, await ArrivalDumpAsync());
+        Assert.Equal(before, (await WrittenStateAsync(), await UntouchedAsync()));
+        Assert.Empty(_hints);
+    }
+
+    [Fact]
+    public async Task A_new_request_whose_guest_session_vanishes_after_the_lock_is_a_401_with_no_row()
+    {
+        var vanish = new SessionVanishesBeforeExpiryRead(Factory.ConnectionString);
+        using var rig = await StartAsync(arrivalPilot: true, services: services => services.AddScoped(_ => new TheBhaDbContext(
+            new DbContextOptionsBuilder<TheBhaDbContext>().UseNpgsql(Factory.ConnectionString).AddInterceptors(vanish).Options)));
+        var (id, cookie) = await GuestBookingAsync(rig, "ar-gone-3");
+        using var client = Https(rig.Host);
+        var before = (await WrittenStateAsync(), await UntouchedAsync());
+        _hints.Clear();
+        vanish.Arm();
+
+        var response = await ArrivalAsync(client, id, cookie, After("00:30"));
+
+        Assert.Equal(1, vanish.Trips);
+        await ScRefusedAsync(response, HttpStatusCode.Unauthorized, NoSession);
+        Assert.Equal(0, await ArrivalRowsAsync());
+        Assert.Equal(before, (await WrittenStateAsync(), await UntouchedAsync()));
+        Assert.Empty(_hints);
+        Assert.Equal(0, await AdvisoryAsync(BookingAdvisoryLockKeys.ForReservationTransition(id), granted: true));
     }
 
     [Fact]
