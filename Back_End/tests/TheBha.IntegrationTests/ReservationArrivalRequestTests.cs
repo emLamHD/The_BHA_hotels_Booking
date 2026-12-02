@@ -365,9 +365,38 @@ public sealed partial class ReservationCheckInTests
         Assert.Equal(1, await ArrivalRowsAsync());
     }
 
-    [Theory]
-    [InlineData(true)]
-    public async Task A_failure_while_storing_the_request_rolls_back_and_a_retry_creates_it_exactly_once(bool _)
+    [Fact]
+    public async Task An_intake_leaves_real_assignments_an_existing_estimate_the_stored_cutoff_and_an_extended_deadline_exactly_as_they_were()
+    {
+        using var rig = await StartAsync(cancellationPilot: true, arrivalPilot: true);
+        var (id, _) = await OpenBookingAsync(rig, false, "ar-real"); // a snapshotted booking (stored cutoff) with both rooms assigned
+        await ExecuteAsync($"""UPDATE "Reservations" SET "ArrivalDeadlineExtendedUntilUtc" = timestamptz '{Local(CheckIn.AddDays(1), "01:00"):O}' WHERE "Id" = '{id}'""");
+        var cookie = await ScSessionAsync(rig.Host, id);
+        using var client = Https(rig.Host);
+        var estimate = await SetArrivalAsync(client, id, new { arrivalDate = $"{CheckIn:yyyy-MM-dd}", arrivalTime = "23:30" }, cookie: cookie);
+        Assert.Equal(HttpStatusCode.OK, estimate.StatusCode);
+
+        // The state the intake must not touch is real, not empty.
+        Assert.True(await EffectiveSegmentsAsync() > 0);
+        Assert.Equal(1, await CountAsync("ReservationArrivalEstimates"));
+        Assert.NotEqual(string.Empty, await CutoffAsync(id));
+        Assert.NotEqual("-", await ScalarAsync<string>($"""SELECT coalesce("ArrivalDeadlineExtendedUntilUtc"::text, '-') AS "Value" FROM "Reservations" WHERE "Id" = '{id}'"""));
+        Assert.True(await CountAsync("DailyInventoryControls") > 0 || await CountAsync("ReservationUnitNights") > 0);
+        var before = (await WrittenStateAsync(), await UntouchedAsync(), await SoldStateAsync(), await XminAsync(id), await StatusAsync(id));
+        _hints.Clear();
+
+        await CreatedAsync(await ArrivalAsync(client, id, cookie, Early("09:00")), "EarlyCheckIn");
+        await CreatedAsync(await ArrivalAsync(client, id, cookie, After("00:30")), "AfterHoursArrival");
+        Assert.Equal(HttpStatusCode.OK, (await ArrivalAsync(client, id, cookie, After("00:30"))).StatusCode);
+        await ScRefusedAsync(await ArrivalAsync(client, id, cookie, After("00:45")), HttpStatusCode.Conflict, "reservation.arrival-request-exists");
+
+        Assert.Equal(2, await ArrivalRowsAsync());
+        Assert.Equal(before, (await WrittenStateAsync(), await UntouchedAsync(), await SoldStateAsync(), await XminAsync(id), await StatusAsync(id)));
+        Assert.Empty(_hints);
+    }
+
+    [Fact]
+    public async Task A_failure_while_storing_the_request_rolls_back_and_a_retry_creates_it_exactly_once()
     {
         using var rig = await StartAsync(arrivalPilot: true);
         var (id, cookie) = await GuestBookingAsync(rig, "ar-rb");
