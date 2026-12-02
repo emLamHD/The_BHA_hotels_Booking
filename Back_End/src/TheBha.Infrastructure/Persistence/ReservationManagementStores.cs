@@ -118,7 +118,7 @@ internal sealed class ReservationManagementStore(
             .SingleOrDefaultAsync(cancellationToken);
         return reservation is null
             ? ReservationManagementResult.NotFound(NotFound)
-            : await BuildAsync(reservation, cancellationToken) is { } body
+            : await BuildAsync(reservation, caller, cancellationToken) is { } body
                 ? ReservationManagementResult.Found(body)
                 : ReservationManagementResult.NotFound(NotFound);
     }
@@ -197,7 +197,7 @@ internal sealed class ReservationManagementStore(
             .ThenInclude(unit => unit.Nights)
             .Include(item => item.PromotionApplication)
             .SingleAsync(item => item.Id == reservationId, cancellationToken);
-        var body = await BuildAsync(full, cancellationToken);
+        var body = await BuildAsync(full, caller, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return body is null ? ReservationManagementResult.NotFound(NotFound) : ReservationManagementResult.Updated(body);
     }
@@ -321,7 +321,30 @@ internal sealed class ReservationManagementStore(
                      session.SessionHash == sessionHash && session.ReservationId == item.Id && session.PropertyId == item.PropertyId && session.ExpiresAtUtc > now)));
     }
 
-    private async Task<ReservationManagementDto?> BuildAsync(Reservation reservation, CancellationToken cancellationToken)
+    /// <summary>
+    /// PR12B: the display hint of <see cref="ReservationManagementDto.CanSelfCancel"/>, from the same rules the POST applies, on one clock read and with no write, lock or hint: the write principal (an account acts alone,
+    /// so a guest cookie beside another account's sign-in grants nothing), a guest session still valid, the pilot and an active Property, a Confirmed booking that has not checked in, and the shared window rule.
+    /// </summary>
+    private async Task<bool> CanSelfCancelAsync(Reservation reservation, ReservationManagementCaller caller, bool propertyActive, string timeZoneId, CancellationToken cancellationToken)
+    {
+        if (!propertyActive || !selfCancelPilot.Allows(reservation.PropertyId) ||
+            reservation.Status != ReservationStatus.Confirmed || reservation.CheckedInAtUtc is not null ||
+            !TimeZoneInfo.TryFindSystemTimeZoneById(timeZoneId, out var timeZone))
+        {
+            return false;
+        }
+
+        var utcNow = timeProvider.GetUtcNow().ToUniversalTime();
+        var principal = caller.CustomerAccountId is { } accountId
+            ? reservation.CustomerAccountId == accountId
+            : caller.SessionHash is { } hash &&
+              await dbContext.ReservationManagementSessions.AsNoTracking().AnyAsync(
+                  session => session.SessionHash == hash && session.ReservationId == reservation.Id && session.PropertyId == reservation.PropertyId && session.ExpiresAtUtc > utcNow,
+                  cancellationToken);
+        return principal && reservation.IsWithinCancellationWindow(utcNow, DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(utcNow, timeZone).DateTime));
+    }
+
+    private async Task<ReservationManagementDto?> BuildAsync(Reservation reservation, ReservationManagementCaller caller, CancellationToken cancellationToken)
     {
         var balance = await folioReader.GetBalanceAsync(reservation.PropertyId, reservation.Id, cancellationToken);
         if (balance.Balance is not { } folio)
@@ -329,11 +352,12 @@ internal sealed class ReservationManagementStore(
             return null;
         }
 
-        var timeZoneId = await dbContext.Properties
+        var property = await dbContext.Properties
             .AsNoTracking()
-            .Where(property => property.Id == reservation.PropertyId)
-            .Select(property => property.TimeZone)
+            .Where(item => item.Id == reservation.PropertyId)
+            .Select(item => new { item.TimeZone, item.IsActive })
             .SingleAsync(cancellationToken);
+        var timeZoneId = property.TimeZone;
         var estimate = await dbContext.ReservationArrivalEstimates
             .AsNoTracking()
             .Where(item => item.ReservationId == reservation.Id)
@@ -346,6 +370,7 @@ internal sealed class ReservationManagementStore(
             folio.State, folio.ReceivableAmount, folio.CollectedAmount, folio.BalanceDueAmount, timeZoneId,
             estimate is null
                 ? null
-                : new EstimatedArrivalDto(estimate.ArrivalDate, estimate.ArrivalTime.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture), estimate.TimeZoneId, estimate.UpdatedAtUtc));
+                : new EstimatedArrivalDto(estimate.ArrivalDate, estimate.ArrivalTime.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture), estimate.TimeZoneId, estimate.UpdatedAtUtc),
+            await CanSelfCancelAsync(reservation, caller, property.IsActive, timeZoneId, cancellationToken));
     }
 }

@@ -146,6 +146,7 @@ public sealed record EstimatedArrivalDto(DateOnly ArrivalDate, string ArrivalTim
 /// <summary>
 /// What a guest sees of a Direct reservation they manage. Its own shape: <see cref="ReservationDto"/> is unchanged. It carries no e-mail address, phone number or secret. The balance is the folio's
 /// (<see cref="LedgerState"/> NotRecorded means no amount is offered), the same numbers the Direct create answer gives.
+/// <see cref="CanSelfCancel"/> (PR12B) is a display hint only, a snapshot of whether <c>POST /manage/cancel</c> would be accepted at the moment of the read; the POST decides again.
 /// </summary>
 public sealed record ReservationManagementDto(
     Guid ReservationId,
@@ -175,7 +176,8 @@ public sealed record ReservationManagementDto(
     long? CollectedAmount,
     long? BalanceDueAmount,
     string PropertyTimeZoneId,
-    EstimatedArrivalDto? EstimatedArrival);
+    EstimatedArrivalDto? EstimatedArrival,
+    bool CanSelfCancel);
 
 public enum ReservationManagementStatus
 {

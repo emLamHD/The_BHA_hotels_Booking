@@ -181,6 +181,26 @@ public sealed class DirectReservationDomainTests
     }
 
     [Fact]
+    public void The_shared_window_predicate_agrees_with_Cancel_at_every_edge_of_both_rules()
+    {
+        var snapshotted = Direct(guestHash: GuestHash);
+        snapshotted.SnapshotCancellationCutoff(Cutoff);
+        var plain = Direct(guestHash: GuestHash);
+
+        // A stored cutoff decides alone (strictly before it, whatever the date says); with none, the Property-local check-in date decides.
+        Assert.True(snapshotted.IsWithinCancellationWindow(Cutoff.AddTicks(-1), CheckIn));
+        Assert.False(snapshotted.IsWithinCancellationWindow(Cutoff, CheckIn.AddDays(-1)));
+        Assert.False(snapshotted.IsWithinCancellationWindow(Cutoff.AddTicks(1), CheckIn.AddDays(-1)));
+        Assert.True(plain.IsWithinCancellationWindow(Cutoff.AddDays(-1), CheckIn.AddDays(-1)));
+        Assert.False(plain.IsWithinCancellationWindow(Cutoff.AddTicks(-1), CheckIn));
+        Assert.False(plain.IsWithinCancellationWindow(Cutoff.AddDays(1), CheckIn.AddDays(1)));
+
+        // Cancel throws exactly where the predicate says no, with the message of the rule that applied.
+        Assert.Contains("cut-off", Assert.Throws<DomainException>(() => snapshotted.Cancel("changed plans", Cutoff, CheckIn.AddDays(-1))).Message);
+        Assert.Contains("check-in date", Assert.Throws<DomainException>(() => plain.Cancel("changed plans", Cutoff.AddTicks(-1), CheckIn)).Message);
+    }
+
+    [Fact]
     public void A_Staff_cancellation_ends_the_commitment_with_a_fixed_public_reason_follows_the_same_window_and_refuses_what_it_must()
     {
         var staff = Guid.NewGuid();
