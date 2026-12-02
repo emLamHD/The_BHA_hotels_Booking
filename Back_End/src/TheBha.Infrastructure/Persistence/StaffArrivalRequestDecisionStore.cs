@@ -52,7 +52,7 @@ internal sealed class StaffArrivalRequestDecisionStore(TheBhaDbContext dbContext
             .Where(item => item.Id == propertyId && item.IsActive)
             .Select(item => new { item.TimeZone, item.CheckInTime, item.CheckOutTime })
             .SingleOrDefaultAsync(cancellationToken);
-        if (row is null || request is null || property is null)
+        if (!pilot.Allows(propertyId) || row is null || request is null || property is null) // the gate is read again under the lock, like the flag (its set is frozen at start-up)
         {
             await transaction.RollbackAsync(cancellationToken);
             return StaffArrivalRequestDecisionResult.NotFound();

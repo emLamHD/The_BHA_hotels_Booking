@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using TheBha.Api;
+using TheBha.Application.Notifications;
 using TheBha.Domain.Bookings;
 using TheBha.Infrastructure.Identity;
 using TheBha.Infrastructure.Persistence;
@@ -396,6 +397,21 @@ public sealed partial class ReservationCheckInTests
         Assert.Equal(written, await QueueWrittenAsync()); // nothing was written by a replay or a refusal
         Assert.Equal(hints, _hints.Count);
 
+        // A replay is no shortcut past the guards: no session, FrontDesk, a closed gate and an inactive Property answer as for a new decision.
+        Assert.Equal(HttpStatusCode.Unauthorized, (await DecideAsync(rig.Staff, null, request, ApproveBody)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await DecideAsync(rig.Staff, await Login(rig, Desk), request, ApproveBody)).StatusCode);
+        var (closed, closedClient) = QueueHost(AdminCalendarAccessMode.Staff, null, rig.OtherPropertyId); // the gate lists another Property only
+        using (closed)
+        {
+            Assert.Equal(HttpStatusCode.NotFound, (await DecideAsync(closedClient, await LoginOnAsync(closedClient, Manager), request, ApproveBody)).StatusCode);
+            closedClient.Dispose();
+        }
+
+        await ExecuteAsync($"""UPDATE "Properties" SET "IsActive" = false WHERE "Id" = '{PropertyId}'""");
+        Assert.Equal(HttpStatusCode.NotFound, (await DecideAsync(rig.Staff, manager, request, ApproveBody)).StatusCode);
+        await ExecuteAsync($"""UPDATE "Properties" SET "IsActive" = true WHERE "Id" = '{PropertyId}'""");
+        Assert.Equal(true, (await DecisionOkAsync(await DecideAsync(rig.Staff, manager, request, ApproveBody), "Approved")).GetProperty("replayed").GetBoolean()); // and open again it still replays
+
         // The booking ends as a no-show at the approved deadline; the request still answers from its own record, and so does the clock past its time.
         manager = await AtAsync(rig, arrival, Manager);
         var version = await VersionAsync(rig, reservation, await Login(rig, Desk));
@@ -640,6 +656,68 @@ public sealed partial class ReservationCheckInTests
         Assert.Equal((winner, first == "Approve" ? ArrivalRequestState.Approved : ArrivalRequestState.Declined, Local(CheckIn, "22:30")), (row.DecidedByStaffId, row.Status, row.DecidedAtUtc));
         Assert.Equal(first == "Approve" ? Local(CheckIn, "23:30") : null, await ExtensionAsync(reservation));
         Assert.Equal(1, await ScalarAsync<long>("""SELECT count(*) AS "Value" FROM "ReservationArrivalRequests" WHERE "Status" <> 'Pending' """));
+    }
+
+    private async Task<HttpResponseMessage[]> RaceScanAsync(Guid reservation, Func<Task<HttpResponseMessage>> decision, Func<Task<int>> scan)
+    {
+        var key = BookingAdvisoryLockKeys.ForReservationTransition(reservation);
+        await using var blocker = await HoldAdvisoryAsync(key);
+        var first = decision();
+        await WaitForWaitersAsync(key, 1);
+        var second = scan();
+        await WaitForWaitersAsync(key, 2);
+        await ReleaseAsync(blocker, key);
+        var responses = await first;
+        Assert.Equal(0, await second); // the scan read its candidate before the lock, found it due at the standard deadline, and the revalidation under the lock saw the new one: nothing queued
+        return [responses];
+    }
+
+    [Fact]
+    public async Task A_reminder_scan_that_reads_a_booking_as_due_just_before_an_approval_commits_queues_nothing_and_queues_one_event_at_the_new_deadline()
+    {
+        using var rig = await StartAsync(arrivalPilot: true);
+        var (reservation, request) = await NewAfterHoursAsync(rig, "dd-scan-race");
+        var manager = await AtAsync(rig, Local(CheckIn, "22:30"), Manager); // past the standard deadline: the booking is due for a reminder
+        using var reminders = ReminderHost();
+
+        var responses = await RaceScanAsync(reservation, () => DecideAsync(rig.Staff, manager, request, ApproveBody), async () => (await ScanAsync(reminders)).Enqueued);
+        await DecisionOkAsync(responses[0], "Approved");
+
+        Assert.Equal(0, await EventCountAsync());
+        var arrival = Local(CheckIn, "23:30");
+        Factory.Clock.UtcNow = arrival.AddTicks(-10);
+        Assert.Equal(0, (await ScanAsync(reminders)).Enqueued); // the pre-filter reads the new deadline too
+        Factory.Clock.UtcNow = arrival;
+        Assert.Equal(1, (await ScanAsync(reminders)).Enqueued);
+        var queued = Assert.Single(await EventsAsync());
+        Assert.Equal(arrival, DateTimeOffset.Parse(DeadlineOf(queued.Payload)));
+        Assert.Equal(BookingEmailEvents.NoShowReviewDueEventId(PropertyId, reservation, arrival), queued.Id);
+    }
+
+    [Fact]
+    public async Task A_reminder_already_queued_at_the_standard_deadline_keeps_its_id_and_an_approval_makes_the_next_one_a_new_event_at_the_new_deadline()
+    {
+        using var rig = await StartAsync(arrivalPilot: true);
+        var (reservation, request) = await NewAfterHoursAsync(rig, "dd-queued");
+        using var reminders = ReminderHost();
+        var standard = Local(CheckIn, "22:00");
+        Factory.Clock.UtcNow = standard;
+        Assert.Equal(1, (await ScanAsync(reminders)).Enqueued);
+        var old = Assert.Single(await EventsAsync());
+        Assert.Equal(standard, DateTimeOffset.Parse(DeadlineOf(old.Payload)));
+
+        var manager = await AtAsync(rig, Local(CheckIn, "22:30"), Manager);
+        await DecisionOkAsync(await DecideAsync(rig.Staff, manager, request, ApproveBody), "Approved");
+        Assert.Equal(0, (await ScanAsync(reminders)).Enqueued); // not due again before the new deadline
+        Assert.Equal([old.Id], (await EventsAsync()).Select(item => item.Id).ToArray()); // the queued event is left exactly as it was: the producer never rewrites one
+
+        var arrival = Local(CheckIn, "23:30");
+        Factory.Clock.UtcNow = arrival;
+        Assert.Equal(1, (await ScanAsync(reminders)).Enqueued);
+        var events = await EventsAsync();
+        Assert.Equal(2, events.Length);
+        Assert.Equal(BookingEmailEvents.NoShowReviewDueEventId(PropertyId, reservation, arrival), events.Single(item => item.Id != old.Id).Id); // the id carries the deadline: a new event, not a duplicate
+        // The old event's fate when it is consumed is the digest's existing revalidation ("deadline-changed"), driven by the same column in NoShowReminderDigestTests with a real approval.
     }
 
     private sealed class CommitFailure : DbTransactionInterceptor
