@@ -40,6 +40,7 @@ public sealed partial class ReservationCheckInTests
 
         Assert.True(Signal(await ReadManageAsync(anonymous, guest, guestCookie))); // a guest with this reservation's live session
         Assert.True(Signal(await ReadManageAsync(owner, own, null))); // the signed-in owner
+        Assert.True(Signal(await ReadManageAsync(owner, own, guestCookie))); // another booking's guest cookie riding along changes nothing for the owner
         // MIXED: the stranger may READ the guest's booking through its cookie, but the POST would act as the stranger, so there is no action.
         var mixed = await GetManageAsync(stranger, guest, guestCookie);
         Assert.Equal(HttpStatusCode.OK, mixed.StatusCode);

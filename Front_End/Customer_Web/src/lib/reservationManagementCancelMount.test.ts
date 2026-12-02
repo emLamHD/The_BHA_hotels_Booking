@@ -112,7 +112,7 @@ describe("the cancel action on the mounted page (PR12B)", () => {
     expect(decode(dom.html())).toContain(pack["customer.manage.cancelledNotice"]);
     expect(button(pack["customer.manage.cancel.action"])).toBeNull();
     // The action left the page, so focus is on the status line rather than lost with the button.
-    expect(((globalThis as { document: { activeElement: { attributes: Record<string, string> } } }).document.activeElement).attributes["data-testid"]).toBe("manage-cancel-status");
+    expect((globalThis as unknown as { document: { activeElement: { attributes: Record<string, string> } } }).document.activeElement.attributes["data-testid"]).toBe("manage-cancel-status");
     await flush();
     expect(posts()).toBe(1);
   });

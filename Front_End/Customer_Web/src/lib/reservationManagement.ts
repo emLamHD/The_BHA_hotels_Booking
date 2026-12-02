@@ -376,16 +376,8 @@ export function createReservationManagementController(deps: ReservationManagemen
    */
   const cancelHolds = new Map<string, object>();
 
-  /** What a publish that does not name a cancellation state shows: unsettled while this view holds one, and a Cancelled booking has none left. */
-  function cancelDefault(reservation: ManagedReservation | null): CancelState {
-    if (!context) return { status: "idle" };
-    const key = keyOf(context);
-    if (reservation?.status === "Cancelled") cancelHolds.delete(key);
-    return cancelHolds.has(key) ? { status: "unverified" } : { status: "idle" };
-  }
-
   function publish(next: Draft): void {
-    state = { phase: next.phase, failure: next.failure, reservation: next.reservation, save: next.save, cancel: next.cancel ?? cancelDefault(next.reservation), bound: context, openFailure: linkNotice };
+    state = { phase: next.phase, failure: next.failure, reservation: next.reservation, save: next.save, cancel: next.cancel ?? { status: "idle" }, bound: context, openFailure: linkNotice };
     listeners.forEach((listener) => listener());
   }
 
@@ -463,8 +455,18 @@ export function createReservationManagementController(deps: ReservationManagemen
     publish({ phase: "ready", failure: null, reservation: result.reservation, save: saveStateOf(result), cancel: cancelStateOf(result) });
   }
 
-  /** A fresh read opens the cancellation only when no cancellation of this view was unsettled when the read began or is now; a Cancelled booking has none. */
-  const cancelStateOf = (result: ReadResult): CancelState => (result.underCancelHold && result.reservation.status !== "Cancelled" ? { status: "unverified" } : cancelDefault(result.reservation));
+  /**
+   * What a read of the current view says about its cancellation: a Cancelled booking has nothing left to hold back (the hold is released), otherwise a cancellation of this view that was unsettled when the read began
+   * or is now keeps it unsettled. Only the reads of a cancellation or of a view (re)opening publish through it; the arrival update's own publishes can not meet a hold (the two exclude each other).
+   */
+  function cancelStateOf(result: ReadResult): CancelState {
+    const key = keyOf(context!);
+    if (result.reservation.status === "Cancelled") {
+      cancelHolds.delete(key);
+      return { status: "idle" };
+    }
+    return result.underCancelHold || cancelHolds.has(key) ? { status: "unverified" } : { status: "idle" };
+  }
 
   async function load(at: number): Promise<void> {
     publish({ ...WAITING, phase: "loading" });
@@ -885,8 +887,8 @@ export function createReservationManagementController(deps: ReservationManagemen
       const result = await read(at);
       if (!result || !current(at)) return;
       sessionInvalid = null;
-      const cancelled = result.reservation.status === "Cancelled";
-      publish({ phase: "ready", failure: null, reservation: result.reservation, save: saveStateOf(result), cancel: cancelled ? (afterNoContent ? { status: "done" } : undefined) : cancelStateOf(result) });
+      const settled = cancelStateOf(result); // releases the hold when the booking is Cancelled
+      publish({ phase: "ready", failure: null, reservation: result.reservation, save: saveStateOf(result), cancel: afterNoContent && result.reservation.status === "Cancelled" ? { status: "done" } : settled });
     } catch (error) {
       if (!current(at)) return;
       const failure = classifyReadError(error);
@@ -902,8 +904,8 @@ export function createReservationManagementController(deps: ReservationManagemen
       const result = await read(at);
       if (!result || !current(at)) return;
       sessionInvalid = null;
-      const cancelled = result.reservation.status === "Cancelled";
-      publish({ phase: "ready", failure: null, reservation: result.reservation, save: saveStateOf(result), cancel: cancelled ? undefined : cancelStateOf(result).status === "unverified" ? { status: "unverified" } : { status: "error", messageKey } });
+      const settled = cancelStateOf(result);
+      publish({ phase: "ready", failure: null, reservation: result.reservation, save: saveStateOf(result), cancel: settled.status === "idle" && result.reservation.status !== "Cancelled" ? { status: "error", messageKey } : settled });
     } catch (error) {
       if (!current(at)) return;
       const failure = classifyReadError(error);
