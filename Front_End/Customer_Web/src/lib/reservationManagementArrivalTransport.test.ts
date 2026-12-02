@@ -19,7 +19,7 @@ const ID = "7b1f6c52-0a43-4d2e-9c1f-3d8a5e6b7c90";
 const DTO = {
   reservationId: ID, confirmationNumber: "BHA-1", status: "Confirmed", propertyId: "p", roomTypeId: "r", ratePlanId: "p", fullName: "Jane Doe", checkIn: "2026-12-01", checkOut: "2026-12-03",
   adults: 2, children: 0, rooms: 1, currencyCode: "VND", totalAmount: 3000000, confirmedAtUtc: "2026-11-25T02:00:00Z", cancelledAtUtc: null, cancellationReason: null, nights: [],
-  paymentMethod: "PayAtProperty", ledgerState: "Recorded", receivableAmount: 3000000, collectedAmount: 0, balanceDueAmount: 3000000, propertyTimeZoneId: "Asia/Ho_Chi_Minh", estimatedArrival: null,
+  paymentMethod: "PayAtProperty", ledgerState: "Recorded", receivableAmount: 3000000, collectedAmount: 0, balanceDueAmount: 3000000, propertyTimeZoneId: "Asia/Ho_Chi_Minh", estimatedArrival: null, canSelfCancel: false,
 };
 const POST = `/api/v1/reservations/${ID}/manage/estimated-arrival`;
 const calls = (mock: ReturnType<typeof vi.fn>, path: string) => mock.mock.calls.filter((c) => c[0] === path).length;
@@ -90,7 +90,7 @@ describe("revalidate while an arrival update waits for its CSRF token (PR09-C11)
 describe("a 200 for the arrival update that does not carry the submitted arrival (PR09-C10 P3)", () => {
   const eta = (date: string, time: string) => ({ arrivalDate: date, arrivalTime: time, timeZoneId: "Asia/Ho_Chi_Minh", updatedAtUtc: "u" });
   const variants: [string, Record<string, unknown>][] = [
-    ["a null estimate", { ...DTO, estimatedArrival: null }],
+    ["a null estimate", { ...DTO, estimatedArrival: null, canSelfCancel: false }],
     ["a missing estimate", (({ estimatedArrival: _omitted, ...rest }) => rest)(DTO)],
     ["another date", { ...DTO, estimatedArrival: eta("2026-12-01", "09:00") }],
     ["another time", { ...DTO, estimatedArrival: eta("2026-12-02", "09:30") }],

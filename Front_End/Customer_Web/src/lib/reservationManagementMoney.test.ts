@@ -27,7 +27,7 @@ const base: ManagedReservation = {
   collectedAmount: 500000,
   balanceDueAmount: 1500000,
   propertyTimeZoneId: "Asia/Ho_Chi_Minh",
-  estimatedArrival: null,
+  estimatedArrival: null, canSelfCancel: false,
 };
 
 const render = (reservation: ManagedReservation, locale = "vi") =>

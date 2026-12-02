@@ -5,12 +5,14 @@ import type { Route } from "next";
 import { useRouter } from "next/navigation";
 import ButtonPrimary from "@/shared/ButtonPrimary";
 import ButtonSecondary from "@/shared/ButtonSecondary";
+import ManageCancel from "./ManageCancel";
 import { useCustomerSession } from "@/app/CustomerSessionProvider";
 import { useStaySearch } from "@/components/StaySearchProvider";
 import { verifiedOwnerKey } from "@/lib/api/directBookingAttempt";
 import { calculateNights } from "@/lib/api/availabilityValidation";
 import {
   canonicalReservationId,
+  cancelManagedReservation,
   exchangeManagementLink,
   exchangeOnce,
   readManagedReservation,
@@ -26,6 +28,7 @@ import {
   createReservationManagementController,
   isStateFor,
   parseManageFragment,
+  type CancelState,
   type LinkOffer,
   type ManageFailure,
   type SaveState,
@@ -79,9 +82,10 @@ const FIELD =
   "block w-full rounded-2xl border border-neutral-200 bg-white px-4 py-3 text-sm focus:border-primary-300 focus:ring focus:ring-primary-200 focus:ring-opacity-50 dark:border-neutral-700 dark:bg-neutral-900";
 
 /** Estimated arrival: the property's own wall clock. Nothing here is converted through the browser's time zone. */
-const ArrivalForm: FC<{ reservation: ManagedReservation; save: SaveState; onSubmit: (date: string, time: string) => void; onCheckAgain: () => void }> = ({
+const ArrivalForm: FC<{ reservation: ManagedReservation; save: SaveState; cancel: CancelState; onSubmit: (date: string, time: string) => void; onCheckAgain: () => void }> = ({
   reservation,
   save,
+  cancel,
   onSubmit,
   onCheckAgain,
 }) => {
@@ -102,7 +106,9 @@ const ArrivalForm: FC<{ reservation: ManagedReservation; save: SaveState; onSubm
   const cancelled = reservation.status === "Cancelled";
   const checkingRefusal = save.status === "conflict" && save.checking;
   const busy = save.status === "saving" || save.status === "verifying" || checkingRefusal;
-  const locked = cancelled || busy || save.status === "unverified" || save.status === "conflict";
+  // PR12B: the arrival update and the cancellation of one view exclude each other until the cancellation's result is settled enough to open this form again.
+  const cancelBusy = cancel.status === "sending" || cancel.status === "verifying" || cancel.status === "unverified" || (cancel.status === "conflict" && cancel.checking);
+  const locked = cancelled || busy || cancelBusy || save.status === "unverified" || save.status === "conflict";
   const canCheckAgain = save.status === "unverified" || (save.status === "conflict" && !save.checking);
   const zone = reservation.propertyTimeZoneId;
   const dateId = "manage-eta-date";
@@ -166,7 +172,11 @@ export const Details: FC<{
   onSubmit: (date: string, time: string) => void;
   onCheckAgain: () => void;
   contact?: ContactChoice;
-}> = ({ reservation, save, onSubmit, onCheckAgain, contact = { status: "loading" } }) => {
+  /** PR12B: this view's cancellation and its two actions. Left out (as by older callers), the page offers no cancellation. */
+  cancel?: CancelState;
+  onCancel?: () => void;
+  onCheckCancel?: () => void;
+}> = ({ reservation, save, onSubmit, onCheckAgain, contact = { status: "loading" }, cancel = { status: "idle" }, onCancel, onCheckCancel }) => {
   const { t, has, content, formatLocale } = useI18n();
   const dates = useDateFormat();
   const stay = useStaySearch();
@@ -217,7 +227,8 @@ export const Details: FC<{
         {!cancelled && <p className="text-sm text-neutral-500 dark:text-neutral-400">{t(MANAGE.payAtPropertyNote)}</p>}
       </div>
       <div className="border-b border-neutral-200 dark:border-neutral-700" />
-      <ArrivalForm reservation={reservation} save={save} onSubmit={onSubmit} onCheckAgain={onCheckAgain} />
+      <ArrivalForm reservation={reservation} save={save} cancel={cancel} onSubmit={onSubmit} onCheckAgain={onCheckAgain} />
+      {onCancel && onCheckCancel && <ManageCancel reservation={reservation} save={save} cancel={cancel} onConfirm={onCancel} onCheckAgain={onCheckCancel} />}
       <div className="flex flex-wrap gap-3">
         <ButtonPrimary href="/">{t(MANAGE.moreProperties)}</ButtonPrimary>
         <ContactAction contact={contact} />
@@ -290,6 +301,7 @@ const ManageReservation: FC<{ reservationId: string }> = ({ reservationId }) => 
       whenExchangeSettled,
       read: (rid, signal) => readManagedReservation(rid, { signal }),
       update: updateEstimatedArrival,
+      cancel: cancelManagedReservation,
       requestSessionRefresh: () => refreshRef.current(),
       verifySession: () => (verifyRef.current ? verifyRef.current() : Promise.resolve(null)),
     })
@@ -381,6 +393,9 @@ const ManageReservation: FC<{ reservationId: string }> = ({ reservationId }) => 
           onSubmit={(arrivalDate, arrivalTime) => controller.submitArrival({ arrivalDate, arrivalTime })}
           onCheckAgain={controller.verifySave}
           contact={contact}
+          cancel={state.cancel}
+          onCancel={() => controller.submitCancel(state.reservation!.reservationId)}
+          onCheckCancel={controller.verifyCancel}
         />
       );
     }

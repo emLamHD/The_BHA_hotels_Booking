@@ -37,6 +37,8 @@ class FakeNode {
   removeAttribute(name: string) { delete this.attributes[name]; }
   getAttribute(name: string) { return this.attributes[name] ?? null; }
   hasAttribute(name: string) { return name in this.attributes; }
+  /** Records the focused element (PR12B: the cancel status line takes focus when the action leaves the page); there is still no focus ring, tab order or event. */
+  focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
   addEventListener(_type?: string, _listener?: (event: unknown) => void) {}
   removeEventListener(_type?: string, _listener?: (event: unknown) => void) {}
   get defaultValue() { return this.attributes.value ?? ""; }

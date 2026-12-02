@@ -26,7 +26,7 @@ const LOADING_CTX: ManageContext = { reservationId: ID, identityKey: null };
 const RES: ManagedReservation = {
   reservationId: ID, confirmationNumber: "BHA-1", status: "Confirmed", propertyId: "p", checkIn: "2026-12-01", checkOut: "2026-12-03", adults: 2, children: 0, rooms: 1,
   currencyCode: "VND", totalAmount: 3000000, confirmedAtUtc: "u", paymentMethod: "PayAtProperty", ledgerState: "Recorded", collectedAmount: 0, balanceDueAmount: 3000000,
-  propertyTimeZoneId: "Asia/Ho_Chi_Minh", estimatedArrival: null,
+  propertyTimeZoneId: "Asia/Ho_Chi_Minh", estimatedArrival: null, canSelfCancel: false,
 };
 const withEta = (date: string, time: string, base: ManagedReservation = RES): ManagedReservation => ({
   ...base, estimatedArrival: { arrivalDate: date, arrivalTime: time, timeZoneId: base.propertyTimeZoneId, updatedAtUtc: "u" },
@@ -908,7 +908,7 @@ describe("PR09-C4 P2-1: an unsettled arrival update keeps its hold through a ses
       answer(a); // A's answer arrives while B is on screen and B's request is out
       await tick();
       expect(r.state.save).toEqual({ status: "saving" }); // B untouched
-      expect(r.state.reservation).toMatchObject({ reservationId: ID_B, estimatedArrival: null }); // nothing of A's answer is shown
+      expect(r.state.reservation).toMatchObject({ reservationId: ID_B, estimatedArrival: null, canSelfCancel: false }); // nothing of A's answer is shown
       r.controller.submitArrival({ arrivalDate: "2026-12-02", arrivalTime: "11:00" });
       expect(r.update).toHaveBeenCalledTimes(2); // B's own lock was not opened by A's answer
       r.controller.bind(GUEST); // back to A: its request was answered, so its hold is gone
