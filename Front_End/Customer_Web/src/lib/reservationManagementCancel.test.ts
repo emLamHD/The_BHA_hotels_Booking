@@ -364,4 +364,3 @@ describe("the view changes while a cancellation is under way (PR12B)", () => {
     expect(t.cancel).toHaveBeenCalledTimes(1);
   });
 });
-
