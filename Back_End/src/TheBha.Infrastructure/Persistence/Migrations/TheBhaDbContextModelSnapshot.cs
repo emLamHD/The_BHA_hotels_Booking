@@ -1274,6 +1274,69 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("TheBha.Domain.Bookings.ReservationArrivalRequest", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("ArrivalAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateOnly>("ArrivalDate")
+                        .HasColumnType("date");
+
+                    b.Property<TimeOnly>("ArrivalTime")
+                        .HasColumnType("time without time zone");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<Guid>("PropertyId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ReservationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<DateTimeOffset>("SubmittedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("TimeZoneId")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("PropertyId", "ReservationId");
+
+                    b.HasIndex("ReservationId", "Kind")
+                        .IsUnique()
+                        .HasFilter("\"Status\" = 'Pending'");
+
+                    b.ToTable("ReservationArrivalRequests", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_ReservationArrivalRequests_Ids", "\"Id\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"PropertyId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"ReservationId\" <> '00000000-0000-0000-0000-000000000000'::uuid");
+
+                            t.HasCheckConstraint("CK_ReservationArrivalRequests_Kind", "\"Kind\" IN ('EarlyCheckIn', 'AfterHoursArrival')");
+
+                            t.HasCheckConstraint("CK_ReservationArrivalRequests_Status", "\"Status\" IN ('Pending')");
+
+                            t.HasCheckConstraint("CK_ReservationArrivalRequests_TimeZone", "btrim(\"TimeZoneId\") <> ''");
+
+                            t.HasCheckConstraint("CK_ReservationArrivalRequests_Times", "\"ArrivalAtUtc\" > \"SubmittedAtUtc\"");
+
+                            t.HasCheckConstraint("CK_ReservationArrivalRequests_WholeMinute", "date_part('second', \"ArrivalTime\") = 0");
+                        });
+                });
+
             modelBuilder.Entity("TheBha.Domain.Bookings.ReservationCreationRequest", b =>
                 {
                     b.Property<string>("ScopeHash")
@@ -4622,6 +4685,16 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                 });
 
             modelBuilder.Entity("TheBha.Domain.Bookings.ReservationArrivalEstimate", b =>
+                {
+                    b.HasOne("TheBha.Domain.Bookings.Reservation", null)
+                        .WithMany()
+                        .HasForeignKey("PropertyId", "ReservationId")
+                        .HasPrincipalKey("PropertyId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("TheBha.Domain.Bookings.ReservationArrivalRequest", b =>
                 {
                     b.HasOne("TheBha.Domain.Bookings.Reservation", null)
                         .WithMany()

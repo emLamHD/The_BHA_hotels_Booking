@@ -67,7 +67,7 @@ public sealed class ReservationManagementMigrationTests(ITestOutputHelper output
         }
 
         Assert.Contains(PrMigration, await context.Database.GetAppliedMigrationsAsync());
-        Assert.Equal(["20261128160749_AddReservationCheckIn", "20261129020406_AddReservationNoShow", "20261129112117_AddReservationCancellationPolicy", "20261130131059_AddNoShowReminderDigest"], await context.Database.GetPendingMigrationsAsync()); // only the migration PR10A added after this one (the whole-chain model check lives in ReservationCheckInMigrationTests)
+        Assert.Equal(["20261128160749_AddReservationCheckIn", "20261129020406_AddReservationNoShow", "20261129112117_AddReservationCancellationPolicy", "20261130131059_AddNoShowReminderDigest", "20261202081640_AddReservationArrivalRequests"], await context.Database.GetPendingMigrationsAsync()); // only the migration PR10A added after this one (the whole-chain model check lives in ReservationCheckInMigrationTests)
     }
 
     [Fact]

@@ -88,6 +88,7 @@ public static class ContentPackSpec
         ["NewsletterVerificationRequests"] = "confirmation mails queued for visitors' addresses (personal data and link tokens): a pack never carries them",
         ["EmailOutboxEvents"] = "transactional e-mail queue of one environment (what happened to a reservation, by id): runtime data, never content",
         ["NoShowReminderDigestMembers"] = "which no-show review reminder events one digest e-mail event gathered (ids only, no guest data): runtime data of one environment, never content",
+        ["ReservationArrivalRequests"] = "guests' early check-in and after-hours arrival requests, received and waiting: per-reservation operational state, never content",
         ["EmailOutboxDeliveries"] = "transactional e-mails queued for guests' and Staff's addresses (protected personal data and rendered messages): a pack never carries them",
         ["StaffBookingNotificationPreferences"] = "which Staff of one environment receive booking e-mails and at which notification address (personal data tied to Staff accounts a pack never carries)",
         ["BookingNotificationFallbacks"] = "a Property's front-desk fallback address for booking e-mails (an operational address of one environment, never content)",

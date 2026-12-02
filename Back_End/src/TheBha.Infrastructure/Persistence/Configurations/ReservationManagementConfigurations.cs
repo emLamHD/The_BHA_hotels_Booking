@@ -96,3 +96,42 @@ internal sealed class ReservationArrivalEstimateConfiguration : IEntityTypeConfi
             .OnDelete(DeleteBehavior.Restrict);
     }
 }
+
+/// <summary>
+/// BHA-CHECKOUT-001-PR12C: a received (Pending) early check-in or after-hours arrival request. It names a Reservation of its own Property (composite FK, Restrict), carries a known kind and the one status this slice has,
+/// a whole-minute wall time with its zone, and an instant after the one it was submitted at. At most one Pending request of each kind per reservation is the database's own rule (partial unique index).
+/// </summary>
+internal sealed class ReservationArrivalRequestConfiguration : IEntityTypeConfiguration<ReservationArrivalRequest>
+{
+    public void Configure(EntityTypeBuilder<ReservationArrivalRequest> builder)
+    {
+        builder.ToTable("ReservationArrivalRequests", table =>
+        {
+            table.HasCheckConstraint(
+                "CK_ReservationArrivalRequests_Ids",
+                "\"Id\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"PropertyId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"ReservationId\" <> '00000000-0000-0000-0000-000000000000'::uuid");
+            table.HasCheckConstraint("CK_ReservationArrivalRequests_Kind", "\"Kind\" IN ('EarlyCheckIn', 'AfterHoursArrival')");
+            table.HasCheckConstraint("CK_ReservationArrivalRequests_Status", "\"Status\" IN ('Pending')");
+            table.HasCheckConstraint("CK_ReservationArrivalRequests_TimeZone", "btrim(\"TimeZoneId\") <> ''");
+            table.HasCheckConstraint("CK_ReservationArrivalRequests_WholeMinute", "date_part('second', \"ArrivalTime\") = 0");
+            table.HasCheckConstraint("CK_ReservationArrivalRequests_Times", "\"ArrivalAtUtc\" > \"SubmittedAtUtc\"");
+        });
+
+        builder.HasKey(request => request.Id);
+        builder.Property(request => request.Kind).HasConversion<string>().HasMaxLength(32).IsRequired();
+        builder.Property(request => request.Status).HasConversion<string>().HasMaxLength(16).IsRequired();
+        builder.Property(request => request.ArrivalDate).HasColumnType("date");
+        builder.Property(request => request.ArrivalTime).HasColumnType("time without time zone");
+        builder.Property(request => request.TimeZoneId).HasMaxLength(100).IsRequired();
+        builder.Property(request => request.ArrivalAtUtc).HasColumnType("timestamp with time zone");
+        builder.Property(request => request.SubmittedAtUtc).HasColumnType("timestamp with time zone");
+        builder.HasIndex(request => new { request.ReservationId, request.Kind }).IsUnique().HasFilter("\"Status\" = 'Pending'");
+        builder.HasIndex(request => new { request.PropertyId, request.ReservationId });
+
+        builder.HasOne<Reservation>()
+            .WithMany()
+            .HasForeignKey(request => new { request.PropertyId, request.ReservationId })
+            .HasPrincipalKey(reservation => new { reservation.PropertyId, reservation.Id })
+            .OnDelete(DeleteBehavior.Restrict);
+    }
+}
