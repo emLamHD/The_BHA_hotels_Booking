@@ -2,6 +2,8 @@ using System.ComponentModel.DataAnnotations;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.AspNetCore.Mvc.Infrastructure;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using TheBha.Api.Authentication;
 using TheBha.Application.Bookings;
 
@@ -40,6 +42,25 @@ public sealed class FolioCashPaymentGateFilter(FolioPilot readGate, FolioCashPay
 }
 
 /// <summary>
+/// BHA-CHECKOUT-001-PR13B.C1: for the cash-payment action only, replaces every 400 validation body (the automatic one the model binder produces before the action runs, and the action's own) with one fixed public message,
+/// so no parser, binder or CLR text (type names, JSON paths, positions) and none of the caller's input reaches the response. It rewrites the body only: the status, the headers and the OpenAPI type stay as they were.
+/// </summary>
+[AttributeUsage(AttributeTargets.Method, AllowMultiple = false, Inherited = false)]
+public sealed class CashPaymentValidationProblemAttribute : ResultFilterAttribute
+{
+    public override void OnResultExecuting(ResultExecutingContext context)
+    {
+        if (context.Result is ObjectResult { Value: ValidationProblemDetails } result)
+        {
+            var fixedErrors = new ModelStateDictionary();
+            fixedErrors.AddModelError("request", AdminReservationFolioPaymentController.InvalidRequestMessage);
+            result.Value = context.HttpContext.RequestServices.GetRequiredService<ProblemDetailsFactory>()
+                .CreateValidationProblemDetails(context.HttpContext, fixedErrors, StatusCodes.Status400BadRequest);
+        }
+    }
+}
+
+/// <summary>
 /// BHA-CHECKOUT-001-PR13B: a Manager records cash that was received at the desk as one Payment of a Direct VND reservation's folio. Needs <see cref="StaffPermission.ReservationFolioPaymentRecord"/> at the route's Property
 /// (Manager only; the read permission, FrontDesk and a global right are not enough), on the Staff write boundary (HTTPS, Staff cookie, one approved <c>Origin</c>, JSON). Order of answers: LocalGate 404 → 401 → 403 → 404
 /// (a Property outside either gate, an inactive one, or a reservation that is missing, of another Property, Hold-sourced or not VND: all alike, decided by <see cref="FolioCashPaymentGateFilter"/>) → 400 (header or body) →
@@ -52,6 +73,9 @@ public sealed class AdminReservationFolioPaymentController(IStaffCashPaymentStor
 {
     private const string IdempotencyHeader = "Idempotency-Key";
 
+    /// <summary>The one public text of every 400 of this route: it says what to send and never what the parser or the binder saw.</summary>
+    public const string InvalidRequestMessage = "Send exactly one Idempotency-Key header with a canonical UUID and a JSON body {\"amount\":\"<whole dong as decimal digits>\"} with no other member.";
+
     /// <remarks>
     /// <c>201</c> for a new Payment, <c>200</c> when the same Idempotency-Key, Staff member and amount had already been recorded (the original receipt; nothing written). A client that does not know whether its request
     /// arrived sends the SAME request with the SAME key again. <c>409</c>: the key was used for another amount or Staff member, the booking is cancelled or ended as a no-show, the folio has no recorded charge, nothing is due,
@@ -60,6 +84,7 @@ public sealed class AdminReservationFolioPaymentController(IStaffCashPaymentStor
     [HttpPost]
     [StaffCalendarPermission(StaffPermission.ReservationFolioPaymentRecord, typeof(WebsiteClosedInLocalGateFilter))]
     [ServiceFilter(typeof(FolioCashPaymentGateFilter), Order = 10)]
+    [CashPaymentValidationProblem]
     [ProducesResponseType(typeof(StaffCashPaymentReceiptDto), StatusCodes.Status201Created)]
     [ProducesResponseType(typeof(StaffCashPaymentReceiptDto), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ValidationProblemDetails), StatusCodes.Status400BadRequest)]

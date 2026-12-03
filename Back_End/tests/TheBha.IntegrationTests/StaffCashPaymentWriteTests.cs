@@ -299,6 +299,46 @@ public sealed partial class ReservationCheckInTests
         }
     }
 
+    [Fact]
+    public async Task Every_400_is_one_fixed_public_message_never_parser_binder_or_CLR_text_and_writes_nothing()
+    {
+        using var rig = await StartAsync();
+        var (id, _) = await BookAsync(rig, "cp-400-text");
+        var (host, client) = CashHost();
+        using var _ = host;
+        using var __ = client;
+        var manager = await LoginOnAsync(client, Manager);
+        var before = await WrittenStateAsync();
+        _hints.Clear();
+        var good = Guid.NewGuid().ToString();
+
+        foreach (var (key, body) in new (string?, string)[]
+        {
+            (good, "{\"amount\":\"100000\""), (good, "not json"), (good, """{"amount":100000}"""), (good, """{"amount":"500","actor":"x"}"""), (good, """{"amount":"500","currencyCode":"VND"}"""),
+            (good, "[]"), (good, "null"), (good, string.Empty), (good, """{"amount":"007"}"""), (good, """{"amount":"9223372036854775808"}"""), (null, CashBody), ("not-a-uuid", CashBody)
+        })
+        {
+            var response = await client.SendAsync(CashReq(PropertyId, id, manager, key, body));
+            var text = await response.Content.ReadAsStringAsync();
+            Assert.True(response.StatusCode == HttpStatusCode.BadRequest, $"key={key} body={body}: {(int)response.StatusCode}");
+            Assert.Equal("no-store", Assert.Single(response.Headers.GetValues("Cache-Control")));
+            Assert.Equal("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+            var problem = JsonDocument.Parse(text).RootElement;
+            Assert.Equal(400, problem.GetProperty("status").GetInt32());
+            var errors = Assert.Single(problem.GetProperty("errors").EnumerateObject()); // one fixed message, whatever was wrong
+            Assert.Equal("request", errors.Name);
+            Assert.Equal([TheBha.Api.Controllers.AdminReservationFolioPaymentController.InvalidRequestMessage], errors.Value.EnumerateArray().Select(value => value.GetString()).ToArray());
+            foreach (var leak in new[] { "TheBha", "System.", "Path:", "LineNumber", "BytePosition", "could not be", "actor", "currencyCode", "007", "9223372036854775808" })
+            {
+                Assert.DoesNotContain(leak, text);
+            }
+        }
+
+        Assert.Equal(before, await WrittenStateAsync());
+        Assert.Equal(0, await PaymentsAsync(id));
+        Assert.Empty(_hints);
+    }
+
     // ---- what it writes -----------------------------------------------------------------------------------------------------------
 
     [Fact]
