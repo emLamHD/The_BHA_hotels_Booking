@@ -117,6 +117,12 @@ A guest or the owner can cancel on this page when the server says they may. The 
 - **Unknown outcome** (lost connection, timeout, `5xx`, a `2xx` that is not `204`): the booking is read, never re-sent. `Cancelled` is shown as the booking's state without crediting the click; `Confirmed` or an unreadable booking keeps the action shut with **Check again**. The hold on the view (an empty token in memory only, nothing in storage) survives a revalidation of the same booking and identity, and a GET that began while it was held can not reopen the action even if the refusal arrives while that GET is out.
 - **Texts:** 12 keys `customer.manage.cancel.*` in vi/en/fr (catalog and packs); the `cancelled` presentation of PR09 is reused.
 
+## After-hours arrival request (PR12H)
+
+`ManageAfterHours` sits between the arrival form and "Cancel booking". It reads `GET /manage/arrival-requests/after-hours` once after the booking is confirmed for the current view and sends `POST /manage/arrival-requests` with exactly `{kind: "AfterHoursArrival", arrivalDate, arrivalTime}` through `submitCsrfProtectedRequestOnce`. The controller (`reservationManagement.ts`) owns the state: `afterHours {read, submit}`, one hold per `reservationId|identity`, dropped on `invalidate`/`bind`/sign-out and checked again at each late answer. The section is not shown for 404 (gate off). Behaviour and the send/unknown-result rules: `BHA-CHECKOUT-001-reservation-management.md`, section "Customer_Web /manage: send and read an after-hours request (PR12H)".
+
+Texts: `customer.manage.afterHours.*` (18 keys) and the PR12C public error codes under `shared.apiError.*`, VI/EN/FR, in `Back_End/.../Website/Localization` (the API serves them). The page never prints a raw server error and promises no room, check-in or fee change.
+
 ## Known limitations
 
 - **A return while an exchange POST is out is ignored (PR09-C12; since PR09-C13 only once the POST was handed to the transport — before that the exchange is taken over):** the POST cannot be recalled; the read that follows it starts after the return but under the session the tab already had (it is not re-verified). **A late `visibilitychange` (after the verification already answered) of a return whose identity changed can start a second verification;** the events of one return normally arrive together, before any network answer, and the harness dispatches them together.
