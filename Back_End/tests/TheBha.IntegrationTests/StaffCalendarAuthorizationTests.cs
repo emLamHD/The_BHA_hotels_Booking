@@ -57,7 +57,7 @@ public sealed class StaffCalendarAuthorizationTests(PostgreSqlWebApplicationFact
     {
         var all = Enum.GetValues<StaffPermission>();
         Assert.Equal(
-            [StaffPermission.BoardRead, StaffPermission.AssignmentWrite, StaffPermission.BlockWrite, StaffPermission.AssignmentCrossRoomType, StaffPermission.PromotionManage, StaffPermission.BookingNotificationManage, StaffPermission.ReservationCheckIn, StaffPermission.ReservationNoShow, StaffPermission.ReservationCancel, StaffPermission.ReservationArrivalsRead, StaffPermission.ReservationArrivalRequestDecide], // PR12E: deciding an after-hours request is Manager only; PR10B/PR10C: no-show and a Staff cancellation are Manager-only rights (they free the rooms)
+            [StaffPermission.BoardRead, StaffPermission.AssignmentWrite, StaffPermission.BlockWrite, StaffPermission.AssignmentCrossRoomType, StaffPermission.PromotionManage, StaffPermission.BookingNotificationManage, StaffPermission.ReservationCheckIn, StaffPermission.ReservationNoShow, StaffPermission.ReservationCancel, StaffPermission.ReservationArrivalsRead, StaffPermission.ReservationArrivalRequestDecide, StaffPermission.ReservationFolioRead], // PR12E: deciding an after-hours request is Manager only; PR10B/PR10C: no-show and a Staff cancellation are Manager-only rights (they free the rooms)
             all);
         // ADR 0009: promotions and (PR04) booking-notification recipients are the Manager's alone; FrontDesk never gets PromotionManage or BookingNotificationManage (the next assertion is the whole FrontDesk set).
         Assert.Equal(

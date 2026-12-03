@@ -31,7 +31,10 @@ public enum StaffPermission
     ReservationArrivalsRead,
 
     /// <summary>BHA-CHECKOUT-001-PR12E (ADR 0007 amendment): approve or decline a guest's after-hours arrival request, which on approval moves the booking's no-show deadline. Manager only, at a Property the Owner listed in <c>Booking:ReservationManagement:ArrivalRequests:PropertyIds</c>; FrontDesk gets 403 here.</summary>
-    ReservationArrivalRequestDecide
+    ReservationArrivalRequestDecide,
+
+    /// <summary>BHA-CHECKOUT-001-PR13A (ADR 0007 amendment): read the folio balance (receivable, collected, balance due) of one Reservation of the Property. Read only. Manager only, at a Property the Owner listed in <c>Booking:Folio:PropertyIds</c>; FrontDesk and a global right are never enough.</summary>
+    ReservationFolioRead
 }
 
 /// <summary>
@@ -76,7 +79,8 @@ public static class StaffPermissions
             or StaffPermission.ReservationNoShow
             or StaffPermission.ReservationCancel
             or StaffPermission.ReservationArrivalsRead
-            or StaffPermission.ReservationArrivalRequestDecide,
+            or StaffPermission.ReservationArrivalRequestDecide
+            or StaffPermission.ReservationFolioRead,
         _ => false
     };
 

@@ -218,6 +218,17 @@ Frontend plus catalog text only: no backend runtime, schema, route, gate or Open
 - **Evidence (PR12H).** Service, controller and mounted-page tests (RED by mutation: dropping the synchronous hold, and dropping the hold check on re-read, each fail three tests). Browser smoke on a production build in the same-origin proxy mode, real API, isolated PostgreSQL 18.3, synthetic data: gate on, a guest through the link (1 exchange POST, one double click = 1 POST then 1 GET, reload = GET only, a Staff approval shows the snapshot label after a GET), a decline, a lost answer after the server stored the row (still 1 POST, "Check again" is a GET), an account owner (1 CSRF GET, 1 POST, 1 GET); gate off: 404, section hidden, 0 POST.
 - **Not covered.** A real deployment, a real e-mail link (the smoke inserts the link row), EarlyCheckIn, fees, any pilot switch.
 
+## Staff folio balance read (PR13A)
+
+`GET /api/admin/v1/properties/{propertyId}/reservations/{reservationId}/folio/balance` — a Manager reads what the ledger says about one Reservation. Read only; there is still no route that records a payment.
+
+- **Who and where.** The `ReservationFolioRead` permission: **Manager with a membership at that Property**. FrontDesk, a global website right and a Manager of another Property get `403`; no Staff session `401`. `LocalGate` mode does not serve the route (`404`).
+- **Gate.** `Booking:Folio:PropertyIds`, **empty by default = off everywhere** (`404` for every Property). Riverside is only the future rollout target: no Property id is committed here and the pilot is not on. A Property outside the list, an inactive one, a Reservation that does not exist or belongs to another Property, a Hold-sourced one and a non-VND one all return the same `404`.
+- **Answer.** Exactly `reservationId`, `currencyCode` (`VND`), `ledgerState`, `receivableAmount`, `collectedAmount`, `balanceDueAmount`. The three amounts are whole-đồng integers as **strings** (a JSON number loses precision above 2^53 in JavaScript); `0` and a negative sign are kept as the ledger gives them (a negative balance due is an overpayment). Every answer, errors included, is `Cache-Control: no-store`. No entries, gateway fee, posting key, actor, guest data or payment method.
+- **Reading `NotRecorded`.** `ledgerState: "NotRecorded"` with the three amounts `null` means the Reservation has **no RoomCharge** in its ledger: nothing is known about what is owed or paid. It does **not** mean unpaid, and it does not mean paid. Do not fall back to the booking's price.
+- **What does not count.** The booking's status (checked in, cancelled, no-show) is never read as collected, waived or refunded money: a cancelled booking keeps exactly the ledger it has. The numbers come only from the folio ledger (`IFolioReader` and `ReservationBalance.From`), never from `Reservation.TotalAmount`.
+- **Evidence (PR13A).** Integration tests on PostgreSQL 18.3 over HTTP (roles, Properties, gate, scope, ledger-derived numbers with a price that differs, a value above 2^53, `NotRecorded`, no write and no hint, OpenAPI), each new guard mutation-checked.
+
 ## Estimated arrival
 
 Informational only: it never changes a hold, status, inventory, price, fee, cancellation or no-show rule, folio, Calendar row or outbox event.
@@ -234,6 +245,7 @@ Informational only: it never changes a hold, status, inventory, price, fee, canc
 |---|---|---|
 | `Booking:ReservationManagement:SelfCancel:PropertyIds` | empty (off) | Properties where `POST /manage/cancel` works (PR12A); a bad value stops the host at start-up naming the setting. |
 | `Booking:ReservationManagement:ArrivalRequests:PropertyIds` | empty (off) | Properties where `POST /manage/arrival-requests` works (PR12C); a bad value stops the host at start-up naming the setting. |
+| `Booking:Folio:PropertyIds` | empty (off) | Properties where a Manager may `GET …/folio/balance` (PR13A); a bad value stops the host at start-up naming the setting. |
 | `Booking:ReservationManagement:RateLimiting:PermitLimit` / `WindowSeconds` | 10 / 60 | Per connection address (forwarded headers only from the configured trusted proxy), only on the exchange route; the host does not start unless both are positive. The 429 is `booking.rate-limited` (the `/api/v1/reservations` prefix wording), `no-store`. |
 | `Authentication:Cookie:SameSite` | `Lax` | Shared with the customer and antiforgery cookies. |
 
