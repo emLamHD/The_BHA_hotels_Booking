@@ -57,9 +57,20 @@ public sealed class ReservationManagementOperationFilter : IOperationFilter
                     "409 reservation.arrival-request-exists: a Pending request of this kind has a different time (no edit, replace or withdraw here); 409 reservation.arrival-request-not-allowed: checked in, cancelled or ended as a no-show; 409 reservation.arrival-request-unavailable: the property's time zone cannot be resolved (nothing is written). " +
                     "It writes only the request: no estimate, deadline, status, price, folio, calendar, stock or e-mail. Antiforgery token required. Cache-Control: no-store.";
                 break;
+            case nameof(ReservationManagementController.GetAfterHoursRequest):
+                operation.Summary = "Read the guest's own after-hours arrival request (read-only)";
+                operation.Description =
+                    "Returns reservationId, canStartAfterHoursRequest and request. request is null when the reservation has no AfterHoursArrival request; otherwise its Pending one, or else the latest decided one (Approved or Declined, by submittedAtUtc then requestId, both descending). " +
+                    "request carries only requestId, status (Pending, Approved, Declined), arrivalDate and arrivalTime (the property's wall clock and zone as stored at intake), submittedAtUtc, decidedAtUtc and approvedNoShowDeadlineUtc: " +
+                    "the no-show deadline stored at the decision (the one that applied then), null unless Approved, and never the booking's current deadline. EarlyCheckIn requests are never returned; no staff actor, note or payment data. " +
+                    "canStartAfterHoursRequest is only a hint to offer the form (the booking is Confirmed, not checked in and has nothing Pending); POST /manage/arrival-requests still judges the time. A Pending request past its time stays Pending (there is no expired state). " +
+                    "Access and gate are the intake's: the signed-in owner acts alone (a management cookie in the same request is ignored), or a valid management session cookie of this very reservation (401 reservation.manage-session-invalid; a customer cookie that does not validate is 401 auth.session-invalid); " +
+                    "only a Direct pay-at-property reservation at an active Property listed in Booking:ReservationManagement:ArrivalRequests:PropertyIds (default empty = off), otherwise 404. A checked-in, cancelled or no-show booking is still read. " +
+                    "Nothing is read from a query, body, link secret or booking token. Read-only: no lock, no write. Cache-Control: no-store.";
+                break;
         }
 
-        if (context.MethodInfo.Name != nameof(ReservationManagementController.Get) &&
+        if (context.MethodInfo.Name is not (nameof(ReservationManagementController.Get) or nameof(ReservationManagementController.GetAfterHoursRequest)) &&
             !(operation.Parameters ?? []).Any(parameter => parameter.In == ParameterLocation.Header && string.Equals(parameter.Name, "X-CSRF-TOKEN", StringComparison.OrdinalIgnoreCase)))
         {
             operation.Parameters ??= [];

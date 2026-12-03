@@ -235,6 +235,13 @@ public interface IReservationManagementStore
     /// waits); it writes only the request table, so the booking, its estimate, its deadline, stock, folio, Calendar and outbox are untouched. A guest's 401 and an account's 404 are told apart by the store itself.
     /// </summary>
     Task<ArrivalRequestResult> RequestArrivalAsync(Guid reservationId, ReservationManagementCaller caller, ArrivalRequestKind kind, DateOnly arrivalDate, TimeOnly arrivalTime, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// PR12G: reads the guest's own after-hours request (read-only: no lock, no write, no hint). Same principal as <see cref="RequestArrivalAsync"/> (an account acts alone), access proven before the gate and before any
+    /// data: a guest without a live session of this reservation gets <see cref="ReservationManagementStatus.Unauthorized"/>, an account that does not own it, a booking outside the pilot or at an inactive Property gets
+    /// <see cref="ReservationManagementStatus.NotFound"/>. A booking that is checked in, cancelled or ended as a no-show is still read (this is the request's history).
+    /// </summary>
+    Task<AfterHoursRequestReadResult> GetAfterHoursRequestAsync(Guid reservationId, ReservationManagementCaller caller, CancellationToken cancellationToken);
 }
 
 public interface IReservationManagement
@@ -251,6 +258,8 @@ public interface IReservationManagement
     Task<ReservationManagementResult> CancelAsync(Guid reservationId, string? sessionSecret, CancellationToken cancellationToken);
 
     Task<ArrivalRequestResult> RequestArrivalAsync(Guid reservationId, string? sessionSecret, string? kind, string? arrivalDate, string? arrivalTime, CancellationToken cancellationToken);
+
+    Task<AfterHoursRequestReadResult> GetAfterHoursRequestAsync(Guid reservationId, string? sessionSecret, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -364,6 +373,17 @@ public sealed class ReservationManagement(
 
         // No Hide here, as for the cancel: the store itself tells "no access" (guest 401, account 404) from "access, but not eligible" (404).
         return await store.RequestArrivalAsync(reservationId, caller, parsedKind, date, time, cancellationToken);
+    }
+
+    public async Task<AfterHoursRequestReadResult> GetAfterHoursRequestAsync(Guid reservationId, string? sessionSecret, CancellationToken cancellationToken)
+    {
+        if (!TryResolve(sessionSecret, out var caller, out var error))
+        {
+            return AfterHoursRequestReadResult.Unauthorized(error);
+        }
+
+        // No Hide here, as for the intake: the store itself tells "no access" (guest 401, account 404) from "access, but not eligible" (404).
+        return await store.GetAfterHoursRequestAsync(reservationId, caller, cancellationToken);
     }
 
     private bool TryResolve(string? sessionSecret, out ReservationManagementCaller caller, out string error)

@@ -183,6 +183,38 @@ public sealed class ReservationManagementController(
         };
     }
 
+    /// <summary>
+    /// PR12G: reads the guest's own after-hours arrival request (stored by PR12C, decided by PR12E). Read-only; access, gate and principal are the intake's (the signed-in owner acts alone, or a live management session of
+    /// this reservation; 401 for a guest without one, 404 for an account that does not own it, a booking outside <c>Booking:ReservationManagement:ArrivalRequests:PropertyIds</c> or an inactive Property). Only the
+    /// cookies are read: no link secret, booking token, query or body. The approved no-show deadline is the one stored at the decision. No antiforgery token (a GET), and <c>no-store</c> like the rest of the resource.
+    /// </summary>
+    [HttpGet("arrival-requests/after-hours")]
+    [AllowAnonymous]
+    [ProducesResponseType(typeof(AfterHoursRequestStateDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<AfterHoursRequestStateDto>> GetAfterHoursRequest(Guid reservationId, CancellationToken cancellationToken)
+    {
+        if (InvalidCustomerSession())
+        {
+            return InvalidSession();
+        }
+
+        var result = await management.GetAfterHoursRequestAsync(reservationId, Request.Cookies[ReservationManagementCookie.Name], cancellationToken);
+        return result.Status switch
+        {
+            ReservationManagementStatus.Found => Ok(result.State),
+            ReservationManagementStatus.Unauthorized => Problem(
+                statusCode: StatusCodes.Status401Unauthorized,
+                title: "Invalid reservation management session",
+                detail: result.Error),
+            _ => Problem(
+                statusCode: StatusCodes.Status404NotFound,
+                title: "Reservation not found",
+                detail: result.Error)
+        };
+    }
+
     // A session cookie that does not validate is refused, never quietly treated as a guest (the same rule as the other private reservation routes).
     private bool InvalidCustomerSession() => Request.Cookies.ContainsKey(".TheBha.Customer") && !currentCustomer.IsAuthenticated;
 

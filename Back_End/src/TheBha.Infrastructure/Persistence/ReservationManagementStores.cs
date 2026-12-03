@@ -423,6 +423,51 @@ internal sealed class ReservationManagementStore(
         }
     }
 
+    /// <summary>
+    /// PR12G. Read-only: no transaction, lock, write, hint or outbox. Principal and order are the intake's: an account acts alone (a guest cookie beside it grants nothing), access is proven FIRST (a guest's 401, an account's 404),
+    /// then the pilot and an active Property decide a 404, and only then is anything about the booking said. The state of the booking (checked in, cancelled, no-show) never hides the stored request: it only closes the
+    /// <c>canStartAfterHoursRequest</c> hint. The request is the Pending one, else the latest decided one (<c>SubmittedAtUtc</c> then <c>Id</c>, both descending), cut to one row at PostgreSQL and scoped by Property and
+    /// reservation. <c>approvedNoShowDeadlineUtc</c> is the stored decision-time value, never the booking's current deadline.
+    /// </summary>
+    public async Task<AfterHoursRequestReadResult> GetAfterHoursRequestAsync(Guid reservationId, ReservationManagementCaller caller, CancellationToken cancellationToken)
+    {
+        if (caller.CustomerAccountId is not null)
+        {
+            caller = caller with { SessionHash = null };
+        }
+
+        var booking = await Accessible(reservationId, caller, ReservationManagementRules.TruncateToMicroseconds(timeProvider.GetUtcNow()))
+            .AsNoTracking()
+            .Select(item => new { item.PropertyId, item.Status, item.CheckedInAtUtc })
+            .SingleOrDefaultAsync(cancellationToken);
+        if (booking is null)
+        {
+            return caller.CustomerAccountId is null
+                ? AfterHoursRequestReadResult.Unauthorized("A valid reservation management session is required.")
+                : AfterHoursRequestReadResult.NotFound(NotFound);
+        }
+
+        if (!arrivalRequestPilot.Allows(booking.PropertyId) || !await ActiveAsync(booking.PropertyId, cancellationToken))
+        {
+            return AfterHoursRequestReadResult.NotFound(NotFound);
+        }
+
+        var request = await dbContext.ReservationArrivalRequests
+            .AsNoTracking()
+            .Where(item => item.PropertyId == booking.PropertyId && item.ReservationId == reservationId && item.Kind == ArrivalRequestKind.AfterHoursArrival)
+            .OrderByDescending(item => item.Status == ArrivalRequestState.Pending)
+            .ThenByDescending(item => item.SubmittedAtUtc)
+            .ThenByDescending(item => item.Id)
+            .Select(item => new { item.Id, item.Status, item.ArrivalDate, item.ArrivalTime, item.TimeZoneId, item.SubmittedAtUtc, item.DecidedAtUtc, item.ApprovedNoShowDeadlineUtc })
+            .FirstOrDefaultAsync(cancellationToken);
+        var canStart = booking.Status == ReservationStatus.Confirmed && booking.CheckedInAtUtc is null && request?.Status != ArrivalRequestState.Pending;
+        var dto = request is null
+            ? null
+            : new AfterHoursRequestDto(
+                request.Id, request.Status, request.ArrivalDate, request.ArrivalTime.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture), request.TimeZoneId, request.SubmittedAtUtc, request.DecidedAtUtc, request.ApprovedNoShowDeadlineUtc);
+        return AfterHoursRequestReadResult.Found(new AfterHoursRequestStateDto(reservationId, canStart, dto));
+    }
+
     private static ArrivalRequestDto ToDto(ReservationArrivalRequest request) => new(
         request.Id, request.Kind, request.ArrivalDate, request.ArrivalTime.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture), request.TimeZoneId, request.SubmittedAtUtc, ArrivalRequestStatus.Pending); // only a Pending request is ever created or replayed here
 
