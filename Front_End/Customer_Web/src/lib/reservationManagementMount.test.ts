@@ -82,6 +82,7 @@ beforeEach(() => {
   // Like the API: a signed-in account reads its own booking; a guest needs a management session, which only the exchange creates (PR09-C8: the page asks before it spends the link).
   apiGetMock.mockImplementation(async (path: string) => {
     if (path === CSRF) return token;
+    if (path.endsWith("/arrival-requests/after-hours")) throw new ApiHttpError(404, { title: "t", status: 404, code: "reservation.not-found" }); // PR12H: the pilot is off, the section stays hidden
     if (expiredCookie) throw new ApiHttpError(401, { title: "t", status: 401, code: "auth.session-invalid" });
     if (stranger && !granted) throw new ApiHttpError(404, { title: "t", status: 404, code: "reservation.not-found" });
     if (!granted && hash !== "" && session.status !== "authenticated") throw new ApiHttpError(401, { title: "t", status: 401, code: "reservation.manage-session-invalid" });
@@ -332,6 +333,7 @@ describe("a stale identity in a tab, on the mounted page (PR09-C10)", () => {
     const order: string[] = [];
     apiGetMock.mockImplementation(async (path: string) => {
       if (path === CSRF) return { token: "t", headerName: "X-CSRF-TOKEN" };
+      if (path.endsWith("/arrival-requests/after-hours")) throw new ApiHttpError(404, { title: "t", status: 404, code: "reservation.not-found" }); // PR12H: the pilot is off, the section stays hidden
       order.push("GET manage");
       if (!granted) throw new ApiHttpError(404, { title: "t", status: 404, code: "reservation.not-found" });
       return DTO;
@@ -376,6 +378,7 @@ describe("a second link pasted into the tab while the first exchange waits for i
     const held = new Promise<{ token: string; headerName: string }>((resolve) => { csrfToken = () => resolve({ token: "t", headerName: "X-CSRF-TOKEN" }); });
     apiGetMock.mockImplementation(async (path: string) => {
       if (path === CSRF) return held;
+      if (path.endsWith("/arrival-requests/after-hours")) throw new ApiHttpError(404, { title: "t", status: 404, code: "reservation.not-found" }); // PR12H: the pilot is off, the section stays hidden
       if (!granted) throw new ApiHttpError(401, { title: "t", status: 401, code: "reservation.manage-session-invalid" }); // a clean browser: no management session until an exchange succeeds
       return DTO;
     });

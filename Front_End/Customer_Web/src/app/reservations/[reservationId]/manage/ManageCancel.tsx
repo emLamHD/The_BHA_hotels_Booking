@@ -6,7 +6,7 @@ import ButtonPrimary from "@/shared/ButtonPrimary";
 import ButtonSecondary from "@/shared/ButtonSecondary";
 import { useApiMessage } from "@/lib/i18n/apiMessage";
 import { useI18n } from "@/lib/i18n/I18nProvider";
-import { MANAGE, cancelOffered, type CancelState, type SaveState } from "@/lib/reservationManagement";
+import { MANAGE, cancelOffered, type AfterHoursState, type CancelState, type SaveState } from "@/lib/reservationManagement";
 import type { ManagedReservation } from "@/lib/api/reservationManagementService";
 
 /**
@@ -18,15 +18,16 @@ const ManageCancel: FC<{
   reservation: ManagedReservation;
   save: SaveState;
   cancel: CancelState;
+  afterHours?: AfterHoursState;
   onConfirm: () => void;
   onCheckAgain: () => void;
-}> = ({ reservation, save, cancel, onConfirm, onCheckAgain }) => {
+}> = ({ reservation, save, cancel, afterHours, onConfirm, onCheckAgain }) => {
   const { t, has } = useI18n();
   const message = useApiMessage();
   const [open, setOpen] = useState(false);
   const keepRef = useRef<HTMLButtonElement>(null);
   const statusRef = useRef<HTMLDivElement>(null);
-  const offered = cancelOffered(reservation, save, cancel);
+  const offered = cancelOffered(reservation, save, cancel, afterHours);
 
   // The action leaves the page as soon as the cancellation starts, so focus moves to the status line instead of being lost with the button (again one tick after the dialog has finished leaving: its focus trap otherwise drops focus to the page when it unmounts, seen in the browser smoke).
   useEffect(() => {

@@ -5,6 +5,7 @@ import type { Route } from "next";
 import { useRouter } from "next/navigation";
 import ButtonPrimary from "@/shared/ButtonPrimary";
 import ButtonSecondary from "@/shared/ButtonSecondary";
+import ManageAfterHours from "./ManageAfterHours";
 import ManageCancel from "./ManageCancel";
 import { useCustomerSession } from "@/app/CustomerSessionProvider";
 import { useStaySearch } from "@/components/StaySearchProvider";
@@ -15,7 +16,9 @@ import {
   cancelManagedReservation,
   exchangeManagementLink,
   exchangeOnce,
+  readAfterHoursRequest,
   readManagedReservation,
+  requestAfterHoursArrival,
   updateEstimatedArrival,
   whenExchangeSettled,
   type ManagedReservation,
@@ -23,12 +26,14 @@ import {
 import {
   FAILURE_KEY,
   MANAGE,
+  afterHoursBusy,
   cancelBlocksArrival,
   READ_RETRYABLE,
   arrivalDates,
   createReservationManagementController,
   isStateFor,
   parseManageFragment,
+  type AfterHoursState,
   type CancelState,
   type LinkOffer,
   type ManageFailure,
@@ -83,10 +88,11 @@ const FIELD =
   "block w-full rounded-2xl border border-neutral-200 bg-white px-4 py-3 text-sm focus:border-primary-300 focus:ring focus:ring-primary-200 focus:ring-opacity-50 dark:border-neutral-700 dark:bg-neutral-900";
 
 /** Estimated arrival: the property's own wall clock. Nothing here is converted through the browser's time zone. */
-const ArrivalForm: FC<{ reservation: ManagedReservation; save: SaveState; cancel: CancelState; onSubmit: (date: string, time: string) => void; onCheckAgain: () => void }> = ({
+const ArrivalForm: FC<{ reservation: ManagedReservation; save: SaveState; cancel: CancelState; afterHours?: AfterHoursState; onSubmit: (date: string, time: string) => void; onCheckAgain: () => void }> = ({
   reservation,
   save,
   cancel,
+  afterHours,
   onSubmit,
   onCheckAgain,
 }) => {
@@ -109,7 +115,8 @@ const ArrivalForm: FC<{ reservation: ManagedReservation; save: SaveState; cancel
   const busy = save.status === "saving" || save.status === "verifying" || checkingRefusal;
   // PR12B: the arrival update and the cancellation of one view exclude each other until the cancellation's result is settled enough to open this form again.
   const cancelBusy = cancelBlocksArrival(cancel);
-  const locked = cancelled || busy || cancelBusy || save.status === "unverified" || save.status === "conflict";
+  // PR12H: nor while this view's after-hours POST is out (once it ended, no follow-up read or unknown result locks this form).
+  const locked = cancelled || busy || cancelBusy || (afterHours !== undefined && afterHoursBusy(afterHours)) || save.status === "unverified" || save.status === "conflict";
   const canCheckAgain = save.status === "unverified" || (save.status === "conflict" && !save.checking);
   const zone = reservation.propertyTimeZoneId;
   const dateId = "manage-eta-date";
@@ -177,7 +184,11 @@ export const Details: FC<{
   cancel?: CancelState;
   onCancel?: () => void;
   onCheckCancel?: () => void;
-}> = ({ reservation, save, onSubmit, onCheckAgain, contact = { status: "loading" }, cancel = { status: "idle" }, onCancel, onCheckCancel }) => {
+  /** PR12H: this view's after-hours request and its two actions. Left out (as by older callers), the page shows no after-hours section. */
+  afterHours?: AfterHoursState;
+  onSubmitAfterHours?: (date: string, time: string) => void;
+  onCheckAfterHours?: () => void;
+}> = ({ reservation, save, onSubmit, onCheckAgain, contact = { status: "loading" }, cancel = { status: "idle" }, onCancel, onCheckCancel, afterHours, onSubmitAfterHours, onCheckAfterHours }) => {
   const { t, has, content, formatLocale } = useI18n();
   const dates = useDateFormat();
   const stay = useStaySearch();
@@ -228,8 +239,11 @@ export const Details: FC<{
         {!cancelled && <p className="text-sm text-neutral-500 dark:text-neutral-400">{t(MANAGE.payAtPropertyNote)}</p>}
       </div>
       <div className="border-b border-neutral-200 dark:border-neutral-700" />
-      <ArrivalForm reservation={reservation} save={save} cancel={cancel} onSubmit={onSubmit} onCheckAgain={onCheckAgain} />
-      {onCancel && onCheckCancel && <ManageCancel reservation={reservation} save={save} cancel={cancel} onConfirm={onCancel} onCheckAgain={onCheckCancel} />}
+      <ArrivalForm reservation={reservation} save={save} cancel={cancel} afterHours={afterHours} onSubmit={onSubmit} onCheckAgain={onCheckAgain} />
+      {afterHours && onSubmitAfterHours && onCheckAfterHours && (
+        <ManageAfterHours reservation={reservation} save={save} cancel={cancel} afterHours={afterHours} onSubmit={onSubmitAfterHours} onCheckAgain={onCheckAfterHours} />
+      )}
+      {onCancel && onCheckCancel && <ManageCancel reservation={reservation} save={save} cancel={cancel} afterHours={afterHours} onConfirm={onCancel} onCheckAgain={onCheckCancel} />}
       <div className="flex flex-wrap gap-3">
         <ButtonPrimary href="/">{t(MANAGE.moreProperties)}</ButtonPrimary>
         <ContactAction contact={contact} />
@@ -303,6 +317,8 @@ const ManageReservation: FC<{ reservationId: string }> = ({ reservationId }) => 
       read: (rid, signal) => readManagedReservation(rid, { signal }),
       update: updateEstimatedArrival,
       cancel: cancelManagedReservation,
+      readAfterHours: (rid, signal) => readAfterHoursRequest(rid, { signal }),
+      requestAfterHours: requestAfterHoursArrival,
       requestSessionRefresh: () => refreshRef.current(),
       verifySession: () => (verifyRef.current ? verifyRef.current() : Promise.resolve(null)),
     })
@@ -397,6 +413,9 @@ const ManageReservation: FC<{ reservationId: string }> = ({ reservationId }) => 
           cancel={state.cancel}
           onCancel={() => controller.submitCancel(state.reservation!.reservationId)}
           onCheckCancel={controller.verifyCancel}
+          afterHours={state.afterHours}
+          onSubmitAfterHours={(arrivalDate, arrivalTime) => controller.submitAfterHours({ arrivalDate, arrivalTime })}
+          onCheckAfterHours={controller.checkAfterHours}
         />
       );
     }

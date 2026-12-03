@@ -4786,6 +4786,105 @@
    "placeholders": []
   },
   {
+   "key": "customer.manage.afterHours.title",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.afterHours.help",
+   "scope": "customer",
+   "placeholders": [
+    "zone"
+   ]
+  },
+  {
+   "key": "customer.manage.afterHours.loading",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.afterHours.readError",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.afterHours.send",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.afterHours.sending",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.afterHours.verifying",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.afterHours.received",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.afterHours.unverified",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.afterHours.error.notSent",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.afterHours.error.conflict",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.afterHours.status.pending",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.afterHours.status.approved",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.afterHours.status.declined",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.afterHours.pendingNote",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.manage.afterHours.requested",
+   "scope": "customer",
+   "placeholders": [
+    "date",
+    "time",
+    "zone"
+   ]
+  },
+  {
+   "key": "customer.manage.afterHours.deadline",
+   "scope": "customer",
+   "placeholders": [
+    "deadline",
+    "zone"
+   ]
+  },
+  {
+   "key": "customer.manage.afterHours.deadlineNote",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
    "key": "customer.manage.cancel.action",
    "scope": "customer",
    "placeholders": []
@@ -7760,6 +7859,21 @@
    "placeholders": []
   },
   {
+   "key": "shared.apiError.reservation.arrival-request-exists",
+   "scope": "shared",
+   "placeholders": []
+  },
+  {
+   "key": "shared.apiError.reservation.arrival-request-not-allowed",
+   "scope": "shared",
+   "placeholders": []
+  },
+  {
+   "key": "shared.apiError.reservation.arrival-request-unavailable",
+   "scope": "shared",
+   "placeholders": []
+  },
+  {
    "key": "shared.apiError.reservation.idempotency-conflict",
    "scope": "shared",
    "placeholders": []
@@ -7816,6 +7930,31 @@
   },
   {
    "key": "shared.apiError.validation.arrival-time-nonexistent",
+   "scope": "shared",
+   "placeholders": []
+  },
+  {
+   "key": "shared.apiError.validation.arrival-request-kind-invalid",
+   "scope": "shared",
+   "placeholders": []
+  },
+  {
+   "key": "shared.apiError.validation.arrival-request-date-out-of-window",
+   "scope": "shared",
+   "placeholders": []
+  },
+  {
+   "key": "shared.apiError.validation.arrival-request-time-out-of-window",
+   "scope": "shared",
+   "placeholders": []
+  },
+  {
+   "key": "shared.apiError.validation.arrival-time-ambiguous",
+   "scope": "shared",
+   "placeholders": []
+  },
+  {
+   "key": "shared.apiError.validation.arrival-request-not-in-future",
    "scope": "shared",
    "placeholders": []
   },
