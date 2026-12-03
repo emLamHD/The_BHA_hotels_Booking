@@ -455,6 +455,65 @@ describe("an unknown result (PR12H phase B)", () => {
     expect(t.update).toHaveBeenCalledTimes(1);
   });
 
+  // C2: only the client's own POST turn is shared. A follow-up GET that has not answered (after an unknown result, after a 409, or after a valid 201/200) holds nothing but the after-hours form itself.
+  const ETA = { arrivalDate: "2026-12-01", arrivalTime: "20:00" };
+  for (const [name, arrange, wanted] of [
+    ["an unknown result", (t: Awaited<ReturnType<typeof rig>>) => t.requestAfterHours.mockRejectedValueOnce(new ApiNetworkError()), "verifying"],
+    ["a 409 refusal", (t: Awaited<ReturnType<typeof rig>>) => t.requestAfterHours.mockRejectedValueOnce(problem(409, "reservation.arrival-request-exists")), "conflict"],
+    ["a valid 201/200", (_t: Awaited<ReturnType<typeof rig>>) => undefined, "verifying"],
+  ] as const) {
+    it(`a GET that has not answered after ${name} holds neither the arrival update nor the cancellation; one POST in total; the late GET opens no form for a cancelled booking`, async () => {
+      const t = await rig();
+      const held = deferred<AfterHoursRequestState>();
+      arrange(t);
+      t.serve(() => held.promise);
+      t.controller.submitAfterHours(INPUT);
+      await vi.waitFor(() => expect(t.state().afterHours.submit.status).toBe(wanted));
+      expect(afterHoursBusy(t.state().afterHours)).toBe(false);
+      expect(t.offered()).toBe(false);
+
+      t.controller.submitArrival(ETA);
+      await vi.waitFor(() => expect(t.state().save.status).toBe("saved"));
+      expect(t.update).toHaveBeenCalledTimes(1);
+      const s = t.state();
+      expect(cancelOffered(s.reservation, s.save, s.cancel, s.afterHours)).toBe(true);
+      t.serveBooking(async () => ({ ...RES, status: "Cancelled", canSelfCancel: false }));
+      t.controller.submitCancel(ID);
+      await vi.waitFor(() => expect(t.state().cancel.status).toBe("done"));
+      expect(t.cancel).toHaveBeenCalledTimes(1);
+      t.controller.submitAfterHours(INPUT);
+      await tick();
+      expect(t.requestAfterHours).toHaveBeenCalledTimes(1);
+
+      held.resolve(none(true)); // the late GET says "a form may be offered": the booking is cancelled, so none opens
+      await tick();
+      await tick();
+      expect(t.offered()).toBe(false);
+      t.controller.submitAfterHours(INPUT);
+      await tick();
+      expect(t.requestAfterHours).toHaveBeenCalledTimes(1);
+      expect(t.state().reservation?.status).toBe("Cancelled");
+    });
+  }
+
+  it("a GET that answers after the view changed shows nothing of the old view, and the old POST is not sent again (C2)", async () => {
+    const t = await rig();
+    const held = deferred<AfterHoursRequestState>();
+    t.requestAfterHours.mockRejectedValueOnce(new ApiNetworkError());
+    t.serve(() => held.promise);
+    t.controller.submitAfterHours(INPUT);
+    await vi.waitFor(() => expect(t.state().afterHours.submit.status).toBe("verifying"));
+    t.serve(async () => none(false)); // the next view reads normally
+    t.controller.bind(ELSEWHERE);
+    await vi.waitFor(() => expect(t.state().afterHours.read.status).toBe("ready"));
+    held.resolve(pending({ requestId: REQ_B }));
+    await tick();
+    await tick();
+    expect(JSON.stringify(t.state().afterHours)).not.toContain(REQ_B);
+    expect(t.state().afterHours.submit).toEqual({ status: "idle" });
+    expect(t.requestAfterHours).toHaveBeenCalledTimes(1);
+  });
+
   // C1: a lost answer shuts only a second after-hours send. Once the POST has ended the arrival update and the cancellation follow their own guards, whatever a read then shows.
   for (const [name, serveAfter] of [
     ["a GET that shows Pending", async () => pending()],

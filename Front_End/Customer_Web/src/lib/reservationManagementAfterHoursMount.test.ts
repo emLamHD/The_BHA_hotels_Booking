@@ -305,6 +305,40 @@ describe("sending one request (PR12H phase B)", () => {
     });
   }
 
+  it("while the verifying GET has not answered after a lost answer, the arrival update and the cancellation still work, and the late GET opens no form for the cancelled booking (C2)", async () => {
+    await mounted();
+    let release!: (value: unknown) => void;
+    const held = new Promise((resolve) => { release = resolve; });
+    apiUnsafeRequestMock.mockImplementationOnce(async () => { throw new ApiNetworkError(); });
+    ah = () => held as Promise<unknown>;
+    await send("23:30");
+    await vi.waitFor(() => expect(count("post", A.post)).toBe(1));
+    await vi.waitFor(() => expect(count("get", A.ah)).toBe(2)); // the verifying GET is out and unanswered
+    await flush();
+    expect(byTestId("manage-ah-form")).toBeNull();
+    expect(button(pack["customer.manage.cancel.action"])).not.toBeNull();
+
+    apiUnsafeRequestMock.mockImplementationOnce(async () => ({ status: 200, data: dto(ID, { estimatedArrival: { arrivalDate: "2026-12-01", arrivalTime: "20:00", timeZoneId: "Asia/Ho_Chi_Minh", updatedAtUtc: "u" } }) }));
+    props(byId("manage-eta-time") as Found).onChange({ target: { value: "20:00" } });
+    await flush();
+    props(walk(root(), (n) => n.nodeName === "FORM" && n.attributes?.["aria-labelledby"] === "manage-eta-title") as Found).onSubmit({ preventDefault() {} });
+    await vi.waitFor(() => expect(html()).toContain(pack["customer.manage.eta.saved"]));
+    expect(count("post", A.eta)).toBe(1);
+
+    apiUnsafeRequestMock.mockImplementationOnce(async () => { manage = (id) => dto(id, { status: "Cancelled", canSelfCancel: false }); return { status: 204, data: undefined }; });
+    click(pack["customer.manage.cancel.action"]);
+    await flush();
+    click(pack["customer.manage.cancel.confirm"]);
+    await vi.waitFor(() => expect(html()).toContain(pack["customer.manage.cancel.done"]));
+    expect(count("post", A.cancel)).toBe(1);
+
+    release(ahBody(ID, true, null)); // the late GET says a form may be offered: the booking is cancelled
+    await flush();
+    await flush();
+    expect(byTestId("manage-ah-form")).toBeNull();
+    expect(count("post", A.post)).toBe(1);
+  });
+
   it("a refusal shows its own text and keeps the form for the visitor's next click (400), or reads again and follows the server (409)", async () => {
     await mounted();
     apiUnsafeRequestMock.mockImplementationOnce(async () => { throw new ApiHttpError(400, { title: "t", status: 400, code: "validation.arrival-request-not-in-future" }); });

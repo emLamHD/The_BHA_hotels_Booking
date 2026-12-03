@@ -277,12 +277,11 @@ export interface AfterHoursState {
 const AFTER_HOURS_IDLE: AfterHoursState = { read: { status: "idle" }, submit: { status: "idle" } };
 
 /**
- * A request of this view that is being sent, or whose answer is being read (the verifying read, and the read after a 404/409 refusal), keeps the arrival update and the cancellation shut, and the other way
- * round: one writer at a time. Once that read has ended and the POST's result is still unknown ("unverified"), or the refusal's read failed, it is NOT busy: only a second after-hours send stays shut (the hold),
- * the other two follow their own guards.
+ * Only the client's own POST turn is shared with the arrival update and the cancellation, and the other way round: while the after-hours POST is out ("sending") they wait, one writer at a time.
+ * The moment that turn ends (any outcome) the lock is gone, whatever the follow-up GET is doing: a verifying read, a read after a 404/409 refusal, or an unknown result ("unverified") only keep the
+ * after-hours form and a second send shut (the hold); the arrival update and the cancellation follow their own guards, and a hung or late GET cannot hold them.
  */
-export const afterHoursBusy = (afterHours: AfterHoursState): boolean =>
-  afterHours.submit.status === "sending" || afterHours.submit.status === "verifying" || (afterHours.submit.status === "conflict" && afterHours.submit.checking);
+export const afterHoursBusy = (afterHours: AfterHoursState): boolean => afterHours.submit.status === "sending";
 
 /** The one rule for showing the request form AND for accepting a send: a valid GET of this view said `canStartAfterHoursRequest === true`, the booking is Confirmed, and no other write of this view is unsettled. */
 export function afterHoursOffered(reservation: ManagedReservation | null, save: SaveState, cancel: CancelState, afterHours: AfterHoursState): boolean {

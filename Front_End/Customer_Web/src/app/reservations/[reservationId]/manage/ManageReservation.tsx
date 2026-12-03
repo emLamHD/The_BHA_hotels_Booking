@@ -115,7 +115,7 @@ const ArrivalForm: FC<{ reservation: ManagedReservation; save: SaveState; cancel
   const busy = save.status === "saving" || save.status === "verifying" || checkingRefusal;
   // PR12B: the arrival update and the cancellation of one view exclude each other until the cancellation's result is settled enough to open this form again.
   const cancelBusy = cancelBlocksArrival(cancel);
-  // PR12H: nor while this view's after-hours request is being sent or its answer read (an unknown result afterwards does not lock this form).
+  // PR12H: nor while this view's after-hours POST is out (once it ended, no follow-up read or unknown result locks this form).
   const locked = cancelled || busy || cancelBusy || (afterHours !== undefined && afterHoursBusy(afterHours)) || save.status === "unverified" || save.status === "conflict";
   const canCheckAgain = save.status === "unverified" || (save.status === "conflict" && !save.checking);
   const zone = reservation.propertyTimeZoneId;
