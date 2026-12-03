@@ -186,6 +186,9 @@ builder.Services.AddSingleton<WebsiteClosedInLocalGateFilter>();
 // BHA-CHECKOUT-001-PR12E: the arrival-request decision route's gate and active-Property check, applied with [ServiceFilter] on that one action.
 builder.Services.AddScoped<ArrivalRequestDecisionGateFilter>();
 
+// BHA-CHECKOUT-001-PR13B: the cash-payment route's two gates and its reservation scope, applied with [ServiceFilter] before the body is bound.
+builder.Services.AddScoped<FolioCashPaymentGateFilter>();
+
 var dataProtectionKeysPath = builder.Configuration["DataProtection:KeysPath"];
 if (builder.Environment.IsProduction() && string.IsNullOrWhiteSpace(dataProtectionKeysPath))
 {

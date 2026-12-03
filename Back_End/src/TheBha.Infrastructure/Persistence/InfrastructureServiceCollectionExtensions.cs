@@ -100,6 +100,9 @@ public static class InfrastructureServiceCollectionExtensions
         // BHA-CHECKOUT-001-PR13A: the Staff folio balance read (Booking:Folio:PropertyIds), empty = off everywhere; its own gate, independent of every list above.
         services.AddSingleton((configuration.GetSection(FolioPilotOptions.SectionName).Get<FolioPilotOptions>() ?? new FolioPilotOptions()).Build());
         services.AddScoped<IStaffFolioBalanceQuery, StaffFolioBalanceQuery>();
+        // BHA-CHECKOUT-001-PR13B: the Staff cash payment write (Booking:Folio:CashPaymentPropertyIds), a second, independent gate; empty = off everywhere.
+        services.AddSingleton((configuration.GetSection(FolioPilotOptions.SectionName).Get<FolioCashPaymentPilotOptions>() ?? new FolioCashPaymentPilotOptions()).Build());
+        services.AddScoped<IStaffCashPaymentStore, StaffCashPaymentStore>();
         services.AddScoped<IReservationManagementLinkIssuer, ReservationManagementLinkIssuer>();
         services.AddScoped<IReservationManagementExchangeStore, ReservationManagementExchangeStore>();
         services.AddScoped<IReservationManagementExchange, ReservationManagementExchange>();
