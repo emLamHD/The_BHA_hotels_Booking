@@ -10,11 +10,14 @@ const router = { push: vi.fn(), replace: vi.fn() };
 vi.mock("next/navigation", () => ({ useRouter: () => router }));
 vi.mock("@/lib/api/staff", async (original) => ({ ...(await original<typeof import("@/lib/api/staff")>()), fetchStaffSession: vi.fn(), staffLogout: vi.fn() }));
 vi.mock("@/lib/api/arrivals", async (original) => ({ ...(await original<typeof import("@/lib/api/arrivals")>()), readArrivals: vi.fn() }));
+// PR12F: the request queue beside the list has its own tests (ArrivalRequestsPanel.test.tsx); here it only answers "nothing waiting" so these tests stay about the list.
+vi.mock("@/lib/api/arrivalRequests", async (original) => ({ ...(await original<typeof import("@/lib/api/arrivalRequests")>()), readArrivalRequests: vi.fn(), decideArrivalRequest: vi.fn() }));
 import { StaffSessionProvider, useStaffSession } from "@/components/auth/StaffSession";
 import ArrivalsScreen from "./ArrivalsScreen";
 import { dayBefore, showDate, showInZone } from "./ArrivalsWorkspace";
 import { fetchStaffSession, staffLogout } from "@/lib/api/staff";
 import { readArrivals } from "@/lib/api/arrivals";
+import { readArrivalRequests } from "@/lib/api/arrivalRequests";
 
 const membership = (propertyId: string, propertyName: string, role: "FrontDesk" | "Manager") => ({ propertyId, propertyName, timeZone: "Asia/Ho_Chi_Minh", role });
 const DESK: StaffSession = {
@@ -39,6 +42,7 @@ beforeEach(() => {
   vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", "https://localhost:7145");
   vi.mocked(fetchStaffSession).mockResolvedValue({ kind: "authenticated", session: DESK });
   vi.mocked(readArrivals).mockImplementation(async (propertyId) => ok(list(propertyId, [item()])));
+  vi.mocked(readArrivalRequests).mockImplementation(async (propertyId) => ok({ propertyId, items: [], nextCursor: null }));
 });
 afterEach(() => {
   cleanup();

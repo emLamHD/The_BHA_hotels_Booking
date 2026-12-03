@@ -105,7 +105,7 @@ Reading it writes nothing, takes no lock (not the reservation transition lock) a
 
 ## Arrival requests — early check-in and after-hours arrival (PR12C)
 
-`POST /api/v1/reservations/{reservationId}/manage/arrival-requests` **receives** a request and stores it as a `Pending` row in `ReservationArrivalRequests`. **Pending means received, not approved**: nothing here promises a room, a check-in or a later no-show deadline, and no Staff screen reads the row yet (approving or declining is a later slice). Off everywhere by default.
+`POST /api/v1/reservations/{reservationId}/manage/arrival-requests` **receives** a request and stores it as a `Pending` row in `ReservationArrivalRequests`. **Pending means received, not approved**: nothing here promises a room, a check-in or a later no-show deadline. Staff read the row through the queue (PR12D) and a Manager decides an after-hours request (PR12E); Admin_Web shows both on `/arrivals` (PR12F, below). Off everywhere by default.
 
 **Body** (nothing else is accepted: an unknown member, such as a zone, a Property, a fee, an actor, an extension or a note, is a `400`): `kind` exactly `EarlyCheckIn` or `AfterHoursArrival` (ordinal: no number, other casing or padding), `arrivalDate` `yyyy-MM-dd` and `arrivalTime` `HH:mm`, both the **Property's wall clock** with no offset. The server never uses its own or the browser's zone.
 
@@ -168,6 +168,30 @@ Every response, refusals included, is `Cache-Control: no-store` (the `/manage` m
 **Answer** (nothing else): `requestId`, `reservationId`, `status` (`Approved`/`Declined`), `decidedAtUtc`, `noShowDeadlineUtc` (the deadline that applied for an approval, `null` for a decline), `replayed`. The guest contracts and the Staff queue are unchanged (their `status` stays the frozen `Pending`); a decided request leaves the queue through its existing `Pending` filter.
 
 **Side effects, and one to know.** No check-in time, cancellation cut-off, ETA, price, folio, inventory, assignment, Calendar activity, hint or outbox row changes. An approval that lengthens the deadline *does* write the booking's row, so its `version` moves: a check-in, no-show or Staff cancellation that carries the version read before the approval gets a `409` and needs a re-read. A decline, or an approval that does not lengthen the deadline, does not touch the row. *Known limit:* the guest intake only reuses a `Pending` request, so a guest who resends the same request after it was decided creates a new `Pending` one; a Manager can decide it again (an approval of the same time lengthens nothing).
+
+## Admin_Web: "Yêu cầu giờ đến" on /arrivals (PR12F)
+
+Admin_Web only; no backend, schema, CI, deploy, proxy/CORS or shared-auth change, no new navigation, and no pilot is switched on (the gate stays `Booking:ReservationManagement:ArrivalRequests:PropertyIds`, default empty).
+
+**Where and who.** A panel under the Arrivals list, inside the same Staff access gate and Property selector (memberships FrontDesk or Manager only). It owns its reads and its failures: the queue and the Arrivals list are two independent answers, so a refused or failing queue never removes a valid list, and the other way round. The server alone decides access: `401`/`403` reuse the session and permission handling of the other Staff screens, `404` (gate off, inactive or unknown Property) shows "chưa khả dụng tại cơ sở này", never an empty list.
+
+**Reads.** `GET .../arrival-requests` on open, on "Làm mới" and after a decision; no polling. Every answer is checked against the PR12D allowlist (exact member sets, GUIDs, offset-carrying instants, `Pending` only); a wrong shape, or a `propertyId` other than the selected one, shows an error and no data. "Tải thêm" sends exactly the `afterArrivalAtUtc`/`afterRequestId` pair of the last answer (URL-encoded); the server's order is kept and a repeated `requestId` is shown once; "Làm mới" starts again from the first page. A Property switch remounts the panel, a Staff switch remounts the whole gate; sign-out, unmount or a switch drops the rows, the cursor and the dialog and aborts a read still pending, so a late answer is never shown. Rows show the kind, the stored local date/time with its zone and "Đã nhận yêu cầu"; no guest name or contact is added.
+
+**Buttons.** "Duyệt" / "Từ chối" appear only for an `AfterHoursArrival` row when the signed-in Staff holds a **Manager** membership at the selected Property (display only; the server re-checks). FrontDesk and every `EarlyCheckIn` row are read-only ("Chỉ xem").
+
+**Decision.** The dialog shows the stored proposed time and says what the server will do to the no-show deadline (never earlier, never changed by a decline); the browser never computes a deadline and promises no check-in time, price or fee. Opening or closing it sends nothing. Confirming re-checks the scope at that instant (same Staff, same Property, still Manager, the row still in the loaded queue), takes the screen's synchronous write slot (a second click sends nothing) and sends **one** `POST .../decision` with only `{"decision":"Approve"|"Decline"}` — never retried by the UI.
+
+| Answer | Screen |
+|---|---|
+| `200` matching the request (id, reservation, status = decision) | confirmed result, with the deadline the server returned for an approval, labelled **"Hạn no-show tại thời điểm duyệt"** (the deadline that applied at the decision; on a replay the original one, which can differ from today's), and a note when `replayed` (the original result); queue re-read from the first page; after an **Approved** the Arrivals list of the same Property is re-read so its own "Hạn:" shows the booking's current deadline (the two can differ, e.g. after a later extension; neither overwrites the other) |
+| `401` / `403` | data and buttons dropped; session / permission re-check |
+| `404` / `409` | "không còn khả dụng hoặc đã thay đổi", nothing applied by this click; queue re-read |
+| `400` / `429` | refusal shown, "nothing was written" |
+| no answer, `5xx`, or a body that breaks the contract | **"Chưa xác nhận được kết quả"**: the decision may or may not be written, no resend, actions locked until "Đọc lại hàng đợi" succeeds. A row that disappears after that read proves nothing about who decided what. |
+
+A Staff or Property switch, sign-out or leaving the page while a POST is on the wire closes the dialog and drops the answer; the POST may still have been written by the server.
+
+**Local smoke (2026-12-03, isolated PostgreSQL 18.3, API at the PR12F head, production build behind a TLS forwarder, Chrome via Playwright, synthetic data).** FrontDesk: 0 decision POST, buttons absent, a synthetic raw POST answered `403` and wrote nothing. Manager: dialog open/close 0 requests; a double click sent 1 POST; Approve moved the Arrivals deadline 22:00 → 23:50 (`ArrivalDeadlineExtendedUntilUtc` written by the server), Decline left it unchanged; replay, `409`, `404`, a lost answer (server committed, UI claimed nothing) and a fake `502` each sent 1 POST and no retry; paging crossed the 50-row page with the server's cursor; gate listing only A, then empty, showed "chưa khả dụng" with the Arrivals lists intact.
 
 ## Estimated arrival
 

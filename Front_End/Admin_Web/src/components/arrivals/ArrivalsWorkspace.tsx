@@ -14,6 +14,8 @@ import { type GateRule, useWebsiteHost } from "@/components/website/WebsiteAcces
 import { ErrorPanel, LoadingPanel, PageHeader, TABLE_CLASSES } from "@/components/website/WebsiteUi";
 import { readArrivals, type ArrivalItem, type ReservationArrivals } from "@/lib/api/arrivals";
 import { useStaffSession } from "@/components/auth/StaffSession";
+import { dayBefore, showDate, showInZone } from "./arrivalFormat";
+import ArrivalRequestsPanel from "./ArrivalRequestsPanel";
 
 /** Display only: the server checks the permission at the route's Property again. */
 export const ARRIVALS_RULE: GateRule = {
@@ -33,25 +35,7 @@ const DUE_TONE = {
   null: "bg-gray-50 text-gray-500 dark:bg-white/5 dark:text-gray-400",
 } as const;
 
-/** `yyyy-MM-dd` → `dd/MM/yyyy` by text only (a date-only value has no time zone to convert). */
-export const showDate = (date: string) => date.split("-").reverse().join("/");
-
-/** The day before a `yyyy-MM-dd` date, by calendar arithmetic that does not depend on the browser's time zone. */
-export function dayBefore(date: string): string {
-  const [y, m, d] = date.split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1, d - 1)).toISOString().slice(0, 10);
-}
-
-/** A UTC instant as `HH:mm dd/MM/yyyy` on the clock of `timeZoneId` (the Property's); if the zone is unknown, the UTC instant says so. */
-export function showInZone(instantUtc: string, timeZoneId: string): string {
-  try {
-    const parts = new Intl.DateTimeFormat("en-GB", { timeZone: timeZoneId, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date(instantUtc));
-    const at = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
-    return `${at("hour")}:${at("minute")} ${at("day")}/${at("month")}/${at("year")}`;
-  } catch {
-    return `${instantUtc} (UTC)`;
-  }
-}
+export { dayBefore, showDate, showInZone };
 
 type View = { status: "loading" } | { status: "ready"; data: ReservationArrivals } | { status: "error"; message: string };
 
@@ -61,6 +45,7 @@ export default function ArrivalsWorkspace() {
   const memberships = state.status === "authenticated" ? state.session.memberships.filter((m) => m.role === "FrontDesk" || m.role === "Manager") : [];
   const [propertyId, setPropertyId] = useState<string>(memberships[0]?.propertyId ?? "");
   const selected = memberships.find((m) => m.propertyId === propertyId) ?? memberships[0];
+  const [listReads, setListReads] = useState(0);
   const selectId = useId();
   if (!selected) return null;
 
@@ -82,7 +67,20 @@ export default function ArrivalsWorkspace() {
         </div>
       )}
       {/* A sign-out in progress drops the list at once; the key remounts it (and aborts its read) on a Property switch. A Staff switch remounts the whole workspace in the gate. */}
-      {host.signingOut ? null : <ArrivalsList key={selected.propertyId} propertyId={selected.propertyId} propertyName={selected.propertyName} />}
+      {host.signingOut ? null : (
+        <>
+          {/* An approval remounts the list (a fresh read, so the no-show deadline shown is the server's current one). */}
+          <ArrivalsList key={`${selected.propertyId}:${listReads}`} propertyId={selected.propertyId} propertyName={selected.propertyName} />
+          {/* BHA-CHECKOUT-001-PR12F: its own read and its own failures; the Manager's buttons exist only for a Manager membership at this Property. */}
+          <ArrivalRequestsPanel
+            key={selected.propertyId}
+            propertyId={selected.propertyId}
+            staffAccountId={state.status === "authenticated" ? state.session.staffAccountId : ""}
+            canDecide={memberships.some((m) => m.propertyId === selected.propertyId && m.role === "Manager")}
+            onApproved={() => setListReads((n) => n + 1)}
+          />
+        </>
+      )}
     </div>
   );
 }
