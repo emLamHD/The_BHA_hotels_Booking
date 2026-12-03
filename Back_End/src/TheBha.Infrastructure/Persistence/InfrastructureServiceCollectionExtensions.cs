@@ -97,6 +97,9 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddSingleton<IGuestAccessTokenGenerator, CryptographicGuestAccessTokenGenerator>();
         services.AddScoped<IFolioPosting, FolioPostingStore>();
         services.AddScoped<IFolioReader, FolioReader>();
+        // BHA-CHECKOUT-001-PR13A: the Staff folio balance read (Booking:Folio:PropertyIds), empty = off everywhere; its own gate, independent of every list above.
+        services.AddSingleton((configuration.GetSection(FolioPilotOptions.SectionName).Get<FolioPilotOptions>() ?? new FolioPilotOptions()).Build());
+        services.AddScoped<IStaffFolioBalanceQuery, StaffFolioBalanceQuery>();
         services.AddScoped<IReservationManagementLinkIssuer, ReservationManagementLinkIssuer>();
         services.AddScoped<IReservationManagementExchangeStore, ReservationManagementExchangeStore>();
         services.AddScoped<IReservationManagementExchange, ReservationManagementExchange>();
