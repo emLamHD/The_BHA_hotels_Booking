@@ -372,7 +372,7 @@ describe("the Manager's decision: one POST and what it says", () => {
     const outcome = await screen.findByTestId("arrival-request-outcome");
     expect(decideArrivalRequest).toHaveBeenCalledTimes(1);
     expect(decideArrivalRequest).toHaveBeenCalledWith("p1", "a1", "Approve");
-    expect(within(outcome).getByTestId("arrival-request-deadline")).toHaveTextContent("23:30 20/12/2026 (Asia/Ho_Chi_Minh) · 2026-12-20T16:30:00+00:00");
+    expect(within(outcome).getByTestId("arrival-request-deadline")).toHaveTextContent("Hạn no-show tại thời điểm duyệt: 23:30 20/12/2026 (Asia/Ho_Chi_Minh) · 2026-12-20T16:30:00+00:00");
     expect(outcome.querySelector("[data-deadline-utc]")).toHaveAttribute("data-deadline-utc", "2026-12-20T16:30:00+00:00");
     await waitFor(() => expect(readArrivalRequests).toHaveBeenCalledTimes(2));
     expect(readArrivalRequests).toHaveBeenLastCalledWith("p1", undefined, expect.any(AbortSignal));
@@ -411,6 +411,30 @@ describe("the Manager's decision: one POST and what it says", () => {
     expect(within(outcome).getByTestId("arrival-request-replayed")).toHaveTextContent("đã được ghi trước đó");
     expect(outcome.querySelector("[data-decided-at]")).toHaveAttribute("data-decided-at", "2026-12-19T09:00:00+00:00");
     expect(within(outcome).getByTestId("arrival-request-deadline")).toHaveTextContent("00:00 21/12/2026"); // the returned UTC deadline on the stored zone's clock
+    expect(decideArrivalRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it("a replay's deadline is the one that applied at the decision, labelled so; the re-read Arrivals list shows the booking's different current one and neither overwrites the other", async () => {
+    const stay = { reservationId: "res-a1", confirmationNumber: "BHA-1", guestDisplayName: "Guest", checkIn: "2026-12-20", checkOut: "2026-12-21", estimatedArrival: null, isNoShowDue: false };
+    vi.mocked(readArrivals)
+      .mockResolvedValueOnce(ok({ ...arrivals("p1"), items: [{ ...stay, noShowDeadlineUtc: "2026-12-20T17:00:00+00:00" }] }))
+      .mockResolvedValue(ok({ ...arrivals("p1"), items: [{ ...stay, noShowDeadlineUtc: "2026-12-21T01:00:00+00:00" }] })); // lengthened since the original approval
+    vi.mocked(decideArrivalRequest).mockResolvedValue(ok(decision("a1", { replayed: true, decidedAtUtc: "2026-12-19T09:00:00+00:00", noShowDeadlineUtc: "2026-12-20T17:00:00+00:00" })));
+    render(<ArrivalsScreen />);
+    await screen.findAllByTestId("arrival-request-row");
+    await screen.findByTestId("arrival-deadline");
+    await open("a1", "Duyệt");
+
+    await confirm();
+
+    const outcome = await screen.findByTestId("arrival-request-outcome");
+    await waitFor(() => expect(screen.getByTestId("arrival-deadline")).toHaveTextContent("Hạn: 08:00 21/12/2026")); // the list's own, current deadline (01:00Z)
+    const original = within(outcome).getByTestId("arrival-request-deadline");
+    expect(original).toHaveTextContent("Hạn no-show tại thời điểm duyệt: 00:00 21/12/2026 (Asia/Ho_Chi_Minh) · 2026-12-20T17:00:00+00:00"); // the original (17:00Z), not the newer one
+    expect(original).not.toHaveTextContent(/hiện tại/);
+    expect(original).not.toHaveTextContent("2026-12-21T01:00:00");
+    expect(outcome).not.toHaveTextContent("08:00 21/12/2026");
+    expect(readArrivals).toHaveBeenCalledTimes(2);
     expect(decideArrivalRequest).toHaveBeenCalledTimes(1);
   });
 

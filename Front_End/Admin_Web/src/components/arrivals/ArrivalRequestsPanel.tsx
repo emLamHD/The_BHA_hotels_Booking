@@ -179,7 +179,7 @@ export default function ArrivalRequestsPanel({ propertyId, staffAccountId, canDe
             <div data-status={d.status} data-replayed={String(d.replayed)} data-decided-at={d.decidedAtUtc} data-deadline-utc={d.noShowDeadlineUtc ?? ""}>
               <p className="font-medium">{d.status === "Approved" ? "Đã duyệt" : "Đã từ chối"} yêu cầu {KIND_LABEL[request.kind].toLowerCase()} lúc {storedTime(request)}.</p>
               {d.noShowDeadlineUtc ? (
-                <p className="mt-1" data-testid="arrival-request-deadline">Hạn no-show hiện tại của đơn: {showInZone(d.noShowDeadlineUtc, request.timeZoneId)} ({request.timeZoneId}) · {d.noShowDeadlineUtc}.</p>
+                <p className="mt-1" data-testid="arrival-request-deadline">Hạn no-show tại thời điểm duyệt: {showInZone(d.noShowDeadlineUtc, request.timeZoneId)} ({request.timeZoneId}) · {d.noShowDeadlineUtc}.</p>
               ) : (
                 <p className="mt-1">Quyết định này không đổi hạn no-show của đơn.</p>
               )}

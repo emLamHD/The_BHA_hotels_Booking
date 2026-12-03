@@ -183,7 +183,7 @@ Admin_Web only; no backend, schema, CI, deploy, proxy/CORS or shared-auth change
 
 | Answer | Screen |
 |---|---|
-| `200` matching the request (id, reservation, status = decision) | confirmed result, with the server's deadline for an approval and a note when `replayed` (the original result); queue re-read from the first page; after an **Approved** the Arrivals list of the same Property is re-read so its deadline is the server's current one |
+| `200` matching the request (id, reservation, status = decision) | confirmed result, with the deadline the server returned for an approval, labelled **"Hạn no-show tại thời điểm duyệt"** (the deadline that applied at the decision; on a replay the original one, which can differ from today's), and a note when `replayed` (the original result); queue re-read from the first page; after an **Approved** the Arrivals list of the same Property is re-read so its own "Hạn:" shows the booking's current deadline (the two can differ, e.g. after a later extension; neither overwrites the other) |
 | `401` / `403` | data and buttons dropped; session / permission re-check |
 | `404` / `409` | "không còn khả dụng hoặc đã thay đổi", nothing applied by this click; queue re-read |
 | `400` / `429` | refusal shown, "nothing was written" |
