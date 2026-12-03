@@ -31,6 +31,15 @@ const dynamicKeys = [
   "shared.apiError.validation.arrival-out-of-window",
   "shared.apiError.validation.arrival-time-nonexistent",
   "shared.apiError.reservation.arrival-not-changeable",
+  // PR12H: the 400 codes of POST /manage/arrival-requests the page can show (the three it shares with the estimate are listed above).
+  "shared.apiError.validation.arrival-request-kind-invalid",
+  "shared.apiError.validation.arrival-request-date-out-of-window",
+  "shared.apiError.validation.arrival-request-time-out-of-window",
+  "shared.apiError.validation.arrival-time-ambiguous",
+  "shared.apiError.validation.arrival-request-not-in-future",
+  "shared.apiError.reservation.arrival-request-exists",
+  "shared.apiError.reservation.arrival-request-not-allowed",
+  "shared.apiError.reservation.arrival-request-unavailable",
   "shared.apiError.auth.rate-limited",
   "shared.apiError.auth.csrf-invalid",
 ];

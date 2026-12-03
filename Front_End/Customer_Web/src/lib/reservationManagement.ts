@@ -1,7 +1,7 @@
 import { ApiConfigError, ApiHttpError, ApiNetworkError } from "@/lib/api/errors";
 import { isRequestCancelledError } from "@/lib/api/httpClient";
 import { CsrfTokenUnavailableError, RequestSupersededError } from "@/lib/api/csrf";
-import { ManagementContractError, canonicalReservationId, type ArrivalInput, type ManagedReservation } from "@/lib/api/reservationManagementService";
+import { ManagementContractError, canonicalReservationId, type AfterHoursRequestState, type ArrivalInput, type ManagedReservation } from "@/lib/api/reservationManagementService";
 
 /**
  * BHA-CHECKOUT-001-PR09: the logic behind `/reservations/{id}/manage`, free of React so it can be tested (the house pattern:
@@ -53,6 +53,24 @@ export const MANAGE = {
   etaInvalidDate: "customer.manage.eta.error.date",
   etaInvalidTime: "customer.manage.eta.error.time",
   etaNotSent: "customer.manage.eta.error.notSent",
+  afterHoursTitle: "customer.manage.afterHours.title",
+  afterHoursHelp: "customer.manage.afterHours.help",
+  afterHoursLoading: "customer.manage.afterHours.loading",
+  afterHoursReadError: "customer.manage.afterHours.readError",
+  afterHoursSend: "customer.manage.afterHours.send",
+  afterHoursSending: "customer.manage.afterHours.sending",
+  afterHoursVerifying: "customer.manage.afterHours.verifying",
+  afterHoursReceived: "customer.manage.afterHours.received",
+  afterHoursUnverified: "customer.manage.afterHours.unverified",
+  afterHoursNotSent: "customer.manage.afterHours.error.notSent",
+  afterHoursConflict: "customer.manage.afterHours.error.conflict",
+  afterHoursPending: "customer.manage.afterHours.status.pending",
+  afterHoursApproved: "customer.manage.afterHours.status.approved",
+  afterHoursDeclined: "customer.manage.afterHours.status.declined",
+  afterHoursPendingNote: "customer.manage.afterHours.pendingNote",
+  afterHoursRequested: "customer.manage.afterHours.requested",
+  afterHoursDeadline: "customer.manage.afterHours.deadline",
+  afterHoursDeadlineNote: "customer.manage.afterHours.deadlineNote",
   retry: "customer.manage.retry",
   signIn: "customer.manage.signIn",
   contact: "customer.manage.contact",
@@ -223,12 +241,65 @@ export type CancelState =
 /** An arrival update waits while this view's cancellation is anything but idle or a plain error; the controller and the form read the same rule, so the form never shows a save that would silently do nothing. */
 export const cancelBlocksArrival = (cancel: CancelState): boolean => cancel.status !== "idle" && cancel.status !== "error";
 
-export function cancelOffered(reservation: ManagedReservation | null, save: SaveState, cancel: CancelState): boolean {
+export function cancelOffered(reservation: ManagedReservation | null, save: SaveState, cancel: CancelState, afterHours?: AfterHoursState): boolean {
   return (
     reservation !== null && reservation.status === "Confirmed" && reservation.canSelfCancel === true &&
     (cancel.status === "idle" || cancel.status === "error") &&
+    (save.status === "idle" || save.status === "saved" || save.status === "error") &&
+    !(afterHours && afterHoursBusy(afterHours))
+  );
+}
+
+/**
+ * PR12H: this view's read of the guest's after-hours request (`GET`) and, apart from it, the one request the guest may send (`POST`).
+ * `unavailable`: the GET said 404 (the pilot is off, or access changed): the section is not shown. `error`: the read failed or was unusable: only another GET is offered.
+ * Submit: `sending` = the POST is out or waits for its CSRF token; `verifying` = its answer was unknown and the server is being read; `received` = the POST was answered with a valid 201/200 and the state was read again;
+ * `unverified` = the outcome is not established (nothing can be sent for this view, only a GET is offered); `conflict` = a 404/409 was shown and the state is being read again (`checking`) or that read failed.
+ */
+export type AfterHoursRead =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "ready"; data: AfterHoursRequestState }
+  | { status: "unavailable" }
+  | { status: "error" };
+export type AfterHoursSubmit =
+  | { status: "idle" }
+  | { status: "sending" }
+  | { status: "verifying" }
+  | { status: "received" }
+  | { status: "unverified" }
+  | { status: "error"; messageKey: string }
+  | { status: "conflict"; messageKey: string; checking: boolean };
+export interface AfterHoursState {
+  read: AfterHoursRead;
+  submit: AfterHoursSubmit;
+}
+const AFTER_HOURS_IDLE: AfterHoursState = { read: { status: "idle" }, submit: { status: "idle" } };
+
+/** A request of this view that is out or unsettled keeps the arrival update and the cancellation shut (and the other way round): one writer at a time. */
+export const afterHoursBusy = (afterHours: AfterHoursState): boolean => !["idle", "error", "received"].includes(afterHours.submit.status);
+
+/** The one rule for showing the request form AND for accepting a send: a valid GET of this view said `canStartAfterHoursRequest === true`, the booking is Confirmed, and no other write of this view is unsettled. */
+export function afterHoursOffered(reservation: ManagedReservation | null, save: SaveState, cancel: CancelState, afterHours: AfterHoursState): boolean {
+  return (
+    reservation !== null && reservation.status === "Confirmed" &&
+    afterHours.read.status === "ready" && afterHours.read.data.canStartAfterHoursRequest === true && afterHours.read.data.reservationId === reservation.reservationId &&
+    (afterHours.submit.status === "idle" || afterHours.submit.status === "error") &&
+    (cancel.status === "idle" || cancel.status === "error") &&
     (save.status === "idle" || save.status === "saved" || save.status === "error")
   );
+}
+
+/** A UTC instant in the property's own zone (the zone the request was stored with); an unknown zone falls back to UTC, labelled. */
+export function formatInstantAt(iso: string, locale: string, timeZone: string): string {
+  const at = new Date(iso);
+  if (Number.isNaN(at.getTime())) return iso;
+  const options: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "short" };
+  try {
+    return new Intl.DateTimeFormat(locale, { ...options, timeZone }).format(at);
+  } catch {
+    return `${new Intl.DateTimeFormat(locale, { ...options, timeZone: "UTC" }).format(at)} UTC`;
+  }
 }
 
 export interface ManageContext {
@@ -253,10 +324,12 @@ export interface ManageState {
    * reservation, or a newer open clears it.
    */
   openFailure: { reservationId: string; failure: ManageFailure } | null;
+  /** PR12H: the after-hours request of this view. Never part of a draft: the controller keeps it and drops it whenever the view stops being `ready`. */
+  afterHours: AfterHoursState;
 }
 
 /** `cancel` is left out by everything that is not about a cancellation: it is then derived from the unsettled cancellations of this view (see `publish`). */
-type Draft = Omit<ManageState, "bound" | "openFailure" | "cancel"> & { cancel?: CancelState };
+type Draft = Omit<ManageState, "bound" | "openFailure" | "cancel" | "afterHours"> & { cancel?: CancelState };
 const WAITING: Draft = { phase: "waiting", failure: null, reservation: null, save: { status: "idle" } };
 
 /** True when `state` was produced for exactly this reservation and verified identity. */
@@ -279,6 +352,10 @@ export interface ReservationManagementDeps {
   update: (reservationId: string, input: ArrivalInput, stillCurrent: () => boolean) => Promise<ManagedReservation>;
   /** PR12B: `POST /manage/cancel`, once, with the same `stillCurrent` rule. Resolves only for the documented 204; anything else rejects. Not wired = the page can never send a cancellation. */
   cancel?: (reservationId: string, stillCurrent: () => boolean) => Promise<void>;
+  /** PR12H: `GET /manage/arrival-requests/after-hours`. Not wired = the page shows no after-hours section and can never send one. */
+  readAfterHours?: (reservationId: string, signal: AbortSignal) => Promise<AfterHoursRequestState>;
+  /** PR12H: `POST /manage/arrival-requests` for an AfterHoursArrival, once, with the same `stillCurrent` rule. Resolves only for a valid 201/200 that describes the request sent. */
+  requestAfterHours?: (reservationId: string, input: ArrivalInput, stillCurrent: () => boolean) => Promise<void>;
   /** The customer session is read again (an invalid customer cookie asks for it). */
   requestSessionRefresh: () => void;
   /**
@@ -317,6 +394,13 @@ export interface ReservationManagementController {
   submitCancel: (reservationId: string) => void;
   /** Only ever a READ: settles an unknown cancellation result or repeats the read after a refusal. */
   verifyCancel: () => void;
+  /**
+   * PR12H: the guest sent the after-hours request: exactly one POST, only for the reservation and identity the view shows, only while {@link afterHoursOffered} says so, and never replayed.
+   * Everything after the hand-over is settled by reading the state (GET), never by sending again.
+   */
+  submitAfterHours: (input: ArrivalInput) => void;
+  /** Only ever a READ: repeats the after-hours GET after a failed read, an unknown POST result or a refusal. */
+  checkAfterHours: () => void;
   dispose: () => void;
 }
 
@@ -332,7 +416,11 @@ interface Held {
 
 export function createReservationManagementController(deps: ReservationManagementDeps): ReservationManagementController {
   let context: ManageContext | null = null;
-  let state: ManageState = { ...WAITING, cancel: { status: "idle" }, bound: null, openFailure: null };
+  let state: ManageState = { ...WAITING, cancel: { status: "idle" }, bound: null, openFailure: null, afterHours: AFTER_HOURS_IDLE };
+  /** PR12H: the after-hours read/submit of the current view, its own GET (aborted separately: a settle read of the booking must not cancel it), and the requests whose result is unsettled. */
+  let afterHours: AfterHoursState = AFTER_HOURS_IDLE;
+  let readingAfterHours: AbortController | null = null;
+  const afterHoursHolds = new Map<string, object>();
   let linkNotice: { reservationId: string; failure: ManageFailure } | null = null;
   let epoch = 0;
   let link: LinkOffer = { kind: "none" };
@@ -379,9 +467,30 @@ export function createReservationManagementController(deps: ReservationManagemen
    */
   const cancelHolds = new Map<string, object>();
 
-  function publish(next: Draft): void {
-    state = { phase: next.phase, failure: next.failure, reservation: next.reservation, save: next.save, cancel: next.cancel ?? { status: "idle" }, bound: context, openFailure: linkNotice };
+  /** The after-hours answer belongs to a `ready` view of one booking and identity: whatever stops being that drops it (an unsettled request keeps its hold, not its text). */
+  function dropAfterHours(): void {
+    readingAfterHours?.abort();
+    readingAfterHours = null;
+    afterHours = AFTER_HOURS_IDLE;
+  }
+
+  function setAfterHours(next: AfterHoursState): void {
+    afterHours = next;
+    state = { ...state, afterHours };
     listeners.forEach((listener) => listener());
+  }
+
+  function publish(next: Draft): void {
+    if (next.phase !== "ready") dropAfterHours();
+    state = { phase: next.phase, failure: next.failure, reservation: next.reservation, save: next.save, cancel: next.cancel ?? { status: "idle" }, bound: context, openFailure: linkNotice, afterHours };
+    listeners.forEach((listener) => listener());
+    // A view that became ready without an after-hours answer asks for it once (never a POST; a failed or refused read is not idle, so there is no loop). One microtask later, only if it is still the same view.
+    if (next.phase === "ready" && deps.readAfterHours && context && afterHours.read.status === "idle") {
+      const at = epoch;
+      queueMicrotask(() => {
+        if (current(at) && state.phase === "ready" && afterHours.read.status === "idle") void loadAfterHours(at);
+      });
+    }
   }
 
   /** Publishes the current state again with the present `linkNotice` (an answer that came after the page had already moved on). */
@@ -396,6 +505,7 @@ export function createReservationManagementController(deps: ReservationManagemen
     reading?.abort();
     reading = null;
     saveLock = false;
+    dropAfterHours();
   }
 
   const current = (at: number) => at === epoch;
@@ -728,6 +838,7 @@ export function createReservationManagementController(deps: ReservationManagemen
       if (!ctx || state.phase !== "ready" || !reservation || reservation.status === "Cancelled" || saveLock) return;
       const viewKey = keyOf(ctx);
       if (writeHolds.has(viewKey) || ["saving", "verifying", "unverified", "conflict"].includes(state.save.status)) return;
+      if (afterHoursHolds.has(viewKey) || afterHoursBusy(state.afterHours)) return;
       // PR12B: an arrival update and a cancellation of the same view exclude each other from the moment one is accepted until its result is settled enough to open the other again.
       if (cancelHolds.has(viewKey) || cancelBlocksArrival(state.cancel)) return;
       const invalid = validateArrival(input, reservation.checkIn);
@@ -792,9 +903,9 @@ export function createReservationManagementController(deps: ReservationManagemen
     submitCancel: (reservationId) => {
       const ctx = context;
       const reservation = state.reservation;
-      if (!deps.cancel || !ctx || state.phase !== "ready" || ctx.reservationId !== reservationId || reservation?.reservationId !== reservationId || !cancelOffered(reservation, state.save, state.cancel)) return;
+      if (!deps.cancel || !ctx || state.phase !== "ready" || ctx.reservationId !== reservationId || reservation?.reservationId !== reservationId || !cancelOffered(reservation, state.save, state.cancel, state.afterHours)) return;
       const viewKey = keyOf(ctx);
-      if (cancelHolds.has(viewKey) || writeHolds.has(viewKey) || saveLock) return;
+      if (cancelHolds.has(viewKey) || writeHolds.has(viewKey) || afterHoursHolds.has(viewKey) || saveLock) return;
       const cancel = deps.cancel;
       const at = epoch;
       const mine = {};
@@ -833,6 +944,71 @@ export function createReservationManagementController(deps: ReservationManagemen
       if (!context || state.phase !== "ready") return;
       if (state.cancel.status === "unverified") void verifyCancelled(epoch, false);
       else if (state.cancel.status === "conflict" && !state.cancel.checking) void refreshAfterCancelRefusal(epoch, state.cancel.messageKey);
+    },
+    submitAfterHours: (input) => {
+      const ctx = context;
+      const reservation = state.reservation;
+      const post = deps.requestAfterHours;
+      if (!post || !ctx || state.phase !== "ready" || !reservation || !afterHoursOffered(reservation, state.save, state.cancel, state.afterHours)) return;
+      const viewKey = keyOf(ctx);
+      if (afterHoursHolds.has(viewKey) || cancelHolds.has(viewKey) || writeHolds.has(viewKey) || saveLock) return;
+      const invalid = validateArrival(input, reservation.checkIn);
+      if (invalid) {
+        setAfterHours({ ...afterHours, submit: { status: "error", messageKey: invalid === "date" ? MANAGE.etaInvalidDate : MANAGE.etaInvalidTime } });
+        return;
+      }
+      const at = epoch;
+      const mine = {};
+      afterHoursHolds.set(viewKey, mine); // synchronous: a second click or Enter in the same tick finds it and sends nothing
+      // Only a definite answer of THIS request frees the hold, and it does so even when its view is gone: nothing is then shown from the answer, and no other view is touched.
+      const release = () => {
+        if (afterHoursHolds.get(viewKey) === mine) afterHoursHolds.delete(viewKey);
+      };
+      setAfterHours({ ...afterHours, submit: { status: "sending" } });
+      void (async () => {
+        try {
+          await post(ctx.reservationId, { arrivalDate: input.arrivalDate, arrivalTime: input.arrivalTime }, () => current(at));
+        } catch (error) {
+          // Definite: a refusal, or a request that never left (no token, or the view was gone before the hand-over). Anything else (network, timeout, 5xx, an unusable 2xx) is unknown and keeps the hold.
+          const neverSent = error instanceof CsrfTokenUnavailableError || error instanceof RequestSupersededError;
+          const status = error instanceof ApiHttpError ? error.status : 0;
+          if ([400, 401, 403, 404, 409, 429].includes(status) || neverSent) release();
+          if (!current(at)) return;
+          if (status === 404 || status === 409) {
+            const code = error instanceof ApiHttpError ? error.problem.code : undefined;
+            return refreshAfterAfterHoursRefusal(at, status === 409 && code ? `shared.apiError.${code}` : MANAGE.afterHoursConflict); // a 404 stays generic: it must not say why the gate refused
+          }
+          if (status === 401 || status === 403) return failRead(error); // access lost: nothing private stays on screen
+          if (status === 400 || status === 429) {
+            const code = error instanceof ApiHttpError ? error.problem.code : undefined;
+            setAfterHours({ ...afterHours, submit: { status: "error", messageKey: status === 429 ? "shared.apiError.auth.rate-limited" : code ? `shared.apiError.${code}` : "shared.apiError.error.unknown" } });
+            return;
+          }
+          if (neverSent) {
+            setAfterHours({ ...afterHours, submit: { status: "error", messageKey: MANAGE.afterHoursNotSent } }); // nothing reached the transport: the guest decides again
+            return;
+          }
+          return settleAfterHours(at); // unknown: read, never send again
+        }
+        release();
+        if (!current(at)) return;
+        setAfterHours({ ...afterHours, submit: { status: "verifying" } });
+        const outcome = await loadAfterHours(at);
+        if (outcome === "stale" || outcome === "failed") return;
+        // The server answered a valid 201/200 for exactly this request: it is received. What it is now (Pending, Approved, Declined) is only what the GET says; a failed GET leaves "check again".
+        setAfterHours({ ...afterHours, submit: { status: "received" } });
+      })();
+    },
+    // Only ever a READ: it never sends the request again, and a press while a read is out starts nothing.
+    checkAfterHours: () => {
+      if (!context || state.phase !== "ready" || !deps.readAfterHours) return;
+      const { read: current_, submit } = afterHours;
+      if (current_.status === "loading" || submit.status === "sending" || submit.status === "verifying" || (submit.status === "conflict" && submit.checking)) return;
+      const at = epoch;
+      void (async () => {
+        const outcome = await loadAfterHours(at);
+        if (outcome === "ok" && submit.status === "conflict") setAfterHours({ ...afterHours, submit: { status: "error", messageKey: submit.messageKey } });
+      })();
     },
     // Unmount: answers still on their way are dropped. The controller can be bound again (a re-mount), it is never poisoned.
     dispose: () => {
@@ -898,6 +1074,60 @@ export function createReservationManagementController(deps: ReservationManagemen
       if (failure === "no-access" || failure === "session-invalid") failRead(error);
       else publish({ ...state, cancel: { status: "unverified" } });
     }
+  }
+
+  /**
+   * The after-hours GET of the current view. "ok": a valid answer is shown. "unavailable": 404, the section is hidden. "error": the read failed or was unusable. "failed": access was lost (the page's own failure).
+   * "stale": the view changed or a newer read replaced this one, nothing was touched. A GET that began while a request of this view was unsettled (or finds one) shuts the form: it may predate that POST's effect.
+   */
+  async function loadAfterHours(at: number): Promise<"ok" | "unavailable" | "error" | "failed" | "stale"> {
+    const ctx = context;
+    const readAfterHours = deps.readAfterHours;
+    if (!ctx || !readAfterHours) return "stale";
+    const viewKey = keyOf(ctx);
+    readingAfterHours?.abort();
+    const controller = new AbortController();
+    readingAfterHours = controller;
+    const underHold = afterHoursHolds.has(viewKey);
+    setAfterHours({ ...afterHours, read: { status: "loading" } });
+    // A request of this view that is unsettled keeps the form shut ("unverified"); with none, an unsettled marker has nothing left to stand for.
+    const submitNow = (): AfterHoursSubmit => (underHold || afterHoursHolds.has(viewKey) ? { status: "unverified" } : afterHours.submit.status === "unverified" ? { status: "idle" } : afterHours.submit);
+    try {
+      const data = await readAfterHours(ctx.reservationId, controller.signal);
+      if (!current(at) || readingAfterHours !== controller || state.phase !== "ready") return "stale";
+      if (data.reservationId !== ctx.reservationId) throw new ManagementContractError(); // defence in depth: an answer for any other reservation is never shown
+      setAfterHours({ read: { status: "ready", data }, submit: submitNow() });
+      return "ok";
+    } catch (error) {
+      if (!current(at) || readingAfterHours !== controller || state.phase !== "ready" || isRequestCancelledError(error)) return "stale";
+      const status = error instanceof ApiHttpError ? error.status : 0;
+      if (status === 401 || status === 403) {
+        failRead(error); // access lost: nothing private stays on screen
+        return "failed";
+      }
+      if (status === 404) {
+        setAfterHours({ read: { status: "unavailable" }, submit: submitNow() });
+        return "unavailable";
+      }
+      setAfterHours({ read: { status: "error" }, submit: submitNow() });
+      return "error";
+    }
+  }
+
+  /** The POST's result is unknown: read the server and show what it holds, nothing more. The hold stays and nothing can be sent for the rest of this view; whatever the read shows, even none, is not credited to or held against this click. */
+  async function settleAfterHours(at: number): Promise<void> {
+    setAfterHours({ ...afterHours, submit: { status: "verifying" } });
+    const outcome = await loadAfterHours(at);
+    if (outcome === "stale" || outcome === "failed") return;
+    setAfterHours({ ...afterHours, submit: { status: "unverified" } });
+  }
+
+  /** After a 404 or 409 the form is shut, the refusal is shown and the state is read once: the form returns only if that read says it may. */
+  async function refreshAfterAfterHoursRefusal(at: number, messageKey: string): Promise<void> {
+    setAfterHours({ ...afterHours, submit: { status: "conflict", messageKey, checking: true } });
+    const outcome = await loadAfterHours(at);
+    if (outcome === "stale" || outcome === "failed") return;
+    setAfterHours({ ...afterHours, submit: outcome === "error" ? { status: "conflict", messageKey, checking: false } : { status: "error", messageKey } });
   }
 
   /**

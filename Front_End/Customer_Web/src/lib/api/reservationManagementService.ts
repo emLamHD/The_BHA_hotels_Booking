@@ -178,6 +178,107 @@ export async function cancelManagedReservation(reservationId: string, stillCurre
   if (response.status !== 204) throw new ManagementContractError();
 }
 
+export type AfterHoursStatus = "Pending" | "Approved" | "Declined";
+
+/** PR12H: the guest's own after-hours request as `GET /manage/arrival-requests/after-hours` states it. Only the published members are kept (no staff actor, note or payment data). */
+export interface AfterHoursRequest {
+  requestId: string;
+  status: AfterHoursStatus;
+  /** `yyyy-MM-dd` and `HH:mm`: the property's wall clock as stored at intake, with the zone of that moment. */
+  arrivalDate: string;
+  arrivalTime: string;
+  timeZoneId: string;
+  submittedAtUtc: string;
+  decidedAtUtc: string | null;
+  /** The no-show deadline that applied when a Manager approved it (a snapshot, never the booking's current deadline); null unless Approved. */
+  approvedNoShowDeadlineUtc: string | null;
+}
+
+export interface AfterHoursRequestState {
+  reservationId: string;
+  /** The server's display hint that a request may be offered; only a literal `true` counts. `POST` still judges the time. */
+  canStartAfterHoursRequest: boolean;
+  request: AfterHoursRequest | null;
+}
+
+const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+const isInstant = (value: unknown): value is string => typeof value === "string" && INSTANT.test(value) && !Number.isNaN(Date.parse(value));
+const STATUSES: readonly string[] = ["Pending", "Approved", "Declined"];
+
+function toAfterHoursRequest(data: unknown): AfterHoursRequest | null {
+  if (data === null) return null;
+  if (typeof data === "object" && data !== undefined) {
+    const r = data as Record<string, unknown>;
+    if (
+      typeof r.requestId === "string" && GUID_D.test(r.requestId) &&
+      typeof r.status === "string" && STATUSES.includes(r.status) &&
+      typeof r.arrivalDate === "string" && DATE.test(r.arrivalDate) &&
+      typeof r.arrivalTime === "string" && TIME.test(r.arrivalTime) &&
+      isText(r.timeZoneId) && isInstant(r.submittedAtUtc)
+    ) {
+      // The shape of each state: Pending carries no decision; Approved carries the decision time and the deadline of that moment; Declined the decision time and no deadline.
+      const decided = r.decidedAtUtc ?? null;
+      const deadline = r.approvedNoShowDeadlineUtc ?? null;
+      const shaped =
+        r.status === "Pending" ? decided === null && deadline === null
+        : r.status === "Approved" ? isInstant(decided) && isInstant(deadline)
+        : isInstant(decided) && deadline === null;
+      if (shaped) {
+        return {
+          requestId: r.requestId.toLowerCase(), status: r.status as AfterHoursStatus, arrivalDate: r.arrivalDate, arrivalTime: r.arrivalTime, timeZoneId: r.timeZoneId, submittedAtUtc: r.submittedAtUtc,
+          decidedAtUtc: decided as string | null, approvedNoShowDeadlineUtc: deadline as string | null,
+        };
+      }
+    }
+  }
+  throw new ManagementContractError();
+}
+
+/** Accepts only a body for exactly this reservation. A Pending request with the hint open is contradictory (the server would refuse a second one) and is not shown as a form. */
+export function toAfterHoursRequestState(data: unknown, reservationId: string): AfterHoursRequestState {
+  if (typeof data === "object" && data !== null) {
+    const r = data as Record<string, unknown>;
+    if (typeof r.reservationId === "string" && r.reservationId.toLowerCase() === reservationId && typeof r.canStartAfterHoursRequest === "boolean") {
+      const request = toAfterHoursRequest(r.request);
+      if (!(request?.status === "Pending" && r.canStartAfterHoursRequest)) return { reservationId, canStartAfterHoursRequest: r.canStartAfterHoursRequest, request };
+    }
+  }
+  throw new ManagementContractError();
+}
+
+export const afterHoursPath = (reservationId: string) => `${managePath(reservationId)}/arrival-requests/after-hours`;
+
+/** `GET /manage/arrival-requests/after-hours` (PR12G) with the cookies as they are: read-only, safe to repeat. */
+export async function readAfterHoursRequest(reservationId: string, options: { signal?: AbortSignal } = {}): Promise<AfterHoursRequestState> {
+  return toAfterHoursRequestState(await apiGet<unknown>(afterHoursPath(reservationId), { signal: options.signal }), reservationId);
+}
+
+/**
+ * `POST /manage/arrival-requests` (PR12C) with exactly `{ kind: "AfterHoursArrival", arrivalDate, arrivalTime }`, once (never replayed here), and only while `stillCurrent` (the initiating view) says so.
+ * The API answers 201 for a new request and 200 for the replay of the same Pending one; either must describe exactly the request that was sent, otherwise the outcome is unknown ({@link ManagementContractError})
+ * and the caller reads the state instead of assuming. The answer is not shown: the page shows what the GET returns.
+ */
+export async function requestAfterHoursArrival(reservationId: string, input: ArrivalInput, stillCurrent?: () => boolean): Promise<void> {
+  const response = await submitCsrfProtectedRequestOnce<unknown>(
+    `${managePath(reservationId)}/arrival-requests`,
+    "POST",
+    { kind: "AfterHoursArrival", arrivalDate: input.arrivalDate, arrivalTime: input.arrivalTime },
+    {},
+    stillCurrent
+  );
+  const body = response.data as Record<string, unknown> | undefined;
+  if (
+    (response.status !== 201 && response.status !== 200) ||
+    typeof body !== "object" || body === null ||
+    typeof body.requestId !== "string" || !GUID_D.test(body.requestId) ||
+    body.kind !== "AfterHoursArrival" || body.status !== "Pending" ||
+    body.arrivalDate !== input.arrivalDate || body.arrivalTime !== input.arrivalTime ||
+    !isText(body.propertyTimeZoneId) || !isInstant(body.submittedAtUtc)
+  ) {
+    throw new ManagementContractError();
+  }
+}
+
 /**
  * One exchange per link-open, even if the page is mounted again while the request is out: the second mount joins the first's request instead of
  * sending anything, and a read that starts meanwhile waits for it (a read before the cookie exists would answer 401 for a link that is about to work).

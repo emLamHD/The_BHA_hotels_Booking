@@ -35,6 +35,12 @@ const ID = "7b1f6c52-0a43-4d2e-9c1f-3d8a5e6b7c90";
 const MANAGE_PATH = `/api/v1/reservations/${ID}/manage`;
 const CANCEL = `${MANAGE_PATH}/cancel`;
 const CSRF = "/api/v1/auth/csrf";
+// PR12H: the page also reads GET /manage/arrival-requests/after-hours; these tests are about the cancel action, so that route is answered 404 (the arrival-request pilot is off) and its section stays hidden.
+const serveGet = async (path: string, body: unknown) => {
+  if (path === CSRF) return { token: "t", headerName: "X-CSRF-TOKEN" };
+  if (path.endsWith("/arrival-requests/after-hours")) throw new ApiHttpError(404, { title: "t", status: 404, code: "reservation.not-found" });
+  return body;
+};
 const DTO = {
   reservationId: ID, confirmationNumber: "BHA-1", status: "Confirmed", propertyId: "p", roomTypeId: "r", ratePlanId: "p", fullName: "Jane Doe", checkIn: "2026-12-01", checkOut: "2026-12-03",
   adults: 2, children: 0, rooms: 1, currencyCode: "VND", totalAmount: 3000000, confirmedAtUtc: "2026-11-25T02:00:00Z", cancelledAtUtc: null, cancellationReason: null, nights: [],
@@ -54,7 +60,7 @@ beforeEach(() => {
   resetCsrfStateForTests();
   session = { status: "anonymous", customer: null };
   served = { ...DTO };
-  apiGetMock.mockImplementation(async (path: string) => (path === CSRF ? { token: "t", headerName: "X-CSRF-TOKEN" } : served));
+  apiGetMock.mockImplementation(async (path: string) => serveGet(path, served));
   apiUnsafeRequestMock.mockImplementation(async () => { served = { ...DTO, status: "Cancelled", canSelfCancel: false }; return { status: 204, data: undefined }; });
   vi.stubGlobal("fetch", () => Promise.reject(new Error("offline")));
   dom = mountMiniDom({ location: { get hash() { return ""; }, pathname: `/reservations/${ID}/manage`, search: "" }, history: { state: null, replaceState: vi.fn() } });
@@ -178,7 +184,7 @@ describe("C1: what stays on the page while a refusal is verified (PR12B)", () =>
     let release!: (value: unknown) => void;
     let fail!: (error: unknown) => void;
     const gate = new Promise((resolve, reject) => { release = resolve; fail = reject; });
-    apiGetMock.mockImplementation(async (path: string) => (path === CSRF ? { token: "t", headerName: "X-CSRF-TOKEN" } : gate));
+    apiGetMock.mockImplementation(async (path: string) => serveGet(path, gate));
     return { release, fail };
   };
 
@@ -198,7 +204,7 @@ describe("C1: what stays on the page while a refusal is verified (PR12B)", () =>
 
     const readsBefore = reads();
     served = { ...DTO, canSelfCancel: false };
-    apiGetMock.mockImplementation(async (path: string) => (path === CSRF ? { token: "t", headerName: "X-CSRF-TOKEN" } : served));
+    apiGetMock.mockImplementation(async (path: string) => serveGet(path, served));
     click(pack["customer.manage.retry"]);
     await vi.waitFor(() => expect(dom.html()).toContain("BHA-1"));
     expect(reads()).toBe(readsBefore + 1);
@@ -220,7 +226,7 @@ describe("C1: what stays on the page while a refusal is verified (PR12B)", () =>
     expect(disabledInForm()).toBe(3); // the controller rejects an update here, so the form says so
     expect(dom.html()).toContain("BHA-1");
 
-    apiGetMock.mockImplementation(async (path: string) => (path === CSRF ? { token: "t", headerName: "X-CSRF-TOKEN" } : served));
+    apiGetMock.mockImplementation(async (path: string) => serveGet(path, served));
     click(pack["customer.manage.eta.checkAgain"]);
     await vi.waitFor(() => expect(disabledInForm()).toBe(0));
     expect(posts()).toBe(1);
