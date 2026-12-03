@@ -282,6 +282,30 @@ public sealed class ReservationManagementTests
             Time = arrivalTime;
             return Task.FromResult(ArrivalRequestResult.Of(ArrivalRequestOutcome.NotFound, "x"));
         }
+
+        public Task<AfterHoursRequestReadResult> GetAfterHoursRequestAsync(Guid reservationId, ReservationManagementCaller caller, CancellationToken cancellationToken)
+        {
+            Calls++;
+            Caller = caller;
+            return Task.FromResult(AfterHoursRequestReadResult.NotFound("x"));
+        }
+    }
+
+    [Fact]
+    public async Task Reading_the_after_hours_request_needs_a_credential_before_the_store_is_asked_and_a_store_answer_is_passed_on_unchanged()
+    {
+        var store = new RecordingManagementStore();
+        var guest = new ReservationManagement(new StubCustomer(false, null), store);
+        var secret = new CryptographicGuestAccessTokenGenerator().Generate();
+
+        Assert.Equal(ReservationManagementStatus.Unauthorized, (await guest.GetAfterHoursRequestAsync(ReservationId, null, CancellationToken.None)).Status);
+        Assert.Equal(ReservationManagementStatus.Unauthorized, (await guest.GetAfterHoursRequestAsync(ReservationId, "garbage", CancellationToken.None)).Status);
+        Assert.Equal(0, store.Calls);
+
+        // Like the intake, a guest's NotFound from the store is not turned into a 401: the store already told "no access" from "not eligible".
+        Assert.True(ReservationManagementSecrets.TryHashSession(secret, out var hash));
+        Assert.Equal(ReservationManagementStatus.NotFound, (await guest.GetAfterHoursRequestAsync(ReservationId, secret, CancellationToken.None)).Status);
+        Assert.Equal(hash, store.Caller!.SessionHash);
     }
 
     [Fact]

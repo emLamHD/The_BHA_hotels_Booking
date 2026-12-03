@@ -169,6 +169,20 @@ Every response, refusals included, is `Cache-Control: no-store` (the `/manage` m
 
 **Side effects, and one to know.** No check-in time, cancellation cut-off, ETA, price, folio, inventory, assignment, Calendar activity, hint or outbox row changes. An approval that lengthens the deadline *does* write the booking's row, so its `version` moves: a check-in, no-show or Staff cancellation that carries the version read before the approval gets a `409` and needs a re-read. A decline, or an approval that does not lengthen the deadline, does not touch the row. *Known limit:* the guest intake only reuses a `Pending` request, so a guest who resends the same request after it was decided creates a new `Pending` one; a Manager can decide it again (an approval of the same time lengthens nothing).
 
+## Guest read of an after-hours request (PR12G)
+
+`GET /api/v1/reservations/{reservationId}/manage/arrival-requests/after-hours`. Backend only, read-only: no schema, no write, no lock, no hint or e-mail, no Front_End. The gate is the intake's `Booking:ReservationManagement:ArrivalRequests:PropertyIds` (default empty = off; this change switches no pilot on). `Cache-Control: no-store` on 200, 401 and 404.
+
+**Who and in what order.** Same principal as the PR12C intake: a signed-in account reads only its own booking (a management cookie beside it grants nothing); a guest needs a live management session of this very reservation. Only the cookies are read: no link secret, booking token, query or body. Access is proven first, then the gate and an active Property, then anything about the booking is said. A guest who cannot prove access, or whose session has expired, gets the one generic 401 `reservation.manage-session-invalid` (a customer cookie that does not validate is 401 `auth.session-invalid`). An account that does not own the booking, a Hold-sourced reservation, a booking outside the pilot or at an inactive Property is 404 `reservation.not-found`. Direct pay-at-property only.
+
+**Answer.** `{ reservationId, canStartAfterHoursRequest, request }`. `request` is `null` when there is no AfterHoursArrival request (EarlyCheckIn is never returned). Otherwise it is the Pending one, else the latest decided one (`submittedAtUtc` descending, then `requestId` descending), cut to one row at PostgreSQL and scoped by Property and reservation. It carries only `requestId`, `status` (Pending, Approved, Declined), `arrivalDate`, `arrivalTime` (`HH:mm`), `timeZoneId` (the intake snapshot), `submittedAtUtc`, `decidedAtUtc`, `approvedNoShowDeadlineUtc`; no Staff actor, note or payment data.
+
+**The deadline is a snapshot.** `approvedNoShowDeadlineUtc` is the value stored at the decision (the deadline that applied then); it is `null` unless Approved. It is never the booking's current no-show deadline: if the booking was extended later, the two differ and this read does not follow the extension.
+
+**`canStartAfterHoursRequest`** is only a hint that a form may be offered: true when the booking is Confirmed, not checked in and has nothing Pending. `POST /manage/arrival-requests` still judges the actual time. A Pending request past its proposed time is still returned as Pending and still blocks a new one; there is no Expired state. A checked-in, cancelled or no-show booking still returns its stored request (the history) with the hint false.
+
+**Evidence.** `ReservationAfterHoursReadTests` (PostgreSQL 18.3): auth/status matrix and mixed credentials, gate off/inactive/expired session, none/Pending/Approved/Declined selection with the tie-break, snapshot different from an extended deadline, terminal bookings, SELECT-only with no transaction or lock (command spy) and an unchanged fingerprint of every table, OpenAPI contract and route registry.
+
 ## Admin_Web: "Yêu cầu giờ đến" on /arrivals (PR12F)
 
 Admin_Web only; no backend, schema, CI, deploy, proxy/CORS or shared-auth change, no new navigation, and no pilot is switched on (the gate stays `Booking:ReservationManagement:ArrivalRequests:PropertyIds`, default empty).

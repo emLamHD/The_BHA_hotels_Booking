@@ -664,6 +664,8 @@ public sealed class BookingPersistenceTests(PostgreSqlWebApplicationFactory fact
                 "/api/v1/reservations/{reservationId}/manage",
                 // BHA-CHECKOUT-001-PR12C: the guest's early-check-in / after-hours-arrival request: one POST, off by default (Booking:ReservationManagement:ArrivalRequests:PropertyIds).
                 "/api/v1/reservations/{reservationId}/manage/arrival-requests",
+                // BHA-CHECKOUT-001-PR12G: the guest's read-only GET of their own after-hours request, same gate and principal as the intake.
+                "/api/v1/reservations/{reservationId}/manage/arrival-requests/after-hours",
                 // BHA-CHECKOUT-001-PR12A: the guest's own cancellation: one POST, off by default (Booking:ReservationManagement:SelfCancel:PropertyIds).
                 "/api/v1/reservations/{reservationId}/manage/cancel",
                 "/api/v1/reservations/{reservationId}/manage/estimated-arrival",
@@ -674,6 +676,7 @@ public sealed class BookingPersistenceTests(PostgreSqlWebApplicationFactory fact
         Assert.Equal(new[] { "post" }, paths.GetProperty("/api/v1/reservations/{reservationId}/manage/exchange").EnumerateObject().Select(method => method.Name).ToArray());
         Assert.Equal(new[] { "post" }, paths.GetProperty("/api/v1/reservations/{reservationId}/manage/cancel").EnumerateObject().Select(method => method.Name).ToArray());
         Assert.Equal(new[] { "post" }, paths.GetProperty("/api/v1/reservations/{reservationId}/manage/arrival-requests").EnumerateObject().Select(method => method.Name).ToArray());
+        Assert.Equal(new[] { "get" }, paths.GetProperty("/api/v1/reservations/{reservationId}/manage/arrival-requests/after-hours").EnumerateObject().Select(method => method.Name).ToArray());
         Assert.Equal(new[] { "post" }, paths.GetProperty("/api/v1/reservations/{reservationId}/manage/estimated-arrival").EnumerateObject().Select(method => method.Name).ToArray());
         var directCreate = paths.GetProperty("/api/v1/reservations");
         Assert.Equal(new[] { "post" }, directCreate.EnumerateObject().Select(method => method.Name).ToArray());
