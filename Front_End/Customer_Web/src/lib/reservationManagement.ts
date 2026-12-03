@@ -277,8 +277,9 @@ export interface AfterHoursState {
 const AFTER_HOURS_IDLE: AfterHoursState = { read: { status: "idle" }, submit: { status: "idle" } };
 
 /**
- * A request of this view that is being sent (or whose answer is being read) keeps the arrival update and the cancellation shut, and the other way round: one writer at a time. Once the POST has ended with an
- * unknown result ("unverified") or a refusal that is only being checked again, it is NOT busy: only a second after-hours send stays shut (the hold), the other two follow their own guards.
+ * A request of this view that is being sent, or whose answer is being read (the verifying read, and the read after a 404/409 refusal), keeps the arrival update and the cancellation shut, and the other way
+ * round: one writer at a time. Once that read has ended and the POST's result is still unknown ("unverified"), or the refusal's read failed, it is NOT busy: only a second after-hours send stays shut (the hold),
+ * the other two follow their own guards.
  */
 export const afterHoursBusy = (afterHours: AfterHoursState): boolean =>
   afterHours.submit.status === "sending" || afterHours.submit.status === "verifying" || (afterHours.submit.status === "conflict" && afterHours.submit.checking);

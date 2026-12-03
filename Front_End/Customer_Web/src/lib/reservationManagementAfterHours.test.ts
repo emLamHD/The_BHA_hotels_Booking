@@ -435,6 +435,26 @@ describe("an unknown result (PR12H phase B)", () => {
     expect(t.requestAfterHours).toHaveBeenCalledTimes(1);
   });
 
+  it("a POST that is lost after a re-read moved the view's epoch ends as unverified, not stuck on sending, and the others work (C1)", async () => {
+    const t = await rig();
+    const post = deferred<void>();
+    t.requestAfterHours.mockReturnValueOnce(post.promise);
+    t.controller.submitAfterHours(INPUT);
+    t.controller.revalidate(); // same booking and identity: the epoch moves on while the POST is out
+    await tick();
+    expect(t.state().afterHours.submit).toEqual({ status: "sending" });
+    post.reject(new ApiNetworkError());
+    await vi.waitFor(() => expect(t.state().afterHours.submit).toEqual({ status: "unverified" }));
+    expect(afterHoursBusy(t.state().afterHours)).toBe(false);
+    t.controller.submitAfterHours(INPUT);
+    t.controller.submitArrival({ arrivalDate: "2026-12-01", arrivalTime: "20:00" });
+    await vi.waitFor(() => expect(t.state().save.status).toBe("saved"));
+    t.controller.submitCancel(ID);
+    await vi.waitFor(() => expect(t.cancel).toHaveBeenCalledTimes(1));
+    expect(t.requestAfterHours).toHaveBeenCalledTimes(1);
+    expect(t.update).toHaveBeenCalledTimes(1);
+  });
+
   // C1: a lost answer shuts only a second after-hours send. Once the POST has ended the arrival update and the cancellation follow their own guards, whatever a read then shows.
   for (const [name, serveAfter] of [
     ["a GET that shows Pending", async () => pending()],
