@@ -276,8 +276,12 @@ export interface AfterHoursState {
 }
 const AFTER_HOURS_IDLE: AfterHoursState = { read: { status: "idle" }, submit: { status: "idle" } };
 
-/** A request of this view that is out or unsettled keeps the arrival update and the cancellation shut (and the other way round): one writer at a time. */
-export const afterHoursBusy = (afterHours: AfterHoursState): boolean => !["idle", "error", "received"].includes(afterHours.submit.status);
+/**
+ * A request of this view that is being sent (or whose answer is being read) keeps the arrival update and the cancellation shut, and the other way round: one writer at a time. Once the POST has ended with an
+ * unknown result ("unverified") or a refusal that is only being checked again, it is NOT busy: only a second after-hours send stays shut (the hold), the other two follow their own guards.
+ */
+export const afterHoursBusy = (afterHours: AfterHoursState): boolean =>
+  afterHours.submit.status === "sending" || afterHours.submit.status === "verifying" || (afterHours.submit.status === "conflict" && afterHours.submit.checking);
 
 /** The one rule for showing the request form AND for accepting a send: a valid GET of this view said `canStartAfterHoursRequest === true`, the booking is Confirmed, and no other write of this view is unsettled. */
 export function afterHoursOffered(reservation: ManagedReservation | null, save: SaveState, cancel: CancelState, afterHours: AfterHoursState): boolean {
@@ -421,6 +425,8 @@ export function createReservationManagementController(deps: ReservationManagemen
   let afterHours: AfterHoursState = AFTER_HOURS_IDLE;
   let readingAfterHours: AbortController | null = null;
   const afterHoursHolds = new Map<string, object>();
+  /** Only while the after-hours POST itself is out (set with the hold, cleared the moment it settles, whatever the outcome): the shared write lock the arrival update and the cancellation respect. */
+  const afterHoursInFlight = new Map<string, object>();
   let linkNotice: { reservationId: string; failure: ManageFailure } | null = null;
   let epoch = 0;
   let link: LinkOffer = { kind: "none" };
@@ -838,7 +844,7 @@ export function createReservationManagementController(deps: ReservationManagemen
       if (!ctx || state.phase !== "ready" || !reservation || reservation.status === "Cancelled" || saveLock) return;
       const viewKey = keyOf(ctx);
       if (writeHolds.has(viewKey) || ["saving", "verifying", "unverified", "conflict"].includes(state.save.status)) return;
-      if (afterHoursHolds.has(viewKey) || afterHoursBusy(state.afterHours)) return;
+      if (afterHoursInFlight.has(viewKey) || afterHoursBusy(state.afterHours)) return;
       // PR12B: an arrival update and a cancellation of the same view exclude each other from the moment one is accepted until its result is settled enough to open the other again.
       if (cancelHolds.has(viewKey) || cancelBlocksArrival(state.cancel)) return;
       const invalid = validateArrival(input, reservation.checkIn);
@@ -905,7 +911,7 @@ export function createReservationManagementController(deps: ReservationManagemen
       const reservation = state.reservation;
       if (!deps.cancel || !ctx || state.phase !== "ready" || ctx.reservationId !== reservationId || reservation?.reservationId !== reservationId || !cancelOffered(reservation, state.save, state.cancel, state.afterHours)) return;
       const viewKey = keyOf(ctx);
-      if (cancelHolds.has(viewKey) || writeHolds.has(viewKey) || afterHoursHolds.has(viewKey) || saveLock) return;
+      if (cancelHolds.has(viewKey) || writeHolds.has(viewKey) || afterHoursInFlight.has(viewKey) || saveLock) return;
       const cancel = deps.cancel;
       const at = epoch;
       const mine = {};
@@ -960,6 +966,14 @@ export function createReservationManagementController(deps: ReservationManagemen
       const at = epoch;
       const mine = {};
       afterHoursHolds.set(viewKey, mine); // synchronous: a second click or Enter in the same tick finds it and sends nothing
+      afterHoursInFlight.set(viewKey, mine);
+      const landed = () => {
+        if (afterHoursInFlight.get(viewKey) === mine) afterHoursInFlight.delete(viewKey);
+      };
+      // The POST ended after the view's epoch moved on (a re-read of the same booking and identity): nobody else will leave "sending", so one fresh read of this same view settles the marker.
+      const sameViewAfterLanding = () => {
+        if (context && keyOf(context) === viewKey && state.phase === "ready" && afterHours.submit.status === "sending") void loadAfterHours(epoch);
+      };
       // Only a definite answer of THIS request frees the hold, and it does so even when its view is gone: nothing is then shown from the answer, and no other view is touched.
       const release = () => {
         if (afterHoursHolds.get(viewKey) === mine) afterHoursHolds.delete(viewKey);
@@ -969,11 +983,12 @@ export function createReservationManagementController(deps: ReservationManagemen
         try {
           await post(ctx.reservationId, { arrivalDate: input.arrivalDate, arrivalTime: input.arrivalTime }, () => current(at));
         } catch (error) {
+          landed(); // the POST is no longer out, whatever came back; only the hold says whether it may be sent again
           // Definite: a refusal, or a request that never left (no token, or the view was gone before the hand-over). Anything else (network, timeout, 5xx, an unusable 2xx) is unknown and keeps the hold.
           const neverSent = error instanceof CsrfTokenUnavailableError || error instanceof RequestSupersededError;
           const status = error instanceof ApiHttpError ? error.status : 0;
           if ([400, 401, 403, 404, 409, 429].includes(status) || neverSent) release();
-          if (!current(at)) return;
+          if (!current(at)) return sameViewAfterLanding();
           if (status === 404 || status === 409) {
             const code = error instanceof ApiHttpError ? error.problem.code : undefined;
             return refreshAfterAfterHoursRefusal(at, status === 409 && code ? `shared.apiError.${code}` : MANAGE.afterHoursConflict); // a 404 stays generic: it must not say why the gate refused
@@ -990,8 +1005,9 @@ export function createReservationManagementController(deps: ReservationManagemen
           }
           return settleAfterHours(at); // unknown: read, never send again
         }
+        landed();
         release();
-        if (!current(at)) return;
+        if (!current(at)) return sameViewAfterLanding();
         setAfterHours({ ...afterHours, submit: { status: "verifying" } });
         const outcome = await loadAfterHours(at);
         if (outcome === "stale" || outcome === "failed") return;
@@ -1078,7 +1094,7 @@ export function createReservationManagementController(deps: ReservationManagemen
 
   /**
    * The after-hours GET of the current view. "ok": a valid answer is shown. "unavailable": 404, the section is hidden. "error": the read failed or was unusable. "failed": access was lost (the page's own failure).
-   * "stale": the view changed or a newer read replaced this one, nothing was touched. A GET that began while a request of this view was unsettled (or finds one) shuts the form: it may predate that POST's effect.
+   * "stale": the view changed or a newer read replaced this one, nothing was touched. A request of this view that is out shows "sending"; one that is unsettled (or found so) shuts the form: the answer may predate that POST's effect.
    */
   async function loadAfterHours(at: number): Promise<"ok" | "unavailable" | "error" | "failed" | "stale"> {
     const ctx = context;
@@ -1091,7 +1107,8 @@ export function createReservationManagementController(deps: ReservationManagemen
     const underHold = afterHoursHolds.has(viewKey);
     setAfterHours({ ...afterHours, read: { status: "loading" } });
     // A request of this view that is unsettled keeps the form shut ("unverified"); with none, an unsettled marker has nothing left to stand for.
-    const submitNow = (): AfterHoursSubmit => (underHold || afterHoursHolds.has(viewKey) ? { status: "unverified" } : afterHours.submit.status === "unverified" ? { status: "idle" } : afterHours.submit);
+    const submitNow = (): AfterHoursSubmit =>
+      afterHoursInFlight.has(viewKey) ? { status: "sending" } : underHold || afterHoursHolds.has(viewKey) ? { status: "unverified" } : afterHours.submit.status === "unverified" || afterHours.submit.status === "sending" ? { status: "idle" } : afterHours.submit;
     try {
       const data = await readAfterHours(ctx.reservationId, controller.signal);
       if (!current(at) || readingAfterHours !== controller || state.phase !== "ready") return "stale";

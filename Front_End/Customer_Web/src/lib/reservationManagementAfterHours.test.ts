@@ -352,7 +352,7 @@ describe("an unknown result (PR12H phase B)", () => {
       t.controller.submitAfterHours(INPUT);
       await vi.waitFor(() => expect(t.state().afterHours.submit, name).toEqual({ status: "unverified" }));
       expect(t.offered()).toBe(false);
-      expect(afterHoursBusy(t.state().afterHours)).toBe(true);
+      expect(afterHoursBusy(t.state().afterHours)).toBe(false); // the POST has ended: only a second after-hours send is shut (C1)
       t.serve(async () => none(true)); // the GET shows nothing and the hint open: it proves nothing about the lost POST
       t.controller.checkAfterHours();
       await vi.waitFor(() => expect(t.data()?.canStartAfterHoursRequest).toBe(true));
@@ -410,20 +410,66 @@ describe("an unknown result (PR12H phase B)", () => {
     expect(t.offered()).toBe(false);
   });
 
-  it("while it is out or unsettled the arrival update and the cancellation wait, and the other way round", async () => {
+  it("while the POST is out the arrival update and the cancellation wait, in the controller and in the shared UI rule", async () => {
     const t = await rig();
-    t.requestAfterHours.mockRejectedValueOnce(new ApiNetworkError());
+    const post = deferred<void>();
+    t.requestAfterHours.mockReturnValueOnce(post.promise);
     t.controller.submitAfterHours(INPUT);
-    await vi.waitFor(() => expect(t.state().afterHours.submit).toEqual({ status: "unverified" }));
+    expect(t.state().afterHours.submit).toEqual({ status: "sending" });
     t.controller.submitArrival({ arrivalDate: "2026-12-01", arrivalTime: "20:00" });
     t.controller.submitCancel(ID);
     await tick();
     expect(t.update).not.toHaveBeenCalled();
     expect(t.cancel).not.toHaveBeenCalled();
     const s = t.state();
+    expect(afterHoursBusy(s.afterHours)).toBe(true);
     expect(cancelOffered(s.reservation, s.save, s.cancel, s.afterHours)).toBe(false);
     expect(cancelOffered(s.reservation, s.save, s.cancel)).toBe(true); // it is the after-hours state that shuts it
+    t.controller.revalidate(); // a re-read while the POST is out does not turn "sending" into "settled"
+    await tick();
+    t.controller.submitArrival({ arrivalDate: "2026-12-01", arrivalTime: "20:00" });
+    expect(t.update).not.toHaveBeenCalled();
+    post.resolve();
+    // The POST ended after the re-read moved the view's epoch: the marker must not stay on "sending" with nothing out.
+    await vi.waitFor(() => expect(afterHoursBusy(t.state().afterHours)).toBe(false));
+    expect(t.requestAfterHours).toHaveBeenCalledTimes(1);
   });
+
+  // C1: a lost answer shuts only a second after-hours send. Once the POST has ended the arrival update and the cancellation follow their own guards, whatever a read then shows.
+  for (const [name, serveAfter] of [
+    ["a GET that shows Pending", async () => pending()],
+    ["a GET that answers 404 (gate off or access changed)", async () => { throw problem(404, "reservation.not-found"); }],
+    ["a GET that shows none", async () => none(true)],
+  ] as const) {
+    it(`after a lost answer and ${name}: no POST is repeated, and the arrival update and the cancellation still work`, async () => {
+      const t = await rig();
+      t.requestAfterHours.mockRejectedValueOnce(new ApiNetworkError());
+      t.serve(serveAfter);
+      t.controller.submitAfterHours(INPUT);
+      await vi.waitFor(() => expect(t.state().afterHours.submit).toEqual({ status: "unverified" }));
+      expect(afterHoursBusy(t.state().afterHours)).toBe(false);
+      expect(t.offered()).toBe(false); // the resend stays shut
+      t.controller.submitAfterHours(INPUT);
+      await tick();
+      expect(t.requestAfterHours).toHaveBeenCalledTimes(1);
+
+      t.controller.submitArrival({ arrivalDate: "2026-12-01", arrivalTime: "20:00" });
+      await vi.waitFor(() => expect(t.state().save.status).toBe("saved"));
+      expect(t.update).toHaveBeenCalledTimes(1);
+      expect(t.state().afterHours.submit.status).not.toBe("sending");
+      expect(t.offered()).toBe(false); // an arrival update does not reopen the resend
+
+      const s = t.state();
+      expect(cancelOffered(s.reservation, s.save, s.cancel, s.afterHours)).toBe(true);
+      t.serveBooking(async () => ({ ...RES, status: "Cancelled", canSelfCancel: false }));
+      t.controller.submitCancel(ID);
+      await vi.waitFor(() => expect(t.state().cancel.status).toBe("done"));
+      expect(t.cancel).toHaveBeenCalledTimes(1);
+      t.controller.checkAfterHours();
+      await tick();
+      expect(t.requestAfterHours).toHaveBeenCalledTimes(1); // still the one and only POST
+    });
+  }
 
   it("an arrival update in flight keeps the request from being sent, and a cancellation does too", async () => {
     const saving = await rig();
@@ -493,7 +539,7 @@ describe("the view changes around a send (PR12H phase B)", () => {
     expect(t.requestAfterHours).toHaveBeenCalledTimes(1);
   });
 
-  it("an unsettled request of a view that was replaced keeps that view closed when it returns", async () => {
+  it("a POST of a view that was replaced and never answered keeps that view shut when it returns", async () => {
     const t = await rig();
     t.requestAfterHours.mockImplementationOnce(() => new Promise<void>(() => {})); // never answers: the result stays unknown
     t.controller.submitAfterHours(INPUT);
@@ -501,11 +547,15 @@ describe("the view changes around a send (PR12H phase B)", () => {
     await vi.waitFor(() => expect(t.state().afterHours.read.status).toBe("ready"));
     t.controller.bind(GUEST);
     await vi.waitFor(() => expect(t.state().afterHours.read.status).toBe("ready"));
-    expect(t.state().afterHours.submit).toEqual({ status: "unverified" });
+    expect(t.state().afterHours.submit).toEqual({ status: "sending" }); // the POST of that view never answered: it is still out, and it shuts the others of that view
     expect(t.offered()).toBe(false);
     t.controller.submitAfterHours(INPUT);
+    t.controller.submitArrival({ arrivalDate: "2026-12-01", arrivalTime: "20:00" });
+    t.controller.submitCancel(ID);
     await tick();
     expect(t.requestAfterHours).toHaveBeenCalledTimes(1);
+    expect(t.update).not.toHaveBeenCalled();
+    expect(t.cancel).not.toHaveBeenCalled();
   });
 
   it("dispose drops what is on its way and nothing is requested afterwards", async () => {
