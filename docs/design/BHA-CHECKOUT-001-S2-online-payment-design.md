@@ -1,0 +1,376 @@
+# BHA-CHECKOUT-001-S2 — Thiết kế checkout thanh toán online (toàn phần hoặc cọc 30%)
+
+- **Trạng thái:** Proposed (chờ Owner chốt các quyết định ở §2; chưa phải ADR, chưa kích hoạt PR14).
+- **Ngày:** 2026-12-04.
+- **Work item:** `BHA-CHECKOUT-001-S2-ONLINE-PAYMENT-DESIGN` (docs-only). Baseline `f3f4bbb8deeef2faf15adc84e22893d044e93507` (`origin/develop`, #199 đã merge, CI push 47343850679 success 7/7).
+- **Phạm vi:** thêm nhánh thanh toán online cho đặt phòng trực tiếp ở thí điểm The BHA Riverside, VND. **PayAtProperty được giữ nguyên.** Không có runtime, schema, SDK, credential, tài khoản merchant hay giao dịch thật nào được tạo trong lát này.
+- **Không làm ở đây:** rollout Riverside, merchant onboarding, lỗi timeout advisory lock thấy ở CI của #199, mọi thay đổi runtime (các bước riêng). Pilot vẫn tắt.
+
+## 0. Tóm tắt
+
+1. **Hệ thống hiện có đã gần đủ để nhận tiền online, trừ hai thứ:** (a) không có đối tượng "lần thanh toán" nối khách – cổng – đặt phòng, và (b) không có chỗ giữ tồn trong lúc khách trả tiền mà vẫn tạo ra đơn `Direct`. Sổ `FolioEntries` đã có `Payment`, `Refund`, `GatewayFee` và actor `Gateway`, hàm số dư `ReservationBalance.From`, đường thu tiền mặt phần còn lại của Manager (PR13B/D) `[CODE]`.
+2. **Phát hiện chặn thiết kế:** thu tiền mặt, đọc số dư, link quản lý của khách, yêu cầu giờ đến, check-in, no-show, hủy bởi Staff, email xác nhận và nhắc no-show đều **chỉ chạy với `Source=Direct` và `SourceHoldId` NULL** (§1.2). Vì vậy đơn online phải là đơn `Direct`; không thể xác nhận bằng luồng Hold hiện có (đơn nguồn Hold sẽ mất toàn bộ các khả năng đó).
+3. **Đề xuất cốt lõi (§4):** một bảng `PaymentAttempts` làm gốc; tồn được giữ bằng **một `InventoryHold` Active tạo phía server** (đã được bộ đếm tồn dùng chung đếm, tự hết hạn theo thời gian, không cần job nhả tồn); khi cổng xác nhận **từ server của cổng** rằng đã thu đủ, **một transaction** hủy hold đó, dựng `Reservation.CreateDirect` từ snapshot giá đã chốt, ghi `RoomCharge` + `Payment` (actor `Gateway`) + sự kiện email + sự kiện lịch, theo đúng thứ tự khóa hiện có. Redirect của trình duyệt chỉ báo cho UI.
+4. **Số tiền do server quyết định:** `Full` = tổng đơn; `Deposit30` = 30% tổng đơn (cơ sở và làm tròn: quyết định OPEN D1–D3). Khách không nhập số tiền; client chỉ phản hồi lại số đã thấy để xác nhận (§4.3).
+5. **Chia PR14–PR18 (đề xuất, tên/phạm vi gốc chưa xác minh — §5):** nền schema + miền, API tạo lần thanh toán với cổng giả, xử lý xác nhận/hết hạn/đối soát, adapter nhà cung cấp thật + UI, hoàn tiền + tương tác hủy/no-show + báo cáo.
+6. **Quyết định Owner còn OPEN:** 12 mục (§2.2). Mục nào cũng có đề xuất, đánh đổi và PR bị chặn. Không PR nào được viết dựa trên giả định.
+
+### Quy ước nhãn
+
+| Nhãn | Nghĩa |
+|---|---|
+| `[CODE]` | Đọc trực tiếp từ mã tại baseline, có `path:line`. Chưa chạy test mới trong lát này. |
+| `[DOC]` | Từ tài liệu trong repo (runbook, ADR, báo cáo), có đường dẫn. |
+| `[EVIDENCE #199]` | Quan sát trực tiếp trong diễn tập cô lập #199 (`docs/reports/BHA-CHECKOUT-001-riverside-pilot-rehearsal.md`). |
+| `[EXT]` | Trang tài liệu chính thức của nhà cung cấp, đã đọc trong phiên này (URL + nội dung). |
+| `[OWNER DECIDED]` | Owner đã chốt (nguồn: Master Execution Prompt của lát này). |
+| `[PROPOSED]` | Đề xuất của thiết kế, chờ Owner. |
+| `[OPEN]` | Chưa quyết, cần Owner. |
+| `[UNVERIFIED]` | Chưa kiểm chứng được trong phiên này. |
+| `[NOT RUN]` | Chưa chạy; ghi rõ cần gì để chạy. |
+
+## 1. Baseline: hệ thống hiện có (CURRENT CODE)
+
+### 1.1 Những gì đã có và dùng lại được
+
+| Thành phần | Thực trạng | Dẫn chứng |
+|---|---|---|
+| Đặt phòng trực tiếp trả tại quầy | `POST /api/v1/reservations`: một transaction, khóa idempotency → replay → công tắc → khóa RoomType + khóa tồn từng đêm → bộ định giá chung → so giá kỳ vọng → `Reservation.CreateDirect` → `RoomCharge charge:initial` → outbox `ReservationConfirmed` → sự kiện lịch. Không có `Payment`. | `Back_End/src/TheBha.Infrastructure/Persistence/DirectReservationCreationStore.cs:37-170`; `[DOC]` `docs/runbooks/BHA-CHECKOUT-001-direct-booking-api.md` mục "One transaction, one lock order" |
+| Sổ tiền append-only | `FolioEntryKind`: `RoomCharge`, `RoomChargeReversal`, `Payment`, `Refund`, `GatewayFee`. `FolioActorKind`: `System`, `Staff`, `Public`, **`Gateway`**. Khóa chống ghi trùng `PostingKey` unique theo reservation. Hoàn tiền ≤ khoản đã thu, bút toán đảo ≤ phí phòng. | `TheBha.Domain/Bookings/FolioEntry.cs:6-31`, `:92-100`; `FolioPostingStore.cs:58-93` |
+| Một writer duy nhất cho sổ | `IFolioPosting.PostAsync` chạy trên transaction của người gọi (READ COMMITTED), khóa advisory `ForReservationFolio` là **lá** (lấy sau mọi khóa booking). | `TheBha.Application/Bookings/FolioPosting.cs:51-70`; `FolioPostingStore.cs:23-27`, `:41` |
+| Số dư | `R = ΣRoomCharge − ΣReversal`, `C = ΣPayment − ΣRefund`, `B = R − C` (âm = thu dư, Admin hiển thị "Thu vượt"), `F = ΣGatewayFee` **tách riêng, không vào B**; đơn chưa có `RoomCharge` là `NotRecorded`. | `TheBha.Domain/Bookings/ReservationBalance.cs:14-63`; `[DOC]` `docs/runbooks/BHA-CHECKOUT-001-reservation-management.md` (PR13C) |
+| Thu phần còn lại tại quầy | Manager ghi `Payment` tiền mặt, `PostingKey = staff:cash:{key}`, khóa `ForReservationTransition` rồi `ForReservationFolio`, chặn khi đơn không `Confirmed`, đã no-show, hoặc số tiền > số dư. | `StaffCashPaymentStore.cs:30-84` |
+| Nguồn tồn dùng chung | Tồn trừ: hold `Active` chưa hết hạn + mọi `ReservationUnit` `Committed` (không phụ thuộc hold). Hold hết hạn **thụ động** theo `ExpiresAtUtc`, không cần job. | `TheBha.Infrastructure/Persistence/PhysicalCapacityDataLoader.cs:91-113`, `:126-147` |
+| Hold | `InventoryHold.Lifetime = 15 phút` (hằng static); `Confirm` dựng đơn nguồn Hold từ **snapshot giá của hold**; `Cancel` hợp lệ cả khi đã quá hạn. Trạng thái: `Active`, `Confirmed`, `Cancelled` (không có `Expired`). | `TheBha.Domain/Bookings/InventoryHold.cs:15`, `:70`, `:157-213`, `:220-236`; `BookingHoldStatus.cs:3-8` |
+| Thứ tự khóa cố định | Lớp 1 khóa idempotency/aggregate → 2 `ReservationUnit` → 3 RoomType scope → 4 tồn từng đêm → 5 khóa folio (lá). Mọi khóa là `pg_advisory_xact_lock`. | `AdvisoryLockCoordinator.cs:117-130`; `BookingAdvisoryLockKeys` trong `BookingHoldCreationStore.cs:300-372` |
+| Khuyến mãi | Snapshot theo hold (`BookingPromotionApplication`, `HoldId` và `ReservationId` đều nullable) và theo đơn Direct (`AppliedPromotionSnapshot`). Giá cuối đã làm tròn về đồng. | `BookingPromotionApplication.cs:52-63`; `DirectReservationCreationStore.cs:107-135` |
+| Email và lịch | Một `ReservationConfirmed` outbox event/đơn với `EventId` xác định (chống trùng); một sự kiện lịch/unit. Email chỉ nhận `reservationId`, tự đọc số tiền từ DB. | `[DOC]` direct-booking-api (mục Events); `BookingConfirmationEmail.cs:45`, `:81` |
+| Customer_Web | Hộp thoại chọn cách thanh toán đã có nút **"Thanh toán hoặc đặt cọc" hiển thị nhưng `aria-disabled`**; biên nhận `/paydone` hiển thị tổng, đã thu, còn phải thu. | `[DOC]` `docs/runbooks/BHA-CHECKOUT-001-customer-pay-at-property.md` ("What the guest sees") |
+| Rate limit | `POST /api/v1/reservations`: 10 request/60 giây/địa chỉ kết nối; request bị từ chối cũng tính vào cửa sổ; 429 không ghi gì. | `[EVIDENCE #199]` D6; `[DOC]` direct-booking-api |
+| Hold vẫn confirm được khi tắt nhận đơn mới | Với `Booking:AcceptingNewReservations=false`: Hold mới và Direct mới 503; Hold đã `Active` vẫn confirm `201`, replay `200`. | `[EVIDENCE #199]` S4 |
+
+### 1.2 Điều chặn: các consumer chỉ chạy với đơn `Direct` `[CODE]`
+
+Mọi nơi sau lọc `Source == Direct` và `SourceHoldId == null`. Một đơn online dựng bằng `InventoryHold.Confirm` (nguồn Hold) sẽ **không** được thu tiền mặt, không đọc số dư, không có link quản lý, không check-in/no-show/hủy bởi Staff, không email xác nhận.
+
+| Chức năng | File:dòng |
+|---|---|
+| Check-in | `ReservationCheckInStore.cs:47` |
+| No-show | `ReservationNoShowStore.cs:48` |
+| Hủy bởi Staff | `ReservationStaffCancellationStore.cs:49` |
+| Hủy bởi khách | `ReservationCancellationStore.cs:53` |
+| Thu tiền mặt | `StaffCashPaymentStore.cs:24`, `:40` |
+| Đọc số dư (Staff) | `StaffFolioBalanceQuery.cs:25` |
+| Link quản lý và yêu cầu giờ đến của khách | `ReservationManagementStores.cs:37`, `:493`, `:507` |
+| Hàng đợi/quyết định yêu cầu giờ đến (Staff) | `StaffArrivalRequestQuery.cs:28`; `StaffArrivalRequestDecisionStore.cs:37` |
+| Email xác nhận | `Notifications/BookingConfirmationEmail.cs:49` (từ chối nếu không phải Direct) |
+| Nhắc no-show | `Notifications/NoShowReminderScan.cs:137` |
+
+**Hệ quả thiết kế:** đơn online phải được tạo là `Direct`. Không thêm giá trị `Source` mới (sẽ phá toàn bộ danh sách trên và `CK_Reservations_Source`). Quan hệ "đơn này đến từ lần thanh toán nào" nằm ở bảng `PaymentAttempts`, không nằm trên `Reservation`.
+
+### 1.3 Các điều hiện KHÔNG có `[CODE]`
+
+- Không có bảng/entity cho lần thanh toán, giao dịch cổng, sự kiện cổng; không có port cổng thanh toán; không có SDK/package cổng trong `Back_End` (`grep -i` các tên `PaymentAttempt|IPaymentGateway|PaymentTransaction|Stripe|PayOS|VnPay` trong `Back_End/src` không có kết quả; `TheBhaDbContext` không có `DbSet` nào về payment/gateway).
+- Hủy đơn (khách, Staff) và no-show **không chạm sổ**: không đảo phí phòng, không hoàn tiền. `[EVIDENCE #199]` C5, N1: số `RoomCharge` giữ nguyên sau hủy/no-show. Với đơn đã thu tiền online, đây là khoảng trống chính sách (D8).
+- Chưa có chính sách phí cổng, phụ phí, hoàn tiền, hay cọc ở bất kỳ tầng nào.
+- Roadmap checkout gốc (nơi đặt tên PR14–PR18 chính thức): **không có trong repo**. Tìm `PR14`…`PR18` trong `docs/` chỉ trả các worklog của PR đã làm và dự án khác (newsletter badge). `[UNVERIFIED]`: tên/phạm vi chính thức của PR14–PR18; các lát ở §5 là **đề xuất**.
+
+### 1.4 Giới hạn của bằng chứng từ diễn tập #199
+
+Diễn tập chỉ chạy PayAtProperty trên stack cô lập, dữ liệu tổng hợp, mail sink thay provider. **Không có cổng thanh toán, không có tiền online, không có thẻ/QR** được thử. Các ca X1–X13 của #199 là NOT RUN (đặc biệt: rate limit sau proxy thật, provider/hộp thư thật, mất tab khi ghi tiền mặt, tắt riêng từng cổng). Thiết kế dưới đây vì vậy dựa trên mã và runbook; mọi hành vi mới là `[PROPOSED]` và phải chứng minh ở PR tương ứng (§7).
+
+## 2. Nhật ký quyết định
+
+### 2.1 Đã quyết `[OWNER DECIDED]` (nguồn: Master Execution Prompt `BHA-CHECKOUT-001-S2-ONLINE-PAYMENT-DESIGN`)
+
+| # | Quyết định |
+|---|---|
+| O1 | Giữ PayAtProperty. Nhánh online là lựa chọn thêm. |
+| O2 | Nhánh online hỗ trợ **trả toàn phần** hoặc **cọc cố định 30%**. |
+| O3 | **Server quyết định số tiền**; khách không nhập số tiền. |
+| O4 | Pilot vẫn tắt; rollout Riverside, merchant onboarding và sửa lỗi advisory lock của #199 thuộc các bước riêng. |
+
+Ví dụ trong S1 §2.6 (30%, VietQR, thẻ, thời hạn) chỉ là định hướng `[DOC]`, không được tính là quyết định của Owner; O2 hiện nay mới là quyết định.
+
+### 2.2 Còn mở `[OPEN]` — đề xuất, đánh đổi, người chốt, PR bị chặn
+
+Người chốt: **Owner** (business scope và technical recommendation cấp dự án, `docs/governance/RULES.md` §2.1). "Chặn" nghĩa là PR đó không được bắt đầu/nghiệm thu khi quyết định chưa chốt.
+
+| ID | Vấn đề | Phương án | Đề xuất và lý do | Đánh đổi chính | Chặn |
+|---|---|---|---|---|---|
+| D1 | Cơ sở tính 30% | (a) toàn đơn sau khuyến mãi; (b) chỉ tiền đêm đầu; (c) lai (đêm đầu, tối thiểu X) | **(a)**: một công thức, dễ giải thích, khớp `Reservation.TotalAmount` và `RoomCharge`; nhiều đêm không làm cọc "quá nhỏ" | (b) rủi ro hủy thấp hơn nhưng cọc nhỏ với kỳ nghỉ dài và cần thêm khái niệm "đêm đầu" khi nhiều room; (a) khóa nhiều tiền của khách hơn | PR14, PR15 |
+| D2 | Khuyến mãi và giá đổi giữa lúc bắt đầu và lúc thu tiền | (a) giữ nguyên snapshot lúc tạo attempt; (b) tính lại và báo giá đổi | **(a)**: khách đã thấy và trả đúng số đó; nhất quán với Hold (xác nhận dùng snapshot hold) | (a) nhà hàng có thể bán giá cũ tối đa một cửa sổ TTL | PR14, PR15 |
+| D3 | Làm tròn VND | (i) làm tròn lên đồng, tối đa bằng tổng; (ii) lên bội 1.000đ; (iii) half-up đồng | **(i)**: sai lệch nhỏ nhất so với "30%", số nguyên đồng (sổ chỉ nhận đồng nguyên, `FolioEntry` từ chối số lẻ) | (ii) số đẹp hơn cho khách nhưng cọc > 30%; mọi phương án phải cố định trong test | PR14 |
+| D4 | TTL và giữ tồn | 15 / 30 phút; cố định hay theo kênh | **15 phút** (= `InventoryHold.Lifetime`, không đổi domain) cho lần đầu; chỉ làm cấu hình được khi Owner muốn khác | giữ tồn lâu = khách khác không đặt được phòng cuối (cần giới hạn số attempt đang mở theo địa chỉ/email); TTL ngắn = QR/3DS chậm có thể hết hạn | PR14 (nếu cần tham số hóa hold), PR15 |
+| D5 | Tiền đến muộn (sau TTL) | (a) tự chốt nếu còn tồn, không thì hoàn; (b) luôn hoàn; (c) Staff quyết từng ca | **(a)** + hàng đợi `NeedsReview`; khách đã trả, chỉ hoàn khi buộc phải | (a) cần kiểm tồn lại dưới khóa; có thể bán chồng nếu sai; (b) đơn giản nhưng mất đơn đã thu | PR16 |
+| D6 | Kênh thanh toán | QR chuyển khoản, thẻ, cả hai, tùy nhà cung cấp | Để **trang thanh toán hosted** của nhà cung cấp hiển thị kênh; Customer_Web không tự chọn kênh ở bản đầu | phụ thuộc kênh nhà cung cấp bật cho merchant (`[UNVERIFIED]`); tỷ lệ chuyển đổi chưa đo | PR17 |
+| D7 | Phí/phụ phí cổng | (a) cơ sở chịu (không phụ phí); (b) cộng phụ phí cho khách | **(a)** bản đầu: không cần loại bút toán phụ phí mới; ghi `GatewayFee` chỉ để đối soát | (b) cần loại bút toán mới trong sổ, văn bản hiển thị và rà soát pháp lý (`[UNVERIFIED]`) | PR18 (ghi phí), UI ở PR17 nếu chọn (b) |
+| D8 | Điều kiện hoàn tiền | ai hoàn (Manager/Owner), khi nào (hủy trước hạn, no-show), toàn phần/một phần, kênh hoàn (tự động qua cổng hay chuyển khoản thủ công) | Bản đầu: **chỉ Manager khởi tạo**; hủy trước hạn hủy (đã có `CancellationCutoffUtc`) hoàn cọc; no-show theo chính sách cơ sở; hoàn không tự động | quyết định thương mại thuần; kênh hoàn phụ thuộc nhà cung cấp (xem §3: tài liệu payOS không thấy API hoàn tiền) | PR16 (đơn đã thu bị hủy), PR18 |
+| D9 | Nhà cung cấp và hợp đồng merchant | chưa chọn | Không mặc định. PR14–PR16 dùng cổng giả sau một port; adapter thật chỉ viết khi có quyết định | cổng giả không chứng minh hành vi thật (§7) | PR17 (adapter, sandbox/contract test) |
+| D10 | Quyền truy cập attempt của khách vãng lai | token do client sinh như Direct; hay token do server cấp | **Như Direct**: token client sinh, chỉ lưu hash; sau khi chốt, link quản lý gửi qua email (PR06/07) | không có "quên mật khẩu" nếu mất cả key và token trước khi chốt; sau khi chốt có email | PR15 |
+| D11 | Cách giữ tồn trong lúc chờ tiền | H1 hold Active phía server; H2 đơn `PendingPayment`; H3 trả trước rồi mới tạo đơn; H4 bảng giữ tồn riêng | **H1** (§4.1) | H1 cần hủy-hold-rồi-dựng-đơn trong một transaction; H2 cần job nhả tồn và đổi mọi consumer | PR14 |
+| D12 | Đơn đã thu online: hủy bởi khách và no-show | (a) khách không tự hủy được đơn đã thu cho tới khi có hoàn tiền (chỉ Manager); (b) tự hủy kèm yêu cầu hoàn | **(a)** cho bản đầu; (b) khi D8 và PR18 xong | (a) thay đổi hành vi hiện nay của self-cancel với đơn có `Payment`; thêm một trạng thái "liên hệ cơ sở" | PR16/PR18 |
+
+Chưa liệt kê (ngoài lát này, chờ riêng): hóa đơn/VAT, thuế, lưu giữ dữ liệu theo quy định, điều khoản người tiêu dùng cho cọc `[UNVERIFIED]`.
+
+## 3. Khả năng cần có ở cổng thanh toán và đối chiếu tài liệu chính thức
+
+### 3.1 Danh sách khả năng bắt buộc `[PROPOSED]`
+
+| # | Khả năng | Vì sao cần | Dùng ở |
+|---|---|---|---|
+| C1 | Trang thanh toán hosted (redirect) | Không để dữ liệu thẻ đi qua máy chủ BHA | PR15, PR17 |
+| C2 | QR chuyển khoản và/hoặc thẻ | D6 | PR17 |
+| C3 | Mã tham chiếu do merchant cấp (duy nhất) và mã giao dịch do cổng trả | khóa `(Provider, ProviderTransactionId)`, ghép attempt | PR14, PR16 |
+| C4 | Thông báo server-to-server có xác thực (chữ ký) | kích hoạt xử lý | PR16 |
+| C5 | Truy vấn trạng thái giao dịch từ server | không tin riêng thông báo; hồi phục mất thông báo | PR16 |
+| C6 | Hoàn tiền (API hoặc quy trình thủ công), toàn phần/một phần | D8 | PR18 |
+| C7 | Sandbox/test | contract test không dùng tiền thật | PR17 |
+| C8 | Báo cáo/đối soát và phí | `GatewayFee`, đối chiếu | PR18 |
+| C9 | Hết hạn link/phiên có thể giới hạn ≤ TTL attempt, hoặc chấp nhận tiền muộn (D5) | giữ tồn khớp thời hạn trả tiền | PR15, PR16 |
+| C10 | VND, số nguyên đồng | khớp sổ | PR14 |
+
+### 3.2 Đối chiếu tài liệu chính thức (đã đọc trong phiên này; ví dụ để kiểm tra khả năng, **không** phải chọn nhà cung cấp)
+
+Chỉ ghi điều có trên trang. "NOT FOUND ON PAGE" nghĩa là các trang đã đọc không nói điều đó, không có nghĩa tính năng không tồn tại. Điều kiện merchant (hợp đồng, kênh được bật, phí) chưa xác minh với bất kỳ nhà cung cấp nào.
+
+| Khả năng | Stripe | payOS (Việt Nam, VietQR) | VNPay |
+|---|---|---|---|
+| C1 hosted | Có: "The Checkout Session provides a URL that redirects customers to a Stripe-hosted payment page." (`docs.stripe.com/payments/checkout/how-checkout-works`) | Có: trang thanh toán payOS, phản hồi tạo link có `checkoutUrl` (`payos.vn/docs/checkout`, `payos.vn/docs/api`) | **Chưa đọc được**: `sandbox.vnpayment.vn/apis/docs/` trả HTTP 403 cho trình đọc tự động |
+| C2 kênh | "more than 125 local payment methods" / "more than 100 payment methods" (hai trang nói khác nhau); QR chuyển khoản và thẻ nội địa Việt Nam: NOT FOUND ON PAGE; phụ thuộc quốc gia tài khoản Stripe (`docs.stripe.com/currencies`) | Chuyển khoản Napas 24/7 và quét VietQR (`payos.vn/docs/`); thẻ nội địa/quốc tế: NOT FOUND ON PAGE | Chưa đọc được |
+| C3 mã | Phiên Checkout do server tạo; trường mã đơn merchant: NOT FOUND ON PAGE (không đọc) | Merchant cấp `orderCode` (số nguyên); payOS trả `paymentLinkId`, `checkoutUrl`, `qrCode` (`payos.vn/docs/api`) | Chưa đọc được |
+| C4 chữ ký | "Stripe signs every webhook event by including a signature in the `Stripe-Signature` header." (`docs.stripe.com/webhooks`) | Trường `signature` trong thân JSON, HMAC_SHA256 trên các cặp `key=value` đã sắp xếp của `data`, khóa là checksum key (`payos.vn/docs/tich-hop-webhook/kiem-tra-du-lieu-voi-signature`); phản hồi 2xx để xác nhận; chính sách retry: NOT FOUND ON PAGE | Chưa đọc được |
+| C5 truy vấn | "Retrieves the details of a PaymentIntent that has previously been created." (`docs.stripe.com/api/payment_intents/retrieve`) | `GET /v2/payment-requests/{id}` lấy thông tin link, có thể dùng mã đơn merchant (`payos.vn/docs/api`) | Chưa đọc được |
+| C6 hoàn tiền | Có, toàn phần/một phần, nhiều lần đến tổng không vượt khoản gốc; có thể phát sinh phí (`docs.stripe.com/refunds`) | **NOT FOUND ON PAGE**: tài liệu API đã đọc không có thao tác hoàn tiền (các endpoint "lệnh chi" là chuyển tiền đi, không phải hoàn tiền) | Chưa đọc được |
+| C7 sandbox | Có (`docs.stripe.com/refunds`, `docs.stripe.com/webhooks`) | **Không có sandbox riêng**: "không cung cấp môi trường test (sandbox/staging) riêng biệt"; test trên môi trường thật với tài khoản cá nhân đã xác thực, số tiền nhỏ (`payos.vn/docs/moi-truong-test`) | Chưa đọc được |
+| C8 đối soát | NOT FOUND ON PAGE | NOT FOUND ON PAGE | Chưa đọc được |
+| C10 VND | Cách biểu diễn tiền: đơn vị nhỏ nhất của tiền tệ; VND có phải tiền tệ không-thập-phân hay không: NOT FOUND ON PAGE | Mẫu có `"currency": "VND"`, `amount` là số nguyên; danh sách tiền tệ chính thức: NOT FOUND ON PAGE | Chưa đọc được |
+| Điều kiện merchant | NOT FOUND ON PAGE (chỉ: phương thức phụ thuộc quốc gia tài khoản) | Phải xác thực doanh nghiệp hoặc cá nhân trên `my.payos.vn`, tên tài khoản ngân hàng phải trùng tên đã xác thực (`payos.vn/docs/cau-hoi-thuong-gap`); hợp đồng merchant: NOT FOUND ON PAGE | Chưa đọc được |
+| Phí | Các trang đã đọc không nêu mức phí ("See the pricing page") | Không nêu mức phí merchant (mức 100đ/giao dịch trên trang index thuộc chương trình đối tác tích hợp, không phải phí merchant) | Chưa đọc được |
+
+**Kết luận có điều kiện từ bảng:** (1) hành vi hoàn tiền khác nhau rõ giữa các nhà cung cấp, nên thiết kế sổ phải cho phép `Refund` thủ công có tham chiếu (D8) thay vì giả định API hoàn tiền tự động; (2) có nhà cung cấp không có sandbox tách biệt nên chiến lược test phải dựa vào cổng giả ở CI và một bước kiểm chứng thật có kiểm soát ngoài CI (PR17); (3) chữ ký có thể nằm ở header hoặc trong thân, nên port phải nhận **thân thô + header** và để adapter xác thực; (4) VNPay cần đọc tài liệu qua đường khác (Owner/merchant cung cấp) trước khi đưa vào cân nhắc.
+
+## 4. Thiết kế
+
+### 4.1 Giữ tồn trong lúc chờ tiền (D11)
+
+| Phương án | Cách làm | Dùng lại | Rủi ro | Đánh giá |
+|---|---|---|---|---|
+| **H1 (đề xuất)** hold Active phía server | Tạo `InventoryHold` Active (token hash ngẫu nhiên, không lộ) cùng `PaymentAttempt`. Khi tiền về: trong một transaction hủy hold, dựng đơn `Direct` từ snapshot | Bộ đếm tồn, hết hạn thụ động, snapshot giá/khuyến mãi của hold (`InventoryHold.Confirm` cũng dùng snapshot hold), thứ tự khóa, `CreateDirect`, mọi consumer Direct | Hold nhận public confirm nếu lộ → cần chặn; hạn hold gắn với `Lifetime` 15 phút (D4) | Ít thay đổi nhất, không job nhả tồn, không đổi công thức tồn |
+| H2 đơn `PendingPayment` | Tạo `Reservation` Direct ngay với unit `Committed`, trạng thái mới | Đếm tồn qua unit Committed (loader không lọc trạng thái đơn) | Thêm giá trị `Reservation.Status`, sửa CHECK và ≥ 12 consumer (§1.2); cần job hủy đơn quá hạn; Calendar/Arrivals/Admin phải lọc | Chạm quá nhiều bề mặt |
+| H3 trả trước, tạo đơn sau, không giữ tồn | Chỉ tạo đơn khi tiền về | — | Thu tiền rồi hết phòng là chuyện thường; hoàn tiền thành luồng chính | Loại trừ |
+| H4 bảng giữ tồn riêng | Thêm nguồn demand mới vào loader | — | Sửa công thức tồn dùng chung (nguồn sự thật duy nhất của Hold, Direct, Admin) | Loại trừ |
+
+**Chặn xác nhận công khai hold của attempt `[PROPOSED]`:** hold tạo bởi attempt mang `GuestAccessTokenHash` ngẫu nhiên không bao giờ trả ra; với khách đăng nhập hold thuộc `CustomerAccountId` nên token không đủ làm rào. Vì vậy `BookingHoldConfirmationStore` phải **từ chối** hold có `PaymentAttempt` tham chiếu (một điều kiện đọc, không cần cột mới). Điều này phải được test (§6, T-H1) trước khi PR15 nghiệm thu.
+
+### 4.2 Mô hình dữ liệu `[PROPOSED]` (cộng thêm, không sửa bảng cũ)
+
+| Bảng | Vai trò | Cột chính | Ràng buộc |
+|---|---|---|---|
+| `PaymentAttempts` | Gốc của một lần thanh toán | `Id`, `PropertyId`, `HoldId` (FK ghép tới `InventoryHolds`), `ReservationId` null (FK ghép tới `Reservations`, unique khi có), chủ sở hữu (`CustomerAccountId` hoặc `GuestAccessTokenHash`, đúng một), `ScopeHash`+`KeyHash`+`RequestFingerprint` (idempotency), `Option` (`Full`/`Deposit30`), `CurrencyCode='VND'`, `TotalAmount` bigint, `PayableAmount` bigint, `RulesVersion`, `Provider`, `ProviderReference` (mã merchant, duy nhất), `ProviderSessionRef`, `Status`, `ExpiresAtUtc`, `CreatedAtUtc`, `UpdatedAtUtc`, `Version` | unique `(ScopeHash,KeyHash)`; unique `ReservationId`; `PayableAmount` ∈ `(0, TotalAmount]`; `Option='Full' ⇒ Payable=Total`; CHECK `Status` đóng; không xóa hàng |
+| `PaymentTransactions` | Sự kiện tiền do cổng xác nhận, theo giao dịch | `Id`, `AttemptId`, `Provider`, `ProviderTransactionId`, `Kind` (`Charge`/`Refund`), `Amount`, `CurrencyCode`, `Status` (`Succeeded`/`Failed`/`Pending`), `VerifiedAtUtc`, `FolioEntryId` null | unique `(Provider, ProviderTransactionId, Kind)`; chỉ chèn thêm hoặc chuyển `Pending→terminal` |
+| `PaymentProviderEvents` | Hộp thư đến thông báo cổng (chống trùng, bằng chứng) | `Id`, `Provider`, `ProviderEventId`, `ReceivedAtUtc`, `SignatureValid`, `PayloadHash`, `ProcessingStatus` (`Received`/`Processed`/`Ignored`/`Rejected`), `AttemptId` null | unique `(Provider, ProviderEventId)`; **không lưu dữ liệu thẻ**, thân thô không lưu mặc định (D chi tiết ở PR16) |
+
+`PaymentAttempts.Status` ∈ {`Initiated`, `AwaitingPayment`, `Confirmed`, `Expired`, `Cancelled`, `Failed`, `NeedsReview`}. Sổ `FolioEntries` **không đổi schema**.
+
+### 4.3 Nguồn số tiền và snapshot giá
+
+1. Tạo attempt dùng đúng bộ định giá của Direct (`BookingOfferEvaluator`) dưới cùng kế hoạch khóa; kiểm giá `expectedTotalAmount` như Direct (`DirectReservationCreationStore.cs:90-103`); từ chối giá không ghi được vào sổ (VND, số nguyên) **trước** khi so giá.
+2. `PayableAmount` do server tính bằng số nguyên: `Full → Total`; `Deposit30 → min(Total, ⌈Total × 30 / 100⌉)` (D1/D3: nếu Owner chọn khác thì thay công thức, không thay luồng). `Total ≤ numeric(18,2)` nên `Total×30` nằm trong `long`.
+3. Client gửi `option` và **phản hồi xác nhận** `expectedTotalAmount`, `expectedPayableAmount` (số đã hiển thị). Server tính lại; lệch → `409 payment.amount-changed` kèm báo giá mới, không ghi gì. Client không bao giờ đặt số tiền sẽ thu; body có trường lạ là `400` (như Direct).
+4. Snapshot: đêm/giá/khuyến mãi lấy từ **hold của attempt**; đơn tạo ở bước chốt dùng snapshot đó, không tính lại (D2). Hold và đơn Direct đã dùng cùng cách (`InventoryHold.cs:157-213`).
+5. `TotalAmount`, `PayableAmount`, `RulesVersion` bất biến sau khi attempt rời `Initiated`.
+
+### 4.4 Máy trạng thái
+
+**Attempt**
+
+```mermaid
+stateDiagram-v2
+    [*] --> Initiated: tạo attempt + hold (1 transaction)
+    Initiated --> AwaitingPayment: cổng tạo phiên, lưu ProviderSessionRef
+    Initiated --> Failed: cổng từ chối rõ ràng, hủy hold
+    Initiated --> Expired: quá ExpiresAtUtc, chưa có phiên
+    AwaitingPayment --> Confirmed: cổng xác nhận đủ tiền, đúng merchant/amount/currency, dựng đơn (1 transaction)
+    AwaitingPayment --> Expired: quá ExpiresAtUtc, không có tiền
+    AwaitingPayment --> Cancelled: khách hủy / cổng báo hủy
+    AwaitingPayment --> Failed: cổng báo thất bại
+    AwaitingPayment --> NeedsReview: lệch số tiền/tiền tệ/merchant, hoặc đủ tiền nhưng không dựng được đơn
+    Expired --> Confirmed: tiền đến muộn, còn tồn, dựng được đơn (D5a)
+    Expired --> NeedsReview: tiền đến muộn, hết tồn
+    NeedsReview --> Confirmed: Staff duyệt chốt (đủ điều kiện)
+    NeedsReview --> Cancelled: đã hoàn tiền xong (bút toán Refund)
+    Confirmed --> [*]
+    Cancelled --> [*]
+    Failed --> [*]
+```
+
+Trạng thái chỉ đi **tiến** theo thứ hạng; sự kiện đến sai thứ tự được xử lý bằng cách truy vấn trạng thái hiện tại của cổng rồi áp hàm chuyển trạng thái đơn điệu (§4.6), không dựa vào thứ tự đến. `Confirmed`, `Cancelled`, `Failed` là cuối.
+
+**Reservation:** không thêm trạng thái. `Reservation.Status` vẫn `Confirmed|Cancelled`; đơn online chỉ **tồn tại** sau khi tiền được xác nhận (H1), nên không có đơn "chờ thanh toán" trong Calendar, Arrivals, no-show hay email. Hold của attempt là trạng thái chờ duy nhất.
+
+### 4.5 Transaction và khóa
+
+Nguyên tắc bất biến lấy từ Direct: **không gọi cổng bên trong transaction giữ khóa** (`[DOC]` direct-booking-api: "No provider is called ... inside the transaction"). Mọi bước dưới đây là READ COMMITTED.
+
+| Bước | Transaction? | Khóa (theo thứ tự) | Ghi |
+|---|---|---|---|
+| A. Tạo attempt | 1 transaction DB | lớp 1 `ForPaymentAttemptIdempotency(scope,key)` (namespace riêng, mới) → replay → công tắc → lớp 3 RoomType scope + lớp 4 tồn từng đêm theo `BuildLockPlan` (cùng kế hoạch với Hold/Direct) | hold Active + `PaymentAttempt(Initiated)` |
+| B. Tạo phiên ở cổng | **ngoài** transaction | — | gọi cổng với `ProviderReference = attempt` (idempotent phía cổng nếu cổng hỗ trợ) |
+| C. Lưu phiên | 1 transaction ngắn | lớp 1 `ForPaymentAttempt(attemptId)` | `Initiated → AwaitingPayment`, hoặc `Failed` + hủy hold |
+| D. Chốt khi có tiền | 1 transaction | lớp 1 `ForPaymentAttempt(attemptId)` **rồi** `ForHoldTransition(holdId)` (thứ tự cố định trong lớp 1) → lớp 3 RoomType + lớp 4 tồn từng đêm → lớp 5 `ForReservationFolio` (lá) | hủy hold, kiểm tồn không tính lại giá, `Reservation.CreateDirect` từ snapshot + snapshot hạn hủy, `RoomCharge charge:initial`, `Payment payment:{provider}:{txnId}` (actor `Gateway`), outbox `ReservationConfirmed`, sự kiện lịch/unit, `PaymentTransactions`, `Attempt→Confirmed` |
+
+- **Chu trình khóa:** không có nếu mọi đường của attempt lấy `ForPaymentAttempt` trước `ForHoldTransition`, và hold-confirm/hủy công khai chỉ lấy `ForHoldTransition` (không bao giờ lấy khóa attempt) — hold-confirm của attempt bị chặn ở §4.1. Cần test thứ tự khóa (§6, T-L1). `[NOT RUN]`: chưa chứng minh bằng test.
+- **Ghi chú:** CI đã có một lần `Backend tests (shard 4/4)` thất bại ở run push 47284566158 (worklog `docs/daily/2026-12/2026-12-04-worklog.md`) và đây là điều O4 gọi là lỗi advisory lock của #199. Nguyên nhân gốc chưa được chẩn đoán trong lát này. Thiết kế dựa nhiều vào kỷ luật khóa, nên lỗi đó (một bước riêng) cần được xem trước PR16.
+- **Cùng nguồn tồn với Direct/Hold:** không đổi công thức; hold của attempt đếm qua `LoadActiveHoldDemandAsync` như hold thường; đơn đếm qua unit `Committed`. Trong bước D hold bị hủy **trước** khi kiểm tồn, nên không đếm đôi.
+- **Kiểm tồn ở bước D** dùng chính các loader/giới hạn bán của bộ đánh giá, tách thành hàm "chỉ kiểm tồn" (S1 §3.3 đã đề xuất tách tương tự) — thay đổi mã dùng chung, nằm ở PR16 và phải có test hồi quy cho Direct/Hold.
+
+### 4.6 Xác minh thanh toán, chống xử lý trùng, sự kiện sai
+
+1. **Tiếp nhận:** `POST /api/v1/payments/webhooks/{provider}` đọc **thân thô**, để adapter xác thực chữ ký (header hoặc trường trong thân tùy cổng). Chữ ký sai → `4xx`, không ghi, không lộ lý do chi tiết. Hợp lệ → chèn `PaymentProviderEvents` (unique `(Provider, ProviderEventId)`; trùng = đã nhận, trả `2xx`) và **commit trước khi trả 2xx**. Endpoint không bị rate limit theo địa chỉ (địa chỉ cổng dùng chung) mà theo chữ ký và kích thước thân.
+2. **Không tin riêng thông báo:** xử lý luôn **truy vấn server của cổng** (C5) cho giao dịch liên quan và chỉ dùng kết quả truy vấn: trạng thái đã trả, số tiền, tiền tệ, merchant/kênh, mã tham chiếu phải **bằng đúng** attempt (`ProviderReference`, `PayableAmount`, `VND`, merchant cấu hình). Sai bất kỳ điều nào → `NeedsReview`, không chốt, không hoàn tự động.
+3. **Redirect trình duyệt chỉ báo cho UI:** trang return chỉ đọc `GET /api/v1/payment-attempts/{id}` (chủ sở hữu bằng token/phiên). Nó không đổi trạng thái. Worker đối soát truy vấn cổng cho attempt `AwaitingPayment` gần/ quá hạn để hồi phục mất thông báo.
+4. **Chống trùng ba lớp:** (i) unique sự kiện cổng; (ii) unique `(Provider, ProviderTransactionId, Kind)` trên `PaymentTransactions`; (iii) `PostingKey = payment:{provider}:{txnId}` unique trên sổ. Xử lý lại cùng giao dịch trả đúng kết quả cũ (no-op).
+5. **Thứ tự:** hàm chuyển trạng thái đơn điệu theo thứ hạng; "thất bại" đến sau "thành công" bị bỏ qua và ghi; "thành công" đến sau `Expired` đi vào D5.
+6. **Tiền trùng/thừa:** mỗi giao dịch thu hợp lệ được ghi vào `PaymentTransactions` (sự thật về tiền); chỉ giao dịch chốt attempt được đăng sổ `Payment`; giao dịch thứ hai cho cùng attempt → `NeedsReview` (thu dư), hoàn theo D8.
+
+### 4.7 Luồng
+
+**Thành công**
+
+```mermaid
+sequenceDiagram
+    participant W as Customer_Web
+    participant A as API
+    participant DB as PostgreSQL
+    participant G as Cổng thanh toán
+    W->>A: POST /payment-attempts (Idempotency-Key, token, option, expected amounts)
+    A->>DB: [Tx A] khóa → định giá → hold Active + Attempt(Initiated)
+    A->>G: tạo phiên (ref = attempt) — ngoài transaction
+    A->>DB: [Tx C] Attempt = AwaitingPayment
+    A-->>W: 201 {attemptId, checkoutUrl, payable, expiresAt}
+    W->>G: redirect, khách trả tiền
+    G->>A: webhook (chữ ký)
+    A->>DB: lưu sự kiện (idempotent), commit
+    A-->>G: 2xx
+    A->>G: truy vấn trạng thái (server-to-server)
+    A->>DB: [Tx D] hủy hold → kiểm tồn → đơn Direct + RoomCharge + Payment + outbox + lịch → Confirmed
+    W->>A: GET /payment-attempts/{id} (poll) → Confirmed + reservationId
+```
+
+**Luồng cần phục hồi**
+
+| Tình huống | Trạng thái/điều kiện | Người xử lý | Retry và chống trùng |
+|---|---|---|---|
+| Mất phản hồi tạo attempt | Attempt đã có (`Initiated` hoặc `AwaitingPayment`) | Khách (client gửi lại **nguyên request**) | Cùng `Idempotency-Key` + body → trả attempt cũ (200), cùng `checkoutUrl`; lệch body → 409; không tạo hold thứ hai |
+| Cổng tạo phiên timeout | `Initiated`, kết quả không biết | Hệ thống | Gọi lại với cùng `ProviderReference`; nếu cổng không idempotent thì truy vấn theo tham chiếu trước; quá TTL → `Expired`, hold hết hạn |
+| Mất thông báo cổng | `AwaitingPayment`, tiền đã trả | Worker đối soát | Truy vấn cổng trước và sau `ExpiresAtUtc`; cùng đường xử lý idempotent như webhook |
+| Hết TTL, chưa trả | `Expired` | Hệ thống | Hold tự nhả; không đơn, không sổ |
+| Tiền đến muộn | `Expired` + giao dịch hợp lệ | Hệ thống (D5a), Staff nếu hết tồn | Bước D dưới khóa; còn tồn → `Confirmed`; hết tồn → `NeedsReview` → hoàn |
+| Đã nhận tiền nhưng không chốt được phòng | `NeedsReview` | Manager/Owner theo D8 | Không tự hoàn; `Refund` thủ công có tham chiếu `Payment`, `Reason`; `ReservationId` NULL nên hoàn ở mức giao dịch (xem §4.8) |
+| Cổng trả sai số tiền/tiền tệ/merchant | `NeedsReview` | Manager/Owner | Không chốt; sự kiện lưu làm bằng chứng |
+| Khách hủy ở trang cổng | `Cancelled` | — | Hold hủy; không sổ |
+| Hủy/hoàn sau khi đã `Confirmed` | đơn `Confirmed` có `Payment` | Manager | D8/D12; `Refund` ≤ `Payment` (writer chặn quota) |
+| Đối soát cuối ngày | `PaymentTransactions` so với báo cáo cổng | Manager/Owner | `GatewayFee` đăng sau, tham chiếu `Payment` |
+
+### 4.8 Sổ, số dư và Staff
+
+- **Khi nào ghi `Payment`:** chỉ trong Tx D, cùng transaction tạo đơn, actor `Gateway`, `OccurredAtUtc` = thời điểm cổng xác nhận. Không có `Payment` trước đó; khoản tiền chưa chốt chỉ ở `PaymentTransactions`, không xuất hiện trong số dư nào (S1 §2.6 đã đặt nguyên tắc này).
+- **Khách đã trả, phí cổng, số dư còn thu:** `C = ΣPayment − ΣRefund` là tiền khách đã trả; `GatewayFee` (đăng sau, có tham chiếu `Payment`) **không** vào `B`; `B = R − C` là phần còn thu. Cọc 30% ⇒ `B = 70%·R`; trả toàn phần ⇒ `B = 0`.
+- **Staff thu phần còn lại:** không đổi mã. Manager đọc số dư (PR13A/C) và thu tiền mặt (PR13B/D) vì đơn là `Direct`; cash từ chối khi `B ≤ 0`.
+- **Hoàn tiền khi chưa có đơn (`NeedsReview`):** sổ gắn `ReservationId` nên không ghi được `Refund` cho giao dịch chưa có đơn. Đề xuất: hoàn ở mức `PaymentTransactions(Kind=Refund)`; chỉ đăng `Refund` vào sổ khi đã có đơn. `[OPEN]` chi tiết ở PR18.
+- **Quyền:** attempt thuộc đúng một chủ sở hữu như Direct; Staff chỉ thấy/xử lý `NeedsReview` và hoàn tiền với quyền mới `Manager`-only theo từng Property (mẫu ADR 0007; cần amendment khi PR18 thêm quyền).
+
+### 4.9 Tác động lên chức năng hiện có
+
+| Chức năng | Tác động |
+|---|---|
+| PayAtProperty | Không đổi. Đường `POST /api/v1/reservations` và nút hiện có giữ nguyên |
+| Thu tiền mặt | Không đổi; chỉ còn phần còn lại sau cọc |
+| Self-cancel (khách) | Hiện không chạm sổ. Với đơn có `Payment` phải đổi: D12(a) chặn tự hủy cho tới khi có hoàn tiền; thay đổi hợp đồng `canSelfCancel` ở PR16 |
+| No-show | Không chạm sổ; chính sách giữ/hoàn cọc là D8; chỉ Manager ghi `Refund` nếu hoàn |
+| Hủy bởi Staff | Cùng D8: sau hủy phải có bước hoàn có chủ đích |
+| Email xác nhận | Dùng lại `ReservationConfirmed`; template hiện chỉ có `totalAmount` (`BookingConfirmationEmail.cs:81`) và nội dung "trả tại quầy" **chưa kiểm** → `[UNVERIFIED]`, phải rà ở PR16/17 để thể hiện đã thu/còn thu |
+| Calendar | Không đổi: đơn chỉ xuất hiện khi `Confirmed` |
+| Rollback | Xem §4.10 |
+
+### 4.10 Công tắc và rollback `[PROPOSED]`
+
+Nguyên tắc: **dừng tiền mới, không bao giờ dừng ghi nhận tiền đã nhận.**
+
+| Công tắc (mặc định tắt/rỗng; không đặt trong file cấu hình đã commit) | Dừng | Không dừng |
+|---|---|---|
+| `Booking:OnlinePayment:PropertyIds` (rỗng = tắt) | Attempt mới (`409 payment.online-unavailable`) | Webhook, đối soát, xử lý attempt đang mở, hoàn tiền, replay attempt, đọc trạng thái |
+| `Booking:AcceptingNewReservations=false` (có sẵn) | Attempt mới (`503 booking.closed`), Hold mới, Direct mới | Attempt đang `AwaitingPayment` được chốt (giống Hold Active vẫn confirm `[EVIDENCE #199]` S4) |
+| `Booking:OnlinePayment:Refunds` (mới, PR18) | Khởi tạo hoàn tiền mới | Ghi nhận hoàn tiền đã thực hiện |
+| `Booking:OnlinePayment:WebhookProcessing` | **Không có công tắc tắt**: tắt đồng nghĩa với tiền đã nhận không được ghi. Chỉ có `ReconciliationWorker` bật/tắt riêng | — |
+
+Pilot tắt = không attempt nào được tạo; Customer_Web giữ nút "Thanh toán hoặc đặt cọc" ở trạng thái vô hiệu như hiện nay (cần công tắc build riêng khi bật UI, cùng kiểu `NEXT_PUBLIC_DIRECT_BOOKING_PROPERTY_IDS`, PR17). Rollback ứng dụng xuống dưới bản PR14 khi còn hàng `PaymentAttempts` cần cùng quy trình như `Down` của PR05: từ chối khi còn dữ liệu.
+
+## 5. Các lát PR14–PR18 `[PROPOSED]`
+
+Tên và phạm vi gốc của PR14–PR18 **chưa xác minh** (§1.3); đây là đề xuất theo thứ tự phụ thuộc. Mỗi lát nhỏ hơn hoặc gần 400 dòng nếu tách UI/Admin khỏi backend.
+
+| Lát | Scope | Acceptance (rút gọn) | Test | Điểm dừng | Chặn bởi |
+|---|---|---|---|---|---|
+| **PR14** nền miền + schema | Ba bảng §4.2 (migration cộng thêm, `Down` từ chối khi còn dữ liệu), máy trạng thái attempt, hàm tính `PayableAmount`, port `IPaymentGateway` (chỉ interface), không route, không công tắc bật | Máy trạng thái chỉ tiến; công thức cọc cố định bằng test; CHECK/unique chặn dữ liệu sai; đơn cũ không đổi (checksum như S1 C1) | Unit (trạng thái, làm tròn, biên `Total`), persistence PG thật (ràng buộc, migration up/down) | Dừng sau schema+miền; không tạo attempt nào | D1, D2, D3, D11 (D4 nếu tham số hóa hold) |
+| **PR15** API tạo attempt (cổng giả) | `POST/GET /api/v1/payment-attempts`, hold Active + attempt trong Tx A/C, cổng giả trong test, chặn public hold-confirm của attempt, rate limit riêng, công tắc `OnlinePayment:PropertyIds` | Replay/conflict/amount-changed; một hold + một attempt; không gọi cổng trong transaction; hold-confirm công khai bị từ chối | Integration PG: song song cùng khóa, hai khách tranh phòng cuối (attempt vs Direct vs Hold vs attempt), expiry biên, pilot tắt | Dừng khi chưa có xử lý tiền về | D4, D10, D11 (+ D1–D3) |
+| **PR16** chốt, hết hạn, đối soát | Webhook inbox, xác minh server, Tx D (đơn + sổ + email + lịch), tiền muộn (D5), `NeedsReview`, worker đối soát, đổi `canSelfCancel` cho đơn đã thu (D12), tách hàm kiểm tồn dùng chung | Không bao giờ có `Payment` mà thiếu đơn hoặc ngược lại; sai thứ tự/sai số tiền xử lý đúng; một email, một sổ, một sự kiện lịch | Integration: trùng sự kiện, sai chữ ký, sai amount/currency/merchant, mất thông báo + đối soát, hết tồn sau hạn, rollback giữa các câu lệnh, thứ tự khóa, hồi quy Direct/Hold | Dừng trước nhà cung cấp thật | D5, D8 (đơn đã thu bị hủy), D12 |
+| **PR17** adapter thật + UI | Adapter của nhà cung cấp được Owner chọn (sandbox/contract test ngoài CI), cấu hình secret ngoài repo, Customer_Web: chọn Full/Cọc, chuyển hướng, trang return (poll), `/paydone` hiển thị đã thu/còn thu; công tắc build UI | Contract test chạy với sandbox/thử có kiểm soát; UI chỉ tin `GET attempt`; không lộ khóa/token | Contract test adapter, frontend test (controller như `directBookingFlowController`), duyệt bằng trình duyệt trên stack cô lập | Dừng trước rollout | D6, D7 (nếu phụ phí), D9 |
+| **PR18** hoàn tiền, đối soát, Staff | Hoàn tiền (Manager), `GatewayFee`, báo cáo đối soát, hàng đợi `NeedsReview` trong Admin, quyền Manager mới (amendment ADR 0007), runbook và diễn tập | `Refund` ≤ `Payment`; hoàn không tạo trùng; báo cáo khớp sổ | Integration + diễn tập cô lập kiểu #199 | Dừng; rollout là bước riêng | D7, D8, D12 |
+
+Không lát nào được bật pilot. Rollout Riverside và merchant onboarding là các bước riêng sau PR18.
+
+## 6. Ma trận test `[PROPOSED]` (tất cả `[NOT RUN]` — chưa có mã)
+
+| ID | Ca | Kỳ vọng | PR |
+|---|---|---|---|
+| T-R1 | Replay cùng key, token, body | `200`, cùng attempt/`checkoutUrl`, không hold/hàng mới | PR15 |
+| T-R2 | Cùng key khác body, khác option | `409 payment.idempotency-conflict` | PR15 |
+| T-R3 | Replay sau khi giá đổi, hết phòng, công tắc tắt | Vẫn `200` (replay trả trước công tắc/định giá, như Direct) | PR15 |
+| T-C1 | Hai request song song cùng key | Một tạo, một replay | PR15 |
+| T-C2 | Hai khách tranh phòng cuối: attempt/attempt, attempt/Direct, attempt/Hold | Đúng một thắng; không đếm đôi | PR15 |
+| T-C3 | Webhook trùng song song | Một `Payment`, một đơn, một email, một sự kiện lịch | PR16 |
+| T-L1 | Thứ tự khóa Tx D so với hold-confirm/cancel công khai và Direct | Không deadlock, kể cả 100 lần lặp có xen kẽ | PR16 |
+| T-H1 | Public confirm hold của attempt (token và phiên) | Bị từ chối | PR15 |
+| T-V1 | Sai chữ ký; thân bị sửa | Không ghi gì; không lộ lý do | PR16 |
+| T-V2 | Sai amount / currency / merchant / mã tham chiếu | `NeedsReview`, không đơn, không `Payment` sổ | PR16 |
+| T-V3 | "Thất bại" đến sau "thành công"; "thành công" đến trước khi lưu phiên | Trạng thái đơn điệu đúng | PR16 |
+| T-V4 | Mất thông báo | Worker đối soát chốt attempt | PR16 |
+| T-X1 | Thanh toán lúc `ExpiresAtUtc − 1s` và `+ 1s` | Trước hạn: chốt; sau hạn: đường D5 | PR16 |
+| T-X2 | Tiền muộn, còn tồn / hết tồn | `Confirmed` / `NeedsReview` | PR16 |
+| T-X3 | Đã nhận tiền, không chốt được | Không đơn; không `Payment` sổ; có `NeedsReview` | PR16 |
+| T-B1 | Rollback ở từng câu lệnh của Tx D (đơn, sổ, outbox, lịch) | Không `Payment` mồ côi, không đơn thiếu `RoomCharge` | PR16 |
+| T-K1 | Cutoff hủy của khách | Snapshot `CancellationCutoffUtc` đúng giờ Property như Direct | PR16 |
+| T-K2 | `AcceptingNewReservations=false` giữa chừng | Attempt mới 503; attempt đang chờ vẫn chốt | PR15/16 |
+| T-P1 | Pilot tắt (`OnlinePayment:PropertyIds` rỗng) | Attempt mới `409`; webhook/đối soát vẫn chạy | PR15/16 |
+| T-F1 | Cọc 30% rồi Manager thu phần còn lại | `B` = 70% → 0; cash từ chối khi `B ≤ 0` | PR16 |
+| T-F2 | Trả toàn phần | `B = 0`; không có hành động thu | PR16 |
+| T-F3 | Hoàn > khoản đã thu; hoàn hai lần cùng key | Quota chặn; no-op | PR18 |
+| T-S1 | Self-cancel/no-show/hủy Staff với đơn đã thu | Theo D8/D12; không im lặng giữ tiền | PR16/18 |
+| T-M1 | Migration up/down, đơn cũ | Checksum cũ đúng; `Down` từ chối khi còn dữ liệu | PR14 |
+| T-A1 | Rate limit tạo attempt, giới hạn số attempt đang mở theo địa chỉ/email | Chặn tích tồn; 429 không ghi gì | PR15 |
+| T-E1 | Email xác nhận cho đơn online | Một email; nội dung phản ánh đã thu/còn thu | PR16/17 |
+
+## 7. Bằng chứng, giả định, và những gì phải chứng minh sau
+
+**Bằng chứng hiện có:** mã tại baseline (các `path:line` ở §1, đã mở và đọc trong phiên này); runbook Direct, PayAtProperty, quản lý đặt phòng, email outbox; báo cáo diễn tập #199 (D6 rate limit, S4 Hold khi tắt nhận đơn mới, C5/N1 hủy và no-show không chạm sổ); tài liệu chính thức Stripe/payOS (§3.2).
+
+**Giả định có điều kiện (mỗi giả định kèm điều làm nó sai):**
+
+1. Hold của attempt có thể bị hủy rồi dựng đơn Direct trong cùng transaction mà không đếm đôi — sai nếu `Hold.Cancel` hoặc bộ loader hành xử khác trong cùng transaction (test T-C2, T-L1).
+2. Hold hết hạn thụ động đủ cho giữ tồn (không cần job) — sai nếu có đường đọc tồn nào bỏ qua `ExpiresAtUtc` (đã đọc loader chính; chưa duyệt mọi đường).
+3. Chặn public confirm chỉ bằng "có attempt tham chiếu" là đủ — sai nếu có đường khác xác nhận hold (T-H1).
+4. Nhà cung cấp được chọn cung cấp C3–C5 và C9 — chưa xác minh với bất kỳ merchant nào (D9).
+5. Nội dung email "trả tại quầy" cần sửa — chưa mở template (`[UNVERIFIED]`).
+6. Không có consumer ngoài §1.2 yêu cầu `Source=Direct` — dựa trên tìm kiếm trong lát này, chưa có test tổng hợp.
+
+**Phải chứng minh sau (không thể trong lát docs-only):** toàn bộ ma trận §6; adapter thật chống sandbox/hộp cát của nhà cung cấp; hành vi sau proxy thật (rate limit, địa chỉ cổng, IP allow-list nếu có); webhook thật tới endpoint công khai; tải; diễn tập cô lập kiểu #199 cho nhánh online; kiểm pháp lý/thuế/hóa đơn.
+
+**NOT RUN trong lát này:** mọi kiểm chứng runtime (không chạy test, không dựng stack, không gọi cổng, không tạo tài khoản merchant, không giao dịch thật). VNPay: tài liệu chính thức không đọc được (HTTP 403).
+
+## 8. Chỉ mục nguồn
+
+- Mã: `TheBha.Infrastructure/Persistence/{DirectReservationCreationStore,FolioPostingStore,StaffCashPaymentStore,PhysicalCapacityDataLoader,AdvisoryLockCoordinator,BookingHoldCreationStore}.cs`, `TheBha.Domain/Bookings/{InventoryHold,FolioEntry,ReservationBalance,BookingPromotionApplication,BookingHoldStatus}.cs`, `TheBha.Application/Bookings/FolioPosting.cs`, các store trong §1.2.
+- Tài liệu: `docs/design/BHA-CHECKOUT-001-S1-booking-foundation.md` (§1–3), `docs/reports/BHA-CHECKOUT-001-riverside-pilot-rehearsal.md`, `docs/runbooks/BHA-CHECKOUT-001-{direct-booking-api,customer-pay-at-property,reservation-management,transactional-email-outbox}.md`, `docs/ADR/0005…0007`, `docs/governance/{RULES,WORKFLOW}.md`.
+- Chính thức (đọc ngày 2026-12-04): `docs.stripe.com/payments/checkout`, `…/webhooks`, `…/refunds`, `…/currencies`, `…/api/payment_intents/retrieve`; `payos.vn/docs/`, `…/api`, `…/checkout`, `…/tich-hop-webhook/kiem-tra-du-lieu-voi-signature`, `…/moi-truong-test`, `…/cau-hoi-thuong-gap`; `sandbox.vnpayment.vn/apis/docs/` (403, không đọc được).
