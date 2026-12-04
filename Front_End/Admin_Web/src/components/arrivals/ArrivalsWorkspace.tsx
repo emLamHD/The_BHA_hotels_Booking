@@ -7,15 +7,19 @@
  * Honest parts: no request until the gate has a confirmed Staff session with a FrontDesk or Manager membership; the server alone decides access and whether the Property is in the pilot (a 403 and a 404 are said as such, never an
  * empty list); the list belongs to one Staff member, one Property and one request — a switch of Property or Staff, a sign-out, leaving the page or a failed refresh drops it, and an answer to an older request (even one that arrives
  * after its abort) or one that names another Property is never shown.
+ *
+ * BHA-CHECKOUT-001-PR13C: a Manager of the chosen Property also gets "Xem số dư" on a row. It opens one dialog that sends one GET for that booking (FolioBalanceDialog); no row reads a balance on load, nothing prefetches or polls,
+ * and nothing is sent for a FrontDesk or for a Manager of another Property. The server still decides.
  */
 
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { type GateRule, useWebsiteHost } from "@/components/website/WebsiteAccessGate";
-import { ErrorPanel, LoadingPanel, PageHeader, TABLE_CLASSES } from "@/components/website/WebsiteUi";
+import { ActionButton, ErrorPanel, LoadingPanel, PageHeader, TABLE_CLASSES } from "@/components/website/WebsiteUi";
 import { readArrivals, type ArrivalItem, type ReservationArrivals } from "@/lib/api/arrivals";
 import { useStaffSession } from "@/components/auth/StaffSession";
 import { dayBefore, showDate, showInZone } from "./arrivalFormat";
 import ArrivalRequestsPanel from "./ArrivalRequestsPanel";
+import FolioBalanceDialog, { type FolioBalanceTarget } from "./FolioBalanceDialog";
 
 /** Display only: the server checks the permission at the route's Property again. */
 export const ARRIVALS_RULE: GateRule = {
@@ -47,6 +51,7 @@ export default function ArrivalsWorkspace() {
   const selected = memberships.find((m) => m.propertyId === propertyId) ?? memberships[0];
   const [listReads, setListReads] = useState(0);
   const selectId = useId();
+  const staffAccountId = state.status === "authenticated" ? state.session.staffAccountId : "";
   if (!selected) return null;
 
   return (
@@ -70,12 +75,18 @@ export default function ArrivalsWorkspace() {
       {host.signingOut ? null : (
         <>
           {/* An approval remounts the list (a fresh read, so the no-show deadline shown is the server's current one). */}
-          <ArrivalsList key={`${selected.propertyId}:${listReads}`} propertyId={selected.propertyId} propertyName={selected.propertyName} />
+          <ArrivalsList
+            key={`${selected.propertyId}:${listReads}`}
+            propertyId={selected.propertyId}
+            propertyName={selected.propertyName}
+            staffAccountId={staffAccountId}
+            canViewBalance={selected.role === "Manager"}
+          />
           {/* BHA-CHECKOUT-001-PR12F: its own read and its own failures; the Manager's buttons exist only for a Manager membership at this Property. */}
           <ArrivalRequestsPanel
             key={selected.propertyId}
             propertyId={selected.propertyId}
-            staffAccountId={state.status === "authenticated" ? state.session.staffAccountId : ""}
+            staffAccountId={staffAccountId}
             canDecide={memberships.some((m) => m.propertyId === selected.propertyId && m.role === "Manager")}
             onApproved={() => setListReads((n) => n + 1)}
           />
@@ -85,7 +96,7 @@ export default function ArrivalsWorkspace() {
   );
 }
 
-function ArrivalsList({ propertyId, propertyName }: { propertyId: string; propertyName: string }) {
+function ArrivalsList({ propertyId, propertyName, staffAccountId, canViewBalance }: { propertyId: string; propertyName: string; staffAccountId: string; canViewBalance: boolean }) {
   const host = useWebsiteHost();
   const hostRef = useRef(host);
   useEffect(() => {
@@ -145,7 +156,7 @@ function ArrivalsList({ propertyId, propertyName }: { propertyId: string; proper
 
   if (view.status === "loading") return <LoadingPanel what="danh sách khách đến" />;
   if (view.status === "error") return <ErrorPanel message={view.message} onRetry={reload} />;
-  return <ArrivalsBody data={view.data} propertyName={propertyName} onRefresh={reload} />;
+  return <ArrivalsBody data={view.data} propertyName={propertyName} staffAccountId={staffAccountId} canViewBalance={canViewBalance} onRefresh={reload} />;
 }
 
 function groupOf(data: ReservationArrivals): { key: string; title: string; items: ArrivalItem[] }[] {
@@ -160,7 +171,16 @@ function groupOf(data: ReservationArrivals): { key: string; title: string; items
   ].filter((group) => group.key !== "other" || group.items.length > 0);
 }
 
-function ArrivalsBody({ data, propertyName, onRefresh }: { data: ReservationArrivals; propertyName: string; onRefresh: () => void }) {
+/** What a balance dialog was opened for. The Staff and Property are checked again when it renders, and `opens` makes every opening a new mount (a late answer of an earlier one can never reach it). */
+interface BalanceOpening { target: FolioBalanceTarget; propertyId: string; staffAccountId: string; opens: number }
+
+function ArrivalsBody({ data, propertyName, staffAccountId, canViewBalance, onRefresh }: { data: ReservationArrivals; propertyName: string; staffAccountId: string; canViewBalance: boolean; onRefresh: () => void }) {
+  const [opening, setOpening] = useState<BalanceOpening | null>(null);
+  const opens = useRef(0);
+  const open = (item: ArrivalItem) => setOpening({
+    target: { reservationId: item.reservationId, confirmationNumber: item.confirmationNumber, guestDisplayName: item.guestDisplayName },
+    propertyId: data.propertyId, staffAccountId, opens: ++opens.current,
+  });
   return (
     <div className="flex flex-col gap-4" data-testid="arrivals-list" data-property={data.propertyId}>
       <div className={`${CARD} flex flex-wrap items-center justify-between gap-3`}>
@@ -189,11 +209,12 @@ function ArrivalsBody({ data, propertyName, onRefresh }: { data: ReservationArri
                       <th className={TABLE_CLASSES.headCell}>Đến → đi</th>
                       <th className={TABLE_CLASSES.headCell}>Giờ đến khách tự khai</th>
                       <th className={TABLE_CLASSES.headCell}>No-show</th>
+                      {canViewBalance && <th className={TABLE_CLASSES.headCell}>Số dư</th>}
                     </tr>
                   </thead>
                   <tbody>
                     {group.items.map((item) => (
-                      <ArrivalRow key={item.reservationId} item={item} propertyZone={data.timeZoneId} />
+                      <ArrivalRow key={item.reservationId} item={item} propertyZone={data.timeZoneId} onViewBalance={canViewBalance ? () => open(item) : undefined} />
                     ))}
                   </tbody>
                 </table>
@@ -202,11 +223,19 @@ function ArrivalsBody({ data, propertyName, onRefresh }: { data: ReservationArri
           </section>
         ))
       )}
+      {canViewBalance && opening && opening.propertyId === data.propertyId && opening.staffAccountId === staffAccountId && (
+        <FolioBalanceDialog
+          key={`${opening.staffAccountId}:${opening.propertyId}:${opening.target.reservationId}:${opening.opens}`}
+          propertyId={opening.propertyId}
+          target={opening.target}
+          onClose={() => setOpening(null)}
+        />
+      )}
     </div>
   );
 }
 
-function ArrivalRow({ item, propertyZone }: { item: ArrivalItem; propertyZone: string }) {
+function ArrivalRow({ item, propertyZone, onViewBalance }: { item: ArrivalItem; propertyZone: string; onViewBalance?: () => void }) {
   const due = String(item.isNoShowDue) as keyof typeof DUE_LABEL;
   return (
     <tr className={TABLE_CLASSES.row} data-testid="arrival-row" data-reservation={item.reservationId}>
@@ -224,6 +253,11 @@ function ArrivalRow({ item, propertyZone }: { item: ArrivalItem; propertyZone: s
           </span>
         )}
       </td>
+      {onViewBalance && (
+        <td className={`${TABLE_CLASSES.cell} whitespace-nowrap`}>
+          <ActionButton testId="arrival-view-balance" variant="outline" onClick={onViewBalance}>Xem số dư</ActionButton>
+        </td>
+      )}
     </tr>
   );
 }

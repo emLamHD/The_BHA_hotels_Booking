@@ -19,3 +19,10 @@ export function showInZone(instantUtc: string, timeZoneId: string): string {
     return `${instantUtc} (UTC)`;
   }
 }
+
+/** A signed whole-đồng string (`-1500000`) as `−1.500.000 ₫`, by text only: the figure never passes through a JS number, so a value above 2^53 keeps every digit. */
+export function showVnd(amount: string): string {
+  const negative = amount.startsWith("-");
+  const digits = negative ? amount.slice(1) : amount;
+  return `${negative ? "−" : ""}${digits.replace(/\B(?=(\d{3})+$)/g, ".")} ₫`;
+}
