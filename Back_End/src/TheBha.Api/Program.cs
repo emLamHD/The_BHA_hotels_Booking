@@ -586,6 +586,18 @@ builder.Services.AddCors(options =>
                     .AllowCredentials();
             }
         });
+        // BHA-CHECKOUT-001-PR13D0: the cash-payment POST's variant of the shared Staff write policy: same HTTPS Admin origins, POST only, credentials, plus the one request header the Admin UI sends it (the
+        // Idempotency-Key). Attached by marker below, never to another route; the shared policy above still allows Content-Type alone.
+        options.AddPolicy(AdminCashPaymentCors.Policy, policy =>
+        {
+            if (cors.AdminOrigins.Length > 0)
+            {
+                policy.WithOrigins(cors.AdminOrigins)
+                    .WithHeaders("Content-Type", AdminCashPaymentCors.IdempotencyKey)
+                    .WithMethods("POST")
+                    .AllowCredentials();
+            }
+        });
         // BHA-NEWSLETTER-LIVE-001: the Hub's own policy (negotiate is the only cross-origin call: the WebSocket is not CORS), so no other Admin policy is widened.
         options.AddPolicy(StaffNewsletterLiveAccess.CorsPolicy, policy =>
         {
@@ -828,6 +840,7 @@ if (staffCalendarMode)
 
         var policy = endpoint.Metadata.OfType<AdminBlogCorrelationHeaderAttribute>().Any() ? AdminBlogHeaders.CorrelationCorsPolicy
             : endpoint.Metadata.OfType<AdminBlogViewWatermarkHeaderAttribute>().Any() ? AdminBlogHeaders.WatermarkCorsPolicy
+            : endpoint.Metadata.OfType<AdminCashPaymentIdempotencyHeaderAttribute>().Any() ? AdminCashPaymentCors.Policy
             : endpoint.Metadata.OfType<IHttpMethodMetadata>().LastOrDefault()?.HttpMethods switch
             {
                 ["GET"] => StaffCalendarModeGuard.ReadCorsPolicy,

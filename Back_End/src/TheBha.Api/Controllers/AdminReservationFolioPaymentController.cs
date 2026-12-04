@@ -128,6 +128,7 @@ public sealed class AdminReservationFolioPaymentController(IStaffCashPaymentStor
     /// or the amount is more than the balance due.
     /// </remarks>
     [HttpPost]
+    [AdminCashPaymentIdempotencyHeader]
     [StaffCalendarPermission(StaffPermission.ReservationFolioPaymentRecord, typeof(WebsiteClosedInLocalGateFilter))]
     [ServiceFilter(typeof(FolioCashPaymentGateFilter), Order = 10)]
     [CashPaymentValidationProblem]
