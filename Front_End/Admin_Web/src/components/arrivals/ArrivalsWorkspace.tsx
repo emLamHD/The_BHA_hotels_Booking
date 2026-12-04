@@ -10,6 +10,9 @@
  *
  * BHA-CHECKOUT-001-PR13C: a Manager of the chosen Property also gets "Xem số dư" on a row. It opens one dialog that sends one GET for that booking (FolioBalanceDialog); no row reads a balance on load, nothing prefetches or polls,
  * and nothing is sent for a FrontDesk or for a Manager of another Property. The server still decides.
+ *
+ * BHA-CHECKOUT-001-PR13D: the same dialog lets that Manager record cash received (CashPayment.tsx); the list itself still records nothing. An attempt whose result is unknown is offered for reconcile in a panel OUTSIDE the
+ * list, so a booking that has left the list, or a list that failed to load, never takes it away.
  */
 
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
@@ -19,6 +22,7 @@ import { readArrivals, type ArrivalItem, type ReservationArrivals } from "@/lib/
 import { useStaffSession } from "@/components/auth/StaffSession";
 import { dayBefore, showDate, showInZone } from "./arrivalFormat";
 import ArrivalRequestsPanel from "./ArrivalRequestsPanel";
+import { UnconfirmedCashPanel } from "./CashPayment";
 import FolioBalanceDialog, { type FolioBalanceTarget } from "./FolioBalanceDialog";
 
 /** Display only: the server checks the permission at the route's Property again. */
@@ -57,7 +61,7 @@ export default function ArrivalsWorkspace() {
   return (
     <div className="flex flex-col gap-4">
       <PageHeader title="Khách đến">
-        Các đơn đã xác nhận, chưa nhận phòng, có ngày đến là hôm nay hoặc hôm qua theo đồng hồ của cơ sở. Danh sách chỉ để xem: màn hình này không nhận phòng, không xác nhận no-show, không hủy đơn và không gửi nhắc nào.
+        Các đơn đã xác nhận, chưa nhận phòng, có ngày đến là hôm nay hoặc hôm qua theo đồng hồ của cơ sở. Danh sách chỉ để xem: màn hình này không nhận phòng, không xác nhận no-show, không hủy đơn và không gửi nhắc nào. Quản lý có thể xem số dư folio của từng đơn và ghi nhận tiền mặt đã thu trong hộp thoại số dư.
       </PageHeader>
       {memberships.length > 1 && (
         <div className={CARD}>
@@ -89,6 +93,13 @@ export default function ArrivalsWorkspace() {
             staffAccountId={staffAccountId}
             canDecide={memberships.some((m) => m.propertyId === selected.propertyId && m.role === "Manager")}
             onApproved={() => setListReads((n) => n + 1)}
+          />
+          {/* BHA-CHECKOUT-001-PR13D: this Staff member's own unconfirmed cash attempts at this Property, from this tab's storage; not part of the list. */}
+          <UnconfirmedCashPanel
+            key={`${selected.propertyId}:${staffAccountId}`}
+            propertyId={selected.propertyId}
+            staffAccountId={staffAccountId}
+            canRecord={selected.role === "Manager"}
           />
         </>
       )}
@@ -228,6 +239,7 @@ function ArrivalsBody({ data, propertyName, staffAccountId, canViewBalance, onRe
           key={`${opening.staffAccountId}:${opening.propertyId}:${opening.target.reservationId}:${opening.opens}`}
           propertyId={opening.propertyId}
           target={opening.target}
+          cash={{ staffAccountId, canRecord: canViewBalance }}
           onClose={() => setOpening(null)}
         />
       )}

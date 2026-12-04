@@ -203,7 +203,7 @@ describe("opening one booking", () => {
     expect(dialog.textContent).not.toMatch(/Còn phải thu|Đã thu đủ|Thu vượt/);
   });
 
-  it("is read only: no payment form, no field, no money action", async () => {
+  it("opening it shows no field and no confirm: the money action is only an offer, and nothing is sent (PR13D narrows the PR13C 'read only' pin)", async () => {
     await asManager();
     await open();
     await screen.findByTestId("folio-balance-recorded");
@@ -211,8 +211,10 @@ describe("opening one booking", () => {
     expect(within(dialog).queryAllByRole("textbox")).toHaveLength(0);
     expect(within(dialog).queryAllByRole("spinbutton")).toHaveLength(0);
     expect(within(dialog).getAllByRole("button").map((b) => b.textContent).filter(Boolean)).toEqual(expect.arrayContaining(["Đọc lại", "Đóng"]));
-    for (const button of within(dialog).getAllByRole("button")) expect(button.textContent ?? "").not.toMatch(/ghi nhận thu|thu tiền|thanh toán|payment/i);
-    expect(dialog.textContent).toContain("không ghi nhận thu tiền");
+    for (const button of within(dialog).getAllByRole("button")) expect(button.textContent ?? "").not.toMatch(/xác nhận đã nhận|thanh toán|payment/i);
+    expect(within(dialog).getByTestId("cash-open")).toBeInTheDocument(); // the offer, not a payment
+    expect(within(dialog).queryByTestId("cash-confirm")).toBeNull();
+    expect(screen.getByTestId("folio-balance-footnote").textContent).toContain("Chỉ khi bạn bấm");
   });
 });
 

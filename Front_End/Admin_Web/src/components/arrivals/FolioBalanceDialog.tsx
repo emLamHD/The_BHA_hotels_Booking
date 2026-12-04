@@ -1,11 +1,14 @@
 "use client";
 
 /**
- * BHA-CHECKOUT-001-PR13C: "Xem số dư" on one Arrivals row. A Manager reads what the folio ledger says about ONE booking (PR13A). Read only: no form, no payment, no POST.
+ * BHA-CHECKOUT-001-PR13C: "Xem số dư" on one Arrivals row. A Manager reads what the folio ledger says about ONE booking (PR13A). The read itself sends one GET and nothing else.
+ *
+ * BHA-CHECKOUT-001-PR13D: given `cash`, the dialog also offers "Ghi nhận tiền mặt đã thu" (CashPayment.tsx) for a Recorded, positive balance, and the reconcile of an unconfirmed attempt. Opening, reading again and closing still
+ * send no POST: the only POST is the one a Manager confirms on the second step. Without `cash` (the dialog rendered for anything else) it is the read-only dialog of PR13C.
  *
  * Honest parts: the dialog is mounted per opening (the Arrivals list keys it by Staff, Property, booking and opening count), so it sends exactly one GET when it opens and none before; a read again happens only when
  * the Manager presses "Đọc lại" (a shown balance) or "Thử lại" (after a failure). Closing it, switching booking/Property/Staff, signing out or leaving the page unmounts it: the read is aborted, the figures are gone, and an answer that arrives later (even after its
- * abort, even for the same booking opened again) is dropped by this mount's generation. Nothing is stored in the browser. Money is the server's string, shown by text only (never a JS number); a negative balance is an
+ * abort, even for the same booking opened again) is dropped by this mount's generation. The read stores nothing in the browser (only an unconfirmed cash attempt does, in CashPayment.tsx). Money is the server's string, shown by text only (never a JS number); a negative balance is an
  * overpayment; "NotRecorded" means the ledger has no charge yet — not 0 and not "unpaid". The server alone decides access: 403 and 404 are said as such, 404 without guessing why.
  */
 
@@ -14,8 +17,10 @@ import { useWebsiteHost } from "@/components/website/WebsiteAccessGate";
 import { ActionButton, DialogActions, DialogShell, ErrorPanel, LoadingPanel } from "@/components/website/WebsiteUi";
 import { readFolioBalance, type FolioBalance } from "@/lib/api/folioBalance";
 import { showVnd } from "./arrivalFormat";
+import { CashPaymentSection } from "./CashPayment";
 
-type View = { status: "loading" } | { status: "ready"; balance: FolioBalance } | { status: "error"; message: string };
+/** `readId` numbers the successful reads of this mount: a cash form belongs to the read it was opened on. */
+type View = { status: "loading" } | { status: "ready"; balance: FolioBalance; readId: number } | { status: "error"; message: string };
 
 export interface FolioBalanceTarget {
   reservationId: string;
@@ -31,7 +36,13 @@ const SENTENCE = {
   negative: (due: string) => `Thu vượt ${showVnd(due.slice(1))}: khách đã trả nhiều hơn khoản phải thu.`,
 } as const;
 
-export default function FolioBalanceDialog({ propertyId, target, onClose }: { propertyId: string; target: FolioBalanceTarget; onClose: () => void }) {
+/** The Staff member and the Manager right the Arrivals page has already checked; the section checks them again when a payment is confirmed. */
+export interface FolioCashAccess {
+  staffAccountId: string;
+  canRecord: boolean;
+}
+
+export default function FolioBalanceDialog({ propertyId, target, onClose, cash }: { propertyId: string; target: FolioBalanceTarget; onClose: () => void; cash?: FolioCashAccess }) {
   const host = useWebsiteHost();
   const hostRef = useRef(host);
   useEffect(() => {
@@ -39,7 +50,9 @@ export default function FolioBalanceDialog({ propertyId, target, onClose }: { pr
   }, [host]);
   const [view, setView] = useState<View>({ status: "loading" });
   const generation = useRef(0);
+  const reads = useRef(0);
   const controller = useRef<AbortController | null>(null);
+  const [sending, setSending] = useState(false);
   const { reservationId } = target;
 
   const fetchNow = useCallback(async () => {
@@ -51,7 +64,7 @@ export default function FolioBalanceDialog({ propertyId, target, onClose }: { pr
     if (generation.current !== mine || next.signal.aborted) return; // an older read, or one answered after its abort
     switch (result.kind) {
       case "ok":
-        setView({ status: "ready", balance: result.data });
+        setView({ status: "ready", balance: result.data, readId: ++reads.current });
         return;
       case "unauthenticated":
         setView({ status: "error", message: "Phiên đăng nhập Staff của bạn đã kết thúc." });
@@ -80,7 +93,7 @@ export default function FolioBalanceDialog({ propertyId, target, onClose }: { pr
   };
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- starts the one read of this mount; its answer (after an await) is the only setState, and a stale or aborted one is dropped
+    // starts the one read of this mount; its answer (after an await) is the only setState, and a stale or aborted one is dropped
     void fetchNow();
     return () => {
       generation.current += 1;
@@ -89,7 +102,7 @@ export default function FolioBalanceDialog({ propertyId, target, onClose }: { pr
   }, [fetchNow]);
 
   return (
-    <DialogShell title="Số dư folio" busy={false} onClose={onClose} testId="folio-balance-dialog" wide>
+    <DialogShell title="Số dư folio" busy={sending} onClose={onClose} testId="folio-balance-dialog" wide>
       <div className="flex flex-col gap-3 text-sm text-gray-700 dark:text-gray-300">
         <p data-testid="folio-balance-booking">
           <span className="font-medium">{target.guestDisplayName}</span> · <span className="font-mono">{target.confirmationNumber}</span>
@@ -106,11 +119,26 @@ export default function FolioBalanceDialog({ propertyId, target, onClose }: { pr
         {view.status === "ready" && view.balance.ledgerState === "Recorded" && (
           <RecordedBalance balance={view.balance} />
         )}
-        <p className="text-xs text-gray-500 dark:text-gray-400">Chỉ để xem, đọc từ sổ folio của máy chủ. Màn hình này không ghi nhận thu tiền.</p>
+        {cash && (
+          <CashPaymentSection
+            staffAccountId={cash.staffAccountId}
+            propertyId={propertyId}
+            reservationId={reservationId}
+            bookingLabel={`${target.guestDisplayName} · ${target.confirmationNumber}`}
+            balance={view.status === "ready" ? view.balance : null}
+            readId={view.status === "ready" ? view.readId : null}
+            canRecord={cash.canRecord}
+            onReread={reload}
+            onBusy={setSending}
+          />
+        )}
+        <p className="text-xs text-gray-500 dark:text-gray-400" data-testid="folio-balance-footnote">
+          {cash ? "Số dư đọc từ sổ folio của máy chủ. Chỉ khi bạn bấm “Xác nhận đã nhận tiền” ở bước ghi nhận tiền mặt thì mới có yêu cầu ghi được gửi." : "Chỉ để xem, đọc từ sổ folio của máy chủ. Màn hình này không ghi nhận thu tiền."}
+        </p>
       </div>
       <DialogActions>
-        {view.status === "ready" && <ActionButton testId="folio-balance-reload" variant="outline" onClick={reload}>Đọc lại</ActionButton>}
-        <ActionButton testId="folio-balance-close" onClick={onClose}>Đóng</ActionButton>
+        {view.status === "ready" && <ActionButton testId="folio-balance-reload" variant="outline" onClick={reload} disabled={sending}>Đọc lại</ActionButton>}
+        <ActionButton testId="folio-balance-close" onClick={onClose} disabled={sending}>Đóng</ActionButton>
       </DialogActions>
     </DialogShell>
   );
