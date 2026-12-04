@@ -34,7 +34,10 @@ public enum StaffPermission
     ReservationArrivalRequestDecide,
 
     /// <summary>BHA-CHECKOUT-001-PR13A (ADR 0007 amendment): read the folio balance (receivable, collected, balance due) of one Reservation of the Property. Read only. Manager only, at a Property the Owner listed in <c>Booking:Folio:PropertyIds</c>; FrontDesk and a global right are never enough.</summary>
-    ReservationFolioRead
+    ReservationFolioRead,
+
+    /// <summary>BHA-CHECKOUT-001-PR13B (ADR 0007 amendment): record cash a Manager confirms was received at the desk, as one Payment of the Reservation's folio. Manager only, at a Property in both <c>Booking:Folio:PropertyIds</c> and <c>Booking:Folio:CashPaymentPropertyIds</c>; the read permission, FrontDesk and a global right never stand in for it.</summary>
+    ReservationFolioPaymentRecord
 }
 
 /// <summary>
@@ -80,7 +83,8 @@ public static class StaffPermissions
             or StaffPermission.ReservationCancel
             or StaffPermission.ReservationArrivalsRead
             or StaffPermission.ReservationArrivalRequestDecide
-            or StaffPermission.ReservationFolioRead,
+            or StaffPermission.ReservationFolioRead
+            or StaffPermission.ReservationFolioPaymentRecord,
         _ => false
     };
 

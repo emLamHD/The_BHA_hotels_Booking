@@ -220,7 +220,7 @@ Frontend plus catalog text only: no backend runtime, schema, route, gate or Open
 
 ## Staff folio balance read (PR13A)
 
-`GET /api/admin/v1/properties/{propertyId}/reservations/{reservationId}/folio/balance` — a Manager reads what the ledger says about one Reservation. Read only; there is still no route that records a payment.
+`GET /api/admin/v1/properties/{propertyId}/reservations/{reservationId}/folio/balance` — a Manager reads what the ledger says about one Reservation. Read only. Cash is recorded by the separate route below (PR13B).
 
 - **Who and where.** The `ReservationFolioRead` permission: **Manager with a membership at that Property**. FrontDesk, a global website right and a Manager of another Property get `403`; no Staff session `401`. `LocalGate` mode does not serve the route (`404`).
 - **Gate.** `Booking:Folio:PropertyIds`, **empty by default = off everywhere** (`404` for every Property). Riverside is only the future rollout target: no Property id is committed here and the pilot is not on. A Property outside the list, an inactive one, a Reservation that does not exist or belongs to another Property, a Hold-sourced one and a non-VND one all return the same `404`.
@@ -228,6 +228,20 @@ Frontend plus catalog text only: no backend runtime, schema, route, gate or Open
 - **Reading `NotRecorded`.** `ledgerState: "NotRecorded"` with the three amounts `null` means the Reservation has **no RoomCharge** in its ledger: nothing is known about what is owed or paid. It does **not** mean unpaid, and it does not mean paid. Do not fall back to the booking's price.
 - **What does not count.** The booking's status (checked in, cancelled, no-show) is never read as collected, waived or refunded money: a cancelled booking keeps exactly the ledger it has. The numbers come only from the folio ledger (`IFolioReader` and `ReservationBalance.From`), never from `Reservation.TotalAmount`.
 - **Evidence (PR13A).** Integration tests on PostgreSQL 18.3 over HTTP (roles, Properties, gate, scope, ledger-derived numbers with a price that differs, a value above 2^53, `NotRecorded`, no write and no hint, OpenAPI), each new guard mutation-checked.
+
+## Staff cash payment (PR13B)
+
+`POST /api/admin/v1/properties/{propertyId}/reservations/{reservationId}/folio/cash-payments` with header `Idempotency-Key` (one canonical, non-empty UUID) and body `{"amount":"<digits>"}` — a Manager records cash **already received at the desk** as one Payment of the reservation's folio. Press it only after the money is in hand.
+
+- **Who and where.** The new `ReservationFolioPaymentRecord` permission: **Manager with a membership at that Property**, on the Staff write boundary (HTTPS, Staff cookie, one approved `Origin`, JSON). The read permission, FrontDesk and a global website right do not stand in for it (`403`; no session `401`).
+- **Both gates default to closed.** The Property must be listed in **both** `Booking:Folio:PropertyIds` and `Booking:Folio:CashPaymentPropertyIds` (each empty by default; a bad value stops the host naming the setting). A Property outside either, an inactive one, a reservation that is missing, of another Property, Hold-sourced or not VND, and `LocalGate` mode all answer the same `404`, before the header or body is read. Riverside is only the future rollout target: no Property id is committed and the pilot is not on.
+- **Body and header.** `amount` is a string of ASCII digits for a positive whole number of đồng without sign, fraction, space or leading zero, at most 9223372036854775807; a JSON number, an unknown member, a **repeated** `amount` (same or different value, spelled with an escape or another case) or a missing/duplicate/non-UUID key is `400`, always with the same fixed public message (`errors.request`): it never carries parser, binder or type text or the caller's input. The client sends no actor, time, currency, kind, reason or reference.
+- **What is recorded.** One `Payment` with the Staff session as actor and the server time, only for a Direct VND booking that is still Confirmed (a checked-in one is), whose folio is `Recorded`, with a positive balance and an amount that does not exceed it (a part payment or exactly what is due). Otherwise `409` and nothing is written (cancelled or no-show booking, `NotRecorded`, zero or negative balance, amount above the balance, key reused for another amount or Staff member). `201` for a new entry, `200` for a replay.
+- **Answer.** Exactly `reservationId`, `paymentEntryId`, `amount` (string), `currencyCode` (`VND`), `recordedAtUtc`. No balance, posting key, actor or guest data. Every answer is `Cache-Control: no-store`. Read the new balance with the PR13A route.
+- **When the result is unknown** (timeout, lost connection, a `5xx`): do **not** treat the money as not recorded and do **not** make a new key. Send the **same request with the same `Idempotency-Key`**: if it was recorded you get `200` with the original entry (same id and time, nothing written again), even after the balance reached zero or the booking was cancelled; if it was not, it is recorded now (`201`). A different amount or another Staff member with that key is `409`.
+- **Locks.** One READ COMMITTED transaction: the reservation's transition lock (the one cancel, check-in and no-show take), then the folio lock as the leaf; the booking state is re-read under them. A cancellation that is already running wins (the payment is `409`); a payment that is already running keeps its entry through the cancellation.
+- **Evidence (PR13B).** Integration tests on PostgreSQL 18.3 over HTTP: roles/Property/session/Origin matrix, both gates, scope, strict header and body, amounts and balances read back through PR13A, replay and conflicts, same-key and different-key races, cancel versus payment in both orders, a posting still in progress, a failed commit and a lost answer; each guard mutation-checked.
+- **Not in this release.** Refund or correction of a cash entry, a UI, card/QR/gateway payments, fees, receipts to the guest, e-mail or a board hint.
 
 ## Estimated arrival
 
@@ -246,6 +260,7 @@ Informational only: it never changes a hold, status, inventory, price, fee, canc
 | `Booking:ReservationManagement:SelfCancel:PropertyIds` | empty (off) | Properties where `POST /manage/cancel` works (PR12A); a bad value stops the host at start-up naming the setting. |
 | `Booking:ReservationManagement:ArrivalRequests:PropertyIds` | empty (off) | Properties where `POST /manage/arrival-requests` works (PR12C); a bad value stops the host at start-up naming the setting. |
 | `Booking:Folio:PropertyIds` | empty (off) | Properties where a Manager may `GET …/folio/balance` (PR13A); a bad value stops the host at start-up naming the setting. |
+| `Booking:Folio:CashPaymentPropertyIds` | empty (off) | Properties where a Manager may `POST …/folio/cash-payments` (PR13B); the Property must also be in `Booking:Folio:PropertyIds`; a bad value stops the host at start-up naming the setting. |
 | `Booking:ReservationManagement:RateLimiting:PermitLimit` / `WindowSeconds` | 10 / 60 | Per connection address (forwarded headers only from the configured trusted proxy), only on the exchange route; the host does not start unless both are positive. The 429 is `booking.rate-limited` (the `/api/v1/reservations` prefix wording), `no-store`. |
 | `Authentication:Cookie:SameSite` | `Lax` | Shared with the customer and antiforgery cookies. |
 
