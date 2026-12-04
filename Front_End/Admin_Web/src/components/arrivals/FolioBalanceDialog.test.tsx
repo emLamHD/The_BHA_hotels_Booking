@@ -269,17 +269,18 @@ describe("what a failure says", () => {
     ["Recorded carrying a null", (id: string) => ({ ...recorded(id, "1", "1", "0"), collectedAmount: null })],
     ["an extra member", (id: string) => ({ ...recorded(id, "1", "1", "0"), entries: [] })],
     ["a body that is not an object", () => ["x"]],
-  ])("a 200 with %s is rendered as nothing: an error with Đọc lại, never a figure", async (_, make) => {
+  ])("a 200 with %s is rendered as nothing: an error with Thử lại, never a figure", async (_, make) => {
     fetchMock.mockImplementation(async (url) => json(200, make(url.split("/reservations/")[1].split("/")[0])));
     await asManager();
     await open(1);
     expect(await screen.findByTestId("folio-balance-error")).toHaveTextContent("Không đọc được câu trả lời");
     for (const id of ["folio-balance-recorded", "folio-balance-not-recorded", "folio-receivable", "folio-balance-due"]) expect(screen.queryByTestId(id)).toBeNull();
     expect(screen.getByTestId("folio-balance-dialog").textContent).not.toMatch(/₫/);
-    expect(within(screen.getByTestId("folio-balance-reload")).getByRole("button")).toBeEnabled();
+    expect(within(screen.getByTestId("folio-balance-error")).getByRole("button", { name: "Thử lại" })).toBeEnabled();
+    expect(screen.queryByTestId("folio-balance-reload")).toBeNull(); // one way to read again after a failure: the error panel's own
   });
 
-  it("a network failure offers Đọc lại; pressing it sends one more GET, empties the view first, and shows the new answer", async () => {
+  it("a network failure offers Thử lại; pressing it sends one more GET, empties the view first, and shows the new answer", async () => {
     fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
     await asManager();
     await open();
@@ -288,7 +289,7 @@ describe("what a failure says", () => {
     const again = deferred<Response>();
     fetchMock.mockReturnValueOnce(again.promise);
 
-    await userEvent.click(within(screen.getByTestId("folio-balance-reload")).getByRole("button"));
+    await userEvent.click(within(screen.getByTestId("folio-balance-error")).getByRole("button", { name: "Thử lại" }));
 
     expect(await screen.findByTestId("folio-balance-loading")).toBeInTheDocument();
     expect(screen.queryByTestId("folio-balance-error")).toBeNull();

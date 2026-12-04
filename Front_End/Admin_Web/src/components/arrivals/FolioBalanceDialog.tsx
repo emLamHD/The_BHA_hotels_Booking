@@ -4,14 +4,14 @@
  * BHA-CHECKOUT-001-PR13C: "Xem số dư" on one Arrivals row. A Manager reads what the folio ledger says about ONE booking (PR13A). Read only: no form, no payment, no POST.
  *
  * Honest parts: the dialog is mounted per opening (the Arrivals list keys it by Staff, Property, booking and opening count), so it sends exactly one GET when it opens and none before; a read again happens only when
- * the Manager presses "Đọc lại". Closing it, switching booking/Property/Staff, signing out or leaving the page unmounts it: the read is aborted, the figures are gone, and an answer that arrives later (even after its
+ * the Manager presses "Đọc lại" (a shown balance) or "Thử lại" (after a failure). Closing it, switching booking/Property/Staff, signing out or leaving the page unmounts it: the read is aborted, the figures are gone, and an answer that arrives later (even after its
  * abort, even for the same booking opened again) is dropped by this mount's generation. Nothing is stored in the browser. Money is the server's string, shown by text only (never a JS number); a negative balance is an
  * overpayment; "NotRecorded" means the ledger has no charge yet — not 0 and not "unpaid". The server alone decides access: 403 and 404 are said as such, 404 without guessing why.
  */
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useWebsiteHost } from "@/components/website/WebsiteAccessGate";
-import { ActionButton, DialogActions, DialogShell } from "@/components/website/WebsiteUi";
+import { ActionButton, DialogActions, DialogShell, ErrorPanel, LoadingPanel } from "@/components/website/WebsiteUi";
 import { readFolioBalance, type FolioBalance } from "@/lib/api/folioBalance";
 import { showVnd } from "./arrivalFormat";
 
@@ -94,12 +94,9 @@ export default function FolioBalanceDialog({ propertyId, target, onClose }: { pr
         <p data-testid="folio-balance-booking">
           <span className="font-medium">{target.guestDisplayName}</span> · <span className="font-mono">{target.confirmationNumber}</span>
         </p>
-        {view.status === "loading" && (
-          <p role="status" data-testid="folio-balance-loading">Đang tải số dư…</p>
-        )}
-        {view.status === "error" && (
-          <p role="alert" data-testid="folio-balance-error" className="rounded-lg border border-error-300 bg-error-50 px-4 py-3 text-error-800 dark:border-error-500/30 dark:bg-error-500/10 dark:text-error-200">{view.message}</p>
-        )}
+        {/* The Admin's shared panels: the error one carries the "Thử lại" that reads again. */}
+        {view.status === "loading" && <div data-testid="folio-balance-loading"><LoadingPanel what="số dư folio" /></div>}
+        {view.status === "error" && <div data-testid="folio-balance-error"><ErrorPanel message={view.message} onRetry={reload} /></div>}
         {view.status === "ready" && view.balance.ledgerState === "NotRecorded" && (
           <div data-testid="folio-balance-not-recorded" className="rounded-lg border border-gray-200 px-4 py-3 dark:border-gray-800">
             <p className="font-medium text-gray-800 dark:text-white/90">Chưa ghi nhận số dư folio</p>
@@ -112,7 +109,7 @@ export default function FolioBalanceDialog({ propertyId, target, onClose }: { pr
         <p className="text-xs text-gray-500 dark:text-gray-400">Chỉ để xem, đọc từ sổ folio của máy chủ. Màn hình này không ghi nhận thu tiền.</p>
       </div>
       <DialogActions>
-        {view.status !== "loading" && <ActionButton testId="folio-balance-reload" variant="outline" onClick={reload}>Đọc lại</ActionButton>}
+        {view.status === "ready" && <ActionButton testId="folio-balance-reload" variant="outline" onClick={reload}>Đọc lại</ActionButton>}
         <ActionButton testId="folio-balance-close" onClick={onClose}>Đóng</ActionButton>
       </DialogActions>
     </DialogShell>
