@@ -44,12 +44,12 @@ How to read the evidence: everything below was **directly observed in this run**
 | D2 | Same request replayed (same key, token, body) | **PASS** | API |
 | D3 | Same key with another body; wrong expected price | **PASS** | API |
 | D4 | Property outside the pilot cannot be booked directly | **PASS** | API |
-| D5 | Confirmation mail fan-out (sink only) | **PASS** | API |
+| D5 | Confirmation mail fan-out (sink only) | **PASS** | UI booking + mail sink |
 | D6 | Direct rate limit (10 per 60 s per address) | **PASS** | API |
 | M1a | Guest opens the management link from the sink | **PASS** | UI (browser) |
-| M1b | Guest updates the estimated arrival (UI) | **PASS** | API |
+| M1b | Guest updates the estimated arrival (UI) | **PASS** | UI (browser) |
 | M1c | Management link is single use | **PASS** | API |
-| M2a | Guest sends AfterHoursArrival (UI) | **PASS** | API |
+| M2a | Guest sends AfterHoursArrival (UI) | **PASS** | UI (browser) |
 | M3a | FrontDesk reads the queue but cannot decide; Manager of another Property can do neither | **PASS** | API |
 | M3b | Manager of the Property approves the after-hours request (Admin UI); FrontDesk sees it read-only | **PASS** | UI (browser) |
 | M3c | Decision replay and the opposite decision | **PASS** | API |
@@ -154,11 +154,11 @@ How to read the evidence: everything below was **directly observed in this run**
 - Actual (direct observation, this run): canSelfCancel=true first=204 replay=204 status=Cancelled committedUnits 1->0; RT stock tomorrow 3->2; charges 1->1 payments 0; calendar +1; sink +0
 
 **N1 — No-show at 22:10 Asia/Ho_Chi_Minh (controlled clock): deadline 22:00 passed, no extension** — PASS
-- Expected: Manager: stale version 409, blank reason 400, then 200 NoShow; replay with the same version does not write again; charge kept (no refund or fee entry), unit and stock handled by the rule
-- Actual (direct observation, this run): clock=22:10; stale=409; blank=400; ok=200/{"reservationId":"<id>","outcome":"NoShow","noShowAtUtc":"2026-12-04T15:10:23.89828+00:0; again=200; status Confirmed->Cancelled noShow=true; units committed 1->0; active segments 0->0; 2BR stock 6->5; charges 1 payments 0; sink +0
+- Expected: Manager: stale version 409, blank reason 400, then 200 NoShow; a second call with the same version answers 200 (whether it wrote again was not measured); charge kept (no refund or fee entry), unit and stock handled by the rule
+- Actual (direct observation, this run): clock=22:10; stale=409; blank=400; ok=200/{"reservationId":"<id>","outcome":"NoShow","noShowAtUtc":"2026-12-04T15:10:23.89828+00:0; again=200; status Confirmed->Cancelled noShow=true; units committed 1->0; 2BR stock 6->5; charges 1 payments 0; sink +0
 
 **N2 — No-show replay and effects on stock** — PASS
-- Expected: second call with the same expectedVersion: replay (200) or 409, never a second write; the booking cannot be checked in or self-cancelled afterwards
+- Expected: second call with the same expectedVersion: 200 or 409; the booking cannot be checked in afterwards (self-cancel afterwards was not tried)
 - Actual (direct observation, this run): again=200; checkInAttempt=409
 
 **N3 — No-show before the APPROVED extension (22:30) although the base deadline (22:00) passed** — PASS
@@ -228,8 +228,8 @@ How to read the evidence: everything below was **directly observed in this run**
 ## 5. Observations worth knowing (all seen in this run)
 
 1. **Direct rate limit.** The default is 10 `POST /api/v1/reservations` per 60 seconds per connection address, and refusals count toward the window (D6). Batch creation by a script or a desk needs pacing; I had to pace my own fixtures. Whether guests behind the real front proxy share one counter depends on how forwarded addresses are trusted there — **not tested**, an inference only.
-2. **Self-cancel cutoff.** A Direct booking stores `CancellationCutoffUtc` = 14:00 Property time on the check-in date (07:00 UTC for Riverside). Cancel was offered and accepted at 13:50 on the check-in date and refused (`409 reservation.not-cancellable`, not offered on the page) at 14:05 (T2, T4). A same-day booking made in the afternoon was already past it (C4).
-3. **No-show ends the booking as `Cancelled` with `NoShowAtUtc` set.** The unit and the room segment are released (N1, N4), the committed 2BR units for that night dropped (6 → 5 after the first no-show), and the room charge entry stays. No fee, refund or Payment entry is created (fees and refunds are out of scope and have no path in the product yet).
+2. **Self-cancel cutoff.** On the Riverside demo seed, a Direct booking stores `CancellationCutoffUtc` = 14:00 Property time on the check-in date (07:00 UTC); whether that is a general rule or this seed's rate-plan setting was not checked. Cancel was offered and accepted at 13:50 on the check-in date and refused (`409 reservation.not-cancellable`, not offered on the page) at 14:05 (T2, T4). A same-day booking made in the afternoon was already past it (C4).
+3. **No-show ends the booking as `Cancelled` with `NoShowAtUtc` set.** The unit is released (N1, N4); the room segment was released in N4 (the assigned booking — N1's booking had no assignment, so its segment was not exercised), the committed 2BR units for that night dropped (6 → 5 after the first no-show), and the room charge entry stays. No fee, refund or Payment entry is created (fees and refunds are out of scope and have no path in the product yet).
 4. **An approved AfterHoursArrival extends the no-show deadline** to the requested instant (22:30). At 22:10 the Manager's no-show was refused (`409`) although 22:00 had passed; at 22:35 it succeeded (N3, N4, M3b).
 5. **Manager-only decisions.** FrontDesk can read the arrival-request queue and sees it read-only; only a Manager of the right Property can approve. A Manager of another Property gets 403 on the queue and on the decision (M3a, M3b). The same split holds for cash (F3), no-show (C3, N3) and check-in (FrontDesk may check in; a Manager of another Property may not — C1).
 6. **Cash.** Part payment then remainder produced one Payment per confirmation even on a double click (one POST); the balance went 1.600.000 → 1.000.000 → 0 and the record action disappeared at zero; an amount above the balance cannot be confirmed (F1). A response lost after the server committed showed "Chưa xác nhận được kết quả", a same-tab reload sent nothing, and the reconcile with the same key answered `200` with exactly one Payment in the ledger (F2). Every refusal in the matrix wrote nothing (F3).
@@ -264,7 +264,7 @@ All switches are configuration read at start-up: change, then restart every inst
 | `Booking:NoShowReminders:WorkerEnabled` and `DeliveryEnabled` off | The producer (no new due event, no digest row) and the delivery (guard refuses) | Events already queued stay `Pending`/`Completed`; nothing is recalled from a mailbox | R2 (producer observed over one scan interval) |
 | `SelfCancel`, `ArrivalRequests`, `Arrivals`, `NoShow`, `Cancellation` lists emptied | Each feature for the Property | — | **NOT RUN** individually |
 
-Order that stops the most with the least damage: `AcceptingNewReservations=false` (or empty the Direct list) → cash write → reminders → restart. Nothing already booked is cancelled by any switch; bookings and folio entries stay as they are (S2). Each switch only stops **new** operations; existing Holds and bookings continue.
+Suggested order for a Riverside-only rollback: empty `Booking:DirectCheckout:PropertyIds` (stops new bookings for that Property) → empty `Booking:Folio:CashPaymentPropertyIds` → turn the reminders off → restart every instance. `Booking:AcceptingNewReservations=false` is a **site-wide** stop (every Property, every new Hold and Direct booking), so treat it as an escalation, not the first step. Nothing already booked is cancelled by any switch; bookings and folio entries stay as they are (S2). Each switch only stops **new** operations; existing Holds and bookings continue.
 
 ### 6.3 Who does what
 
@@ -285,7 +285,7 @@ Order that stops the most with the least damage: `AcceptingNewReservations=false
 
 - A real mail provider and a real inbox; the digest e-mail body (R1 checks counts and addressing only, not the text); provider-failure and `NeedsReconciliation` paths.
 - Confirming an already-Active Hold after a switch; staff cancel (`Booking:Cancellation`); individual switch-off of SelfCancel, ArrivalRequests, Arrivals, NoShow, Cancellation, Folio read.
-- Check-in and no-show through a **browser** UI: they were driven through the Admin API; the browser covered the booking, `/manage`, the request approval and the cash dialog.
+- Check-in and no-show through a **browser** UI, and self-cancel through the `/manage` page (C1–C5, N1–N4, T1–T4 used the Admin API or a guest session over the API); the browser covered the booking, the `/manage` load, ETA and after-hours request, the request approval and the cash dialog.
 - Tab loss (closed tab / other browser) for cash; a digest split over several slots; a Property with more than two recipients; concurrency or load.
 - Admin_Web in same-origin proxy mode (direct mode only here).
 - Anything on a production-shaped database, backups, migrations, or the real front proxy.
