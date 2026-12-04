@@ -15,7 +15,9 @@
 
 ## 2. Verdict of the rehearsal
 
-**35 cases: 35 PASS, 0 FAIL.** No product defect was found and no runtime change was needed, so `diagnosing-bugs` was not triggered. Section 7 lists what this rehearsal did **not** run and what the Owner still has to settle before anyone could enable a real pilot. The rehearsal verdict (the flows behave as the runbooks say on this baseline) is separate from the rollout decision (not made here).
+**Cases with direct evidence: 35 PASS, 0 FAIL. Cases NOT RUN: 13** (section 4.2, X1–X13). No product defect was found and no runtime change was needed, so `diagnosing-bugs` was not triggered.
+
+Correction round (OC): D6 (rate limit) and S4 (global stop with a Hold) were re-run with real pass conditions in a rebuilt isolated stack, because the first versions could not fail (their histories are in 4.1), and every rollback statement in 6.2 was cut back to what was observed; statements that only come from a runbook are named as such and counted NOT RUN. Section 7 lists what the Owner still has to settle before anyone enables a real pilot. The rehearsal verdict (the exercised flows behave as the runbooks say on this baseline) is separate from the rollout decision (not made here).
 
 ## 3. Mode and setup
 
@@ -32,7 +34,7 @@
 | Property clock | Asia/Ho_Chi_Minh. Check-in time 14:00, no-show deadline 22:00 on the check-in date (Riverside seed). |
 | Controlled clock | The cases that depend on 22:00, 14:00 and the cancellation cutoff ran with a `LD_PRELOAD` shim that shifts the **API process's** realtime clock only. It was checked through the HTTP `Date` header before use (e.g. real 11:42 GMT answered as 15:10 GMT). The database `now()`, the sink, the browsers and the test scripts keep the real clock. Staff sessions were re-created after each shift. |
 
-Time points actually used (Asia/Ho_Chi_Minh, real clock unless marked): C1–C5, F1–F3, M1–M3, D1–D6 ran at 18:3x–18:5x on 2026-12-04; **shifted clock:** N1/N3 2026-12-04 22:10, N4 22:35, T1/T2 2026-12-05 13:50, T3/T4 14:05, R1 2026-12-05 22:03–22:12, R2 22:15–22:22, S1–S4 22:30–22:44.
+Time points actually used (Asia/Ho_Chi_Minh, real clock unless marked): C1–C5, F1–F3, M1–M3, D1–D5 ran at 18:3x–18:5x on 2026-12-04; **shifted clock:** N1/N3 2026-12-04 22:10, N4 22:35, T1/T2 2026-12-05 13:50, T3/T4 14:05, R1 2026-12-05 22:03–22:12, R2 22:15–22:22, S1–S3 22:30–22:44. **D6 and S4 were re-run afterwards** in a rebuilt isolated stack (same baseline build, a fresh PostgreSQL 18.3 container with the Riverside seed, only the Direct gate on, real clock, no Staff accounts and no mail sink needed); their original runs are described in 4.1 and are not used.
 
 ## 4. Cases
 
@@ -45,7 +47,7 @@ How to read the evidence: everything below was **directly observed in this run**
 | D3 | Same key with another body; wrong expected price | **PASS** | API |
 | D4 | Property outside the pilot cannot be booked directly | **PASS** | API |
 | D5 | Confirmation mail fan-out (sink only) | **PASS** | UI booking + mail sink |
-| D6 | Direct rate limit (10 per 60 s per address) | **PASS** | API |
+| D6 | Direct rate limit: a clean counter, 13 requests inside one 60-second window, then one after the window | **PASS** | API (public endpoints) |
 | M1a | Guest opens the management link from the sink | **PASS** | UI (browser) |
 | M1b | Guest updates the estimated arrival (UI) | **PASS** | UI (browser) |
 | M1c | Management link is single use | **PASS** | API |
@@ -74,7 +76,7 @@ How to read the evidence: everything below was **directly observed in this run**
 | S1 | Direct and cash-write gates off (restart), read gates on | **PASS** | API |
 | S2 | Existing bookings after the switch-off | **PASS** | API |
 | S3 | A guest retry of an already-committed booking after Direct was switched off | **PASS** | API |
-| S4 | Booking:AcceptingNewReservations=false (global stop for NEW Holds and NEW Direct) | **PASS** | API |
+| S4 | AcceptingNewReservations=false with a Hold that was Active before the switch | **PASS** | API (public endpoints) |
 
 
 ### 4.1 Evidence per case
@@ -99,10 +101,11 @@ How to read the evidence: everything below was **directly observed in this run**
 - Expected: guest mail with manage link + one mail per configured Property recipient without link; 3 deliveries Accepted; links never recorded
 - Actual (direct observation, this run): deliveries=booking-confirmation.guest:Accepted,booking-confirmation.staff:Accepted,booking-confirmation.staff:Accepted sink=mgr-r-notify:link=false,desk-r-notify:link=false,ui-guest:link=true
 
-**D6 — Direct rate limit (10 per 60 s per address)** — PASS
-- Expected: POSTs beyond the window are 429 booking.rate-limited and write nothing
-- Actual (direct observation, this run): 9 fixture POSTs answered 429 straight after 10 POSTs in the window; the Reservations table held exactly the 5 rows of the 201 answers (probe, D1, D2, EXT, STD) when counted, so the 429s wrote no row; repeated on the second batch (3 more 429 at ~8 s spacing, again no row)
-- Note: default PermitLimit 10 / WindowSeconds 60 per connection address; refusals count toward the window. Operational: bulk fixture or desk-side batch creation needs pacing; Customer_Web guests share the address only behind a proxy (forwarded headers trusted only from the configured proxy).
+**D6 — Direct rate limit: a clean counter, 13 requests inside one 60-second window, then one after the window** — PASS
+- Expected: requests 1-10 -> 201; requests 11-13 -> 429 booking.rate-limited; the Reservations table gains exactly 10 rows (none from the 429s); a request after the window -> 201
+- Actual (direct observation, rerun): fresh API process, single connection address (loopback); order: #1=201 #2=201 #3=201 #4=201 #5=201 #6=201 #7=201 #8=201 #9=201 #10=201 #11=429/booking.rate-limited #12=429/booking.rate-limited #13=429/booking.rate-limited; whole burst took 2220 ms; rows before=0, after #10=10, after #11-#13=10, after the burst=10; retry-after header on 429: absent; 62 s later request #14=201; rows now=11 (+11); RoomCharge entries +11
+- Limit: conclusion limited to the connection address tried; behaviour behind the real proxy (forwarded addresses, shared guest address) is NOT RUN
+- History: the first draft of this case (scratch script, earlier in the rehearsal) ended its pass condition with `|| true`, so it could not fail; it was then replaced by a hand-written row whose text asserted row counts nobody had measured around the 429s. Neither is used as evidence. The 429 statuses seen while creating fixtures (9, then 3) were observed but not row-counted. This result is from a rerun in a rebuilt isolated stack (fresh API process, clean counter).
 
 **M1a — Guest opens the management link from the sink** — PASS
 - Expected: link exchanged once (200), fragment removed from the address, page shows this booking Confirmed, total and balance due equal
@@ -219,21 +222,39 @@ How to read the evidence: everything below was **directly observed in this run**
 - Expected: replay answered 200 with the same reservation (replay is answered before the switches); nothing written
 - Actual (direct observation, this run): status=200 same=true delta={}
 
-**S4 — Booking:AcceptingNewReservations=false (global stop for NEW Holds and NEW Direct)** — PASS
-- Expected: new Direct 503 booking.closed; a replay of a committed booking still 200; nothing written
-- Actual (direct observation, this run): newDirect=503/booking.closed; replay=200; newHold=503/booking.closed; delta={}
-- Note: new-Hold request shape was a best-effort probe; see report
+**S4 — AcceptingNewReservations=false with a Hold that was Active before the switch** — PASS
+- Expected: new Hold -> 503 booking.closed; new Direct -> 503 booking.closed; nothing written; the already-Active Hold still confirms (201) into exactly one Confirmed Hold-sourced reservation, with no room charge and no ReservationConfirmed event; a replay of the confirm answers 200 and writes nothing
+- Actual (direct observation, rerun): Hold created before the restart: 201 status Active (s4a); at the start of this step DB Hold=Active, expires 2026-12-04 12:48:50.634354+00 UTC, API clock Fri, 04 Dec 2026 12:34:23 GMT; new Hold=503/booking.closed; new Direct=503/booking.closed; counters after the two refusals: {} (empty = nothing written); Hold still Active; confirm=201; Hold now Confirmed; Hold-sourced reservations 0->1; that reservation: Confirmed/Hold; reservations +1, RoomCharge entries +0, ReservationConfirmed events +0; confirm replay=200 delta={}
+- Limit: Direct gate on, the other pilot gates and the mail sink were off in this step; Hold created with the public API of this build
+- History: the first version of this case (profile `full`+`p2off`+`closed`, shifted clock) had a pass condition `(hold.status === 503 || "NOT RUN")`, which is always truthy, so its Hold part was not actually checked, and it never exercised Hold confirmation. It also observed a replay of a committed Direct booking → 200 and a new Direct → 503 under the switch; those two observations stand as earlier-round observations, but this rerun replaces the case.
 
+### 4.2 Cases NOT RUN (no evidence in this rehearsal)
+
+| Case | What was not tried | Source of the expectation |
+|---|---|---|
+| X1 | Holds keep working while only the Direct list is empty | `docs/runbooks/BHA-CHECKOUT-001-direct-booking-api.md` ("Turning Direct off does not turn Holds off") |
+| X2 | Guest management, Staff operations and cash while `Booking:AcceptingNewReservations=false` | same runbook ("Neither switch stops: reading, cancelling, a replay …") |
+| X3 | The Direct list and the cash-write list each emptied **alone** (S1 emptied both in one restart) | — |
+| X4 | `Booking:Folio:PropertyIds` emptied (balance 404, dialog) | `docs/runbooks/BHA-CHECKOUT-001-reservation-management.md` (PR13C/PR13D) |
+| X5 | `SelfCancel`, `ArrivalRequests`, `Arrivals`, `NoShow`, `Cancellation` lists emptied one by one | same runbook |
+| X6 | Reminder delivery guard with `DeliveryEnabled=false` and already-queued events | `docs/runbooks/BHA-CHECKOUT-001-no-show-reminder.md` |
+| X7 | Rate limit behind the real front proxy / a shared guest address (D6 tried one loopback connection address only) | — |
+| X8 | A real mail provider and inbox, the digest e-mail body, provider-failure and `NeedsReconciliation` paths | `docs/runbooks/BHA-CHECKOUT-001-transactional-email-outbox.md` |
+| X9 | Staff cancel (`Booking:Cancellation`) | `docs/runbooks/BHA-CHECKOUT-001-reservation-management.md` |
+| X10 | Check-in, no-show and self-cancel through browser pages (C, N, T used the Admin API or a guest session over the API) | — |
+| X11 | Cash tab loss (closed tab / other browser) | `docs/runbooks/BHA-CHECKOUT-001-reservation-management.md`, PR13D "Limit (operational)" |
+| X12 | Admin_Web same-origin proxy mode, load, production-shaped data, backups, the real proxy | — |
+| X13 | A digest split over several 5-minute slots, or a Property with more than two recipients | `docs/runbooks/BHA-CHECKOUT-001-no-show-reminder.md` |
 
 ## 5. Observations worth knowing (all seen in this run)
 
-1. **Direct rate limit.** The default is 10 `POST /api/v1/reservations` per 60 seconds per connection address, and refusals count toward the window (D6). Batch creation by a script or a desk needs pacing; I had to pace my own fixtures. Whether guests behind the real front proxy share one counter depends on how forwarded addresses are trusted there — **not tested**, an inference only.
+1. **Direct rate limit.** On a fresh API process and one connection address (loopback), 13 requests inside one window gave `#1–#10` → 201 and `#11–#13` → `429 booking.rate-limited`; the Reservations table gained exactly 10 rows (the 429s wrote nothing); a request 62 seconds later was `201` again; no `Retry-After` header was present (D6). The conclusion stops at the address tried: behaviour behind the real proxy or for guests sharing an address is **NOT RUN** (X7). Batch creation by a script or a desk needs pacing.
 2. **Self-cancel cutoff.** On the Riverside demo seed, a Direct booking stores `CancellationCutoffUtc` = 14:00 Property time on the check-in date (07:00 UTC); whether that is a general rule or this seed's rate-plan setting was not checked. Cancel was offered and accepted at 13:50 on the check-in date and refused (`409 reservation.not-cancellable`, not offered on the page) at 14:05 (T2, T4). A same-day booking made in the afternoon was already past it (C4).
 3. **No-show ends the booking as `Cancelled` with `NoShowAtUtc` set.** The unit is released (N1, N4); the room segment was released in N4 (the assigned booking — N1's booking had no assignment, so its segment was not exercised), the committed 2BR units for that night dropped (6 → 5 after the first no-show), and the room charge entry stays. No fee, refund or Payment entry is created (fees and refunds are out of scope and have no path in the product yet).
 4. **An approved AfterHoursArrival extends the no-show deadline** to the requested instant (22:30). At 22:10 the Manager's no-show was refused (`409`) although 22:00 had passed; at 22:35 it succeeded (N3, N4, M3b).
 5. **Manager-only decisions.** FrontDesk can read the arrival-request queue and sees it read-only; only a Manager of the right Property can approve. A Manager of another Property gets 403 on the queue and on the decision (M3a, M3b). The same split holds for cash (F3), no-show (C3, N3) and check-in (FrontDesk may check in; a Manager of another Property may not — C1).
 6. **Cash.** Part payment then remainder produced one Payment per confirmation even on a double click (one POST); the balance went 1.600.000 → 1.000.000 → 0 and the record action disappeared at zero; an amount above the balance cannot be confirmed (F1). A response lost after the server committed showed "Chưa xác nhận được kết quả", a same-tab reload sent nothing, and the reconcile with the same key answered `200` with exactly one Payment in the ledger (F2). Every refusal in the matrix wrote nothing (F3).
-7. **Switch-off behaves as the runbooks say** (section 6.2): new Direct bookings and new cash are refused, reads keep working, nothing already written changes, and a guest's retry of something already committed is still answered.
+7. **Switch-off:** what was observed for each switch, and what is only a runbook statement, is in section 6.2 (S1–S4, R2; X1–X6 NOT RUN).
 8. Incidental: the Riverside 2BR RoomType has six rooms; the seventh same-night request answered `409 reservation.rooms-unavailable` (no row written).
 
 ## 6. Rollout, rollback and who does what
@@ -248,23 +269,25 @@ These are **checklists for the Owner's decision**, derived from the runbooks and
 4. Public origins: `Booking:ConfirmationEmail:CustomerWebOrigin`, the Admin HTTPS origin, and `Cors:AdminOrigins` (including the cash `Idempotency-Key` preflight from PR13D0) match the real hosts.
 5. Real Staff accounts (Manager, FrontDesk) with memberships for that Property, created through the Staff CLI; the Manager group is small and trained (6.3).
 6. The Property's check-in time, no-show deadline and timezone are the real ones (this rehearsal used the Riverside seed: 14:00 / 22:00 / Asia/Ho_Chi_Minh).
-7. Every API instance runs the same build; the settings are read at start-up, so each instance is restarted after any change.
+7. Every API instance runs the same build; per the runbooks the settings are read at start-up, so each instance is restarted after any change (the rehearsal always restarted; running without a restart was not tried).
 8. Reminder digest stays **off** until the provider and recipients are confirmed (a digest to the wrong people cannot be recalled).
 
-### 6.2 Rollback — what each switch stops and does not stop
+### 6.2 Rollback — what each switch was observed to do
 
-All switches are configuration read at start-up: change, then restart every instance. Verified in this rehearsal unless marked.
+All switches are configuration; every change in this rehearsal was followed by a restart (the runbooks say the settings are read at start-up — a rollout should do the same on **every** instance). Each row separates what was **observed here** from what is **only a runbook statement** (source named, NOT RUN). S1 emptied the Direct list and the cash-write list in the **same** restart, so their effects are attributed by endpoint (each refused on its own route), not by toggling one switch alone (X3).
 
-| Switch | Stops | Does not stop | Evidence |
-|---|---|---|---|
-| `Booking:DirectCheckout:PropertyIds` emptied | **New** Direct bookings for the Property: `409 checkout.direct-unavailable`, nothing written | Replay of a booking already committed (`200`, same reservation); reads; the guest's management of existing bookings; Staff operations; Holds | S1, S3, S2 (Holds: runbook text only) |
-| `Booking:Folio:CashPaymentPropertyIds` emptied | New cash records: `404`, no Payment | Balance reads (own read gate); existing Payment entries are untouched | S1, S2 |
-| `Booking:Folio:PropertyIds` emptied | Balance reads and, with them, the Admin dialog's cash action | — | **NOT RUN** (PR13D smoke covered write-off with read-on only) |
-| `Booking:AcceptingNewReservations=false` | **Every new** Hold and **new** Direct booking, all Properties: `503 booking.closed` | Replay of a committed booking (`200`), guest management, Staff operations, cash; per the runbook also confirming a Hold that is already Active | S4 (new Hold and new Direct observed; Active-Hold confirmation NOT RUN) |
-| `Booking:NoShowReminders:WorkerEnabled` and `DeliveryEnabled` off | The producer (no new due event, no digest row) and the delivery (guard refuses) | Events already queued stay `Pending`/`Completed`; nothing is recalled from a mailbox | R2 (producer observed over one scan interval) |
-| `SelfCancel`, `ArrivalRequests`, `Arrivals`, `NoShow`, `Cancellation` lists emptied | Each feature for the Property | — | **NOT RUN** individually |
+| Switch | Observed to stop | Observed NOT to stop | Runbook statement only (NOT RUN) | Evidence |
+|---|---|---|---|---|
+| `Booking:DirectCheckout:PropertyIds` emptied (with the cash list, S1) | New Direct booking: `409 checkout.direct-unavailable`, nothing written | Replay of a committed booking (`200`, same reservation); the guest's `/manage` exchange and read of an existing booking; Staff **reads** (balance, Arrivals queue, check-in state) | Holds keep working (X1); Staff write operations afterwards were not tried | S1, S2, S3 |
+| `Booking:Folio:CashPaymentPropertyIds` emptied (with the Direct list, S1) | New cash record: `404`, no Payment | Balance read `200`; the 3 existing Payments and both paid balances unchanged | — | S1, S2 |
+| `Booking:Folio:PropertyIds` emptied | — | — | Balance read and the dialog's cash action stop (X4) | not run |
+| `Booking:AcceptingNewReservations=false` | New Hold: `503 booking.closed`; new Direct booking: `503 booking.closed`; nothing written | Confirming a Hold that was **Active before the switch**: `201`, one Confirmed Hold-sourced reservation, no room charge, no `ReservationConfirmed` event; replay of that confirm `200`, nothing written; (earlier round) replay of a committed Direct booking `200` | Guest management, Staff operations and cash keep working (X2) | S4 |
+| Reminder worker and delivery off (restart without the reminder gates) | The producer: over one 5-minute scan interval a booking already past its deadline produced no `ReviewDue` event, no digest row, no mail | — | The delivery guard refuses with `DeliveryEnabled=false`; queued events stay as they are; nothing is recalled from a mailbox (X6). Worker and delivery were switched off together, not one by one | R2 |
+| `SelfCancel`, `ArrivalRequests`, `Arrivals`, `NoShow`, `Cancellation` lists emptied | — | — | Each feature stops for the Property (X5) | not run |
 
-Suggested order for a Riverside-only rollback: empty `Booking:DirectCheckout:PropertyIds` (stops new bookings for that Property) → empty `Booking:Folio:CashPaymentPropertyIds` → turn the reminders off → restart every instance. `Booking:AcceptingNewReservations=false` is a **site-wide** stop (every Property, every new Hold and Direct booking), so treat it as an escalation, not the first step. Nothing already booked is cancelled by any switch; bookings and folio entries stay as they are (S2). Each switch only stops **new** operations; existing Holds and bookings continue.
+What a switch-off did to **existing** data was observed only for the Direct + cash-write restart (S2: 17 room charges, 3 Payments and the guest's access to an existing booking unchanged) and for the global stop with one Active Hold (S4). For every other switch the effect on existing bookings is not observed here.
+
+Suggested order for a Riverside-only rollback (a recommendation derived from scope — Property-scoped first, site-wide last — not an observed sequence): empty `Booking:DirectCheckout:PropertyIds` → empty `Booking:Folio:CashPaymentPropertyIds` → turn the reminders off → restart every instance. `Booking:AcceptingNewReservations=false` is a **site-wide** stop (every Property, every new Hold and Direct booking): an escalation, not the first step.
 
 ### 6.3 Who does what
 
@@ -281,14 +304,7 @@ Suggested order for a Riverside-only rollback: empty `Booking:DirectCheckout:Pro
 
 ## 7. Not run, limits, and open blockers before any real pilot
 
-**Not run in this rehearsal**
-
-- A real mail provider and a real inbox; the digest e-mail body (R1 checks counts and addressing only, not the text); provider-failure and `NeedsReconciliation` paths.
-- Confirming an already-Active Hold after a switch; staff cancel (`Booking:Cancellation`); individual switch-off of SelfCancel, ArrivalRequests, Arrivals, NoShow, Cancellation, Folio read.
-- Check-in and no-show through a **browser** UI, and self-cancel through the `/manage` page (C1–C5, N1–N4, T1–T4 used the Admin API or a guest session over the API); the browser covered the booking, the `/manage` load, ETA and after-hours request, the request approval and the cash dialog.
-- Tab loss (closed tab / other browser) for cash; a digest split over several slots; a Property with more than two recipients; concurrency or load.
-- Admin_Web in same-origin proxy mode (direct mode only here).
-- Anything on a production-shaped database, backups, migrations, or the real front proxy.
+**Not run in this rehearsal:** see section 4.2 (X1–X13); they are counted NOT RUN, not PASS.
 
 **Limits of the evidence**
 
@@ -306,4 +322,4 @@ Suggested order for a Riverside-only rollback: empty `Booking:DirectCheckout:Pro
 
 ## 8. Cleanliness
 
-Before the commit the stack was stopped (API, Customer_Web, Admin_Web, forwarders, mail sink), the database container removed, and the scratch directory with passwords, the management links (kept only in the sink's side file), cookies, screenshots and logs deleted. No secret, link, token, cookie or raw log is in Git. The diff is two documentation files.
+Before each commit the stack was stopped (API, Customer_Web, Admin_Web, forwarders, mail sink), the database container removed, and the scratch directory with passwords, the management links (kept only in the sink's side file), cookies, screenshots and logs deleted; the stack rebuilt for the D6/S4 rerun was removed the same way. No secret, link, token, cookie or raw log is in Git. The diff is two documentation files.
