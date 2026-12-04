@@ -183,9 +183,9 @@ Chỉ ghi điều có trên trang. "NOT FOUND ON PAGE" nghĩa là các trang đ�
 
 `PaymentAttempts.Status` ∈ {`Initiated`, `AwaitingPayment`, `Confirmed`, `Expired`, `Cancelled`, `Failed`, `NeedsReview`}. Sổ `FolioEntries` **không đổi schema**.
 
-### 4.2a Điều PR14A đã cài (nền miền) và những chỗ lệch/làm rõ so với §4.2–§4.4 `[CODE PR14A]`
+### 4.2a Điều PR14A/PR14B đã cài (nền miền, rồi ba bảng) và những chỗ lệch/làm rõ so với §4.2–§4.4 `[CODE PR14A, PR14B]`
 
-PR14 được chia hai lát theo OC. **PR14A (lát này)**: miền `TheBha.Domain/Payments/` (`PaymentAmountRules`, `PaymentAttempt`, `PaymentTransaction`, `PaymentProviderEvent`) và port `TheBha.Application/Payments/IPaymentGateway.cs` (chỉ interface: không adapter, không DI, không gọi mạng). **PR14B (lát sau, từ merge SHA xanh của PR14A)**: ba bảng §4.2, mapping, migration `Down` từ chối khi còn dữ liệu, phân loại ba bảng trong Content Pack, test PostgreSQL. **Trong PR14A chưa có bảng, migration hay mapping nào**; các CHECK/UNIQUE/FK của §4.2 là mục tiêu của PR14B.
+PR14 được chia hai lát theo OC. **PR14A (đã merge)**: miền `TheBha.Domain/Payments/` (`PaymentAmountRules`, `PaymentAttempt`, `PaymentTransaction`, `PaymentProviderEvent`) và port `TheBha.Application/Payments/IPaymentGateway.cs` (chỉ interface: không adapter, không DI, không gọi mạng). **PR14B (lát này)**: ba bảng §4.2 (`PaymentAttempts`, `PaymentTransactions`, `PaymentProviderEvents`), mapping, migration `20261204190533_AddOnlinePaymentFoundation` (cộng thêm; `Down` từ chối khi còn dữ liệu ở bất kỳ bảng nào), phân loại ba bảng là `Transactional` trong Content Pack và test PostgreSQL. Không có route, worker, adapter, backfill hay thay đổi booking/folio hiện có.
 
 Đã cài ở miền (có unit test):
 
@@ -204,7 +204,9 @@ PR14 được chia hai lát theo OC. **PR14A (lát này)**: miền `TheBha.Domai
 4. Thêm so với bảng §4.2, để PR14B ánh xạ: `PaymentTransaction.OriginalKind` (luôn `Charge` khi có `OriginalTransactionId`, để khóa ngoại ghép chỉ trỏ được vào charge), `CreatedAtUtc`/`UpdatedAtUtc`/`Version` trên giao dịch.
 5. Attempt bắt đầu cùng lúc với hold của nó: `CreatedAtUtc`/`ExpiresAtUtc` lấy từ hold. PR15 phải tạo hold và attempt trong một transaction với một lần đọc đồng hồ.
 
-**Chưa chạy (không thuộc lát này):** mọi đường runtime, khóa advisory, route, cổng, webhook, hoàn tiền, và toàn bộ phần persistence/migration (PR14B).
+**Cơ sở dữ liệu tự bảo vệ (PR14B, có test từng nhóm trên PostgreSQL 18.3):** mọi Id/hash là hex đúng độ dài; đúng một chủ sở hữu attempt (tài khoản XOR hash khách); `Option`/`Status`/tiền tệ VND/`RulesVersion`; `PayableAmount` đúng công thức V1 (30% làm tròn lên, tối đa tổng) và `TotalAmount` trong miền; `Confirmed` khi và chỉ khi có `ReservationId`; hạn attempt cố định 15 phút; khóa ngoại ghép theo Property tới `InventoryHolds` và `Reservations` (hold/đơn của Property khác bị từ chối); một attempt cho một hold, một cho một đơn, một cho một cặp (scope, key), một cho một `(Provider, ProviderReference)`; charge bắt buộc có mã giao dịch của cổng và `Disposition`, refund bắt buộc có `RefundRequestKey` (duy nhất), dấu vết yêu cầu và charge gốc, mã cổng của refund có thể chưa có; refund không thể trỏ vào refund (`OriginalKind` + khóa ngoại ghép `(OriginalTransactionId, OriginalKind) → (Id, Kind)`); `0 ≤ RefundedTotal ≤ RefundReservedTotal ≤ Amount` trên charge; `Applied` cần dòng sổ duy nhất; sự kiện cổng chỉ có hash, chữ ký không hợp lệ không thể ở trạng thái đã xử lý, `(Provider, ProviderEventId)` duy nhất. `Down` khóa ba bảng `ACCESS EXCLUSIVE ... NOWAIT` (cùng quy ước các `Down` có bảo vệ dữ liệu khác), từ chối khi còn dòng ở bất kỳ bảng nào và không xóa gì để cho qua.
+
+**Chưa chạy (không thuộc lát này):** mọi đường runtime, khóa advisory, route, cổng, webhook, hoàn tiền; tạo attempt và chặn route Hold công khai (PR15); chốt tiền, chuyển tồn sang Direct, tiền về (PR16); adapter thật (PR17); hoàn tiền (PR18). Những invariant nhiều hàng ở mục "Phải do transaction có khóa" ở trên **không** do cơ sở dữ liệu giữ.
 
 ### 4.3 Nguồn số tiền và snapshot giá
 
@@ -427,7 +429,7 @@ Tên và phạm vi gốc của PR14–PR18 **chưa xác minh** (§1.3); đây l�
 
 Không lát nào được bật pilot. Rollout Riverside và merchant onboarding là các bước riêng sau PR18.
 
-## 6. Ma trận test `[PROPOSED]` (`[NOT RUN]`, trừ các ca miền của PR14A ghi ở §4.2a; T-M1 thuộc PR14B)
+## 6. Ma trận test `[PROPOSED]` (`[NOT RUN]`, trừ các ca miền của PR14A ghi ở §4.2a; T-M1 và các ràng buộc cơ sở dữ liệu của §4.2a thuộc PR14B, đã có test)
 
 | ID | Ca | Kỳ vọng | PR |
 |---|---|---|---|
@@ -464,7 +466,7 @@ Không lát nào được bật pilot. Rollout Riverside và merchant onboarding
 | T-F2 | Trả toàn phần | `B = 0`; không có hành động thu | PR16 |
 | T-F3 | Hoàn > khoản đã thu; hoàn hai lần cùng key | Quota chặn; no-op | PR18 |
 | T-S1 | Self-cancel/no-show/hủy Staff với đơn đã thu | Theo D8/D12; không im lặng giữ tiền | PR16/18 |
-| T-M1 | Migration up/down, đơn cũ | Checksum cũ đúng; `Down` từ chối khi còn dữ liệu (ở **từng** trong ba bảng) | PR14B |
+| T-M1 | Migration up/down, đơn cũ | Checksum cũ đúng; `Down` từ chối khi còn dữ liệu (ở **từng** trong ba bảng) | PR14B (đã có test: `PaymentFoundationMigrationTests`) |
 | T-A1 | Rate limit tạo attempt, giới hạn số attempt đang mở theo địa chỉ/email | Chặn tích tồn; 429 không ghi gì | PR15 |
 | T-E1 | Email xác nhận cho đơn online | Một email; nội dung phản ánh đã thu/còn thu | PR16/17 |
 
