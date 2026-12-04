@@ -4,8 +4,8 @@ import { call, type WebsiteResult } from "./website";
  * BHA-CHECKOUT-001-PR13D: the Admin client of the Manager's cash payment record (`POST /api/admin/v1/properties/{propertyId}/reservations/{reservationId}/folio/cash-payments`, PR13B). The body is exactly
  * `{"amount":"<whole dong>"}` and the one `Idempotency-Key` header carries a canonical UUID: no actor, currency or time is ever sent. Access, the pilot and the Manager permission are the server's call.
  *
- * Money stays a string end to end. A 201 or 200 counts as "recorded" only when its body is exactly the PR13B receipt for THIS booking and THE amount that was sent; anything else that came back with a 2xx is
- * "not confirmed". The POST carries no AbortSignal on purpose: an abort cannot say whether the server got the request, so a late answer is dropped by the caller instead.
+ * Money stays a string end to end. A 201 or 200 counts as "recorded" only when its body is exactly the PR13B receipt for THIS booking and THE amount that was sent; anything else that came back with a 2xx (a 202, a 204, a wrong
+ * receipt) is "not confirmed". The POST carries no AbortSignal on purpose: an abort cannot say whether the server got the request, so a late answer is dropped by the caller instead.
  */
 
 export interface CashReceipt {
@@ -54,7 +54,8 @@ export const postCashPayment = (propertyId: string, reservationId: string, amoun
   call<CashReceipt>("POST", `/api/admin/v1/properties/${encodeURIComponent(propertyId)}/reservations/${encodeURIComponent(reservationId)}/folio/cash-payments`, { amount }, {
     write: true,
     headers: { "Idempotency-Key": key },
-    parse: (data) => parseCashReceipt(data, reservationId, amount),
+    // Only a 201 (new entry) or a 200 (the first receipt again) can be "recorded"; any other 2xx, whatever its body, is "not confirmed".
+    parse: (data, _headers, status) => (status === 200 || status === 201 ? parseCashReceipt(data, reservationId, amount) : null),
   });
 
 /** What one send came to. `unknown` is the only kind that says nothing about the ledger. */

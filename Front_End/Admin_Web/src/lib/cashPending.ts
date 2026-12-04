@@ -40,8 +40,8 @@ function parse(name: string, text: string | null): PendingCash | null {
 
 const names = (store: Storage, prefix: string): string[] => Array.from({ length: store.length }, (_, i) => store.key(i)).filter((k): k is string => k !== null && k.startsWith(prefix));
 
-/** Records whose FIRST send is on the wire right now (this tab, in memory only). */
-const firstSends = new Set<string>();
+/** Records whose FIRST send is on the wire right now (this tab, in memory only): name -> the key of that send, so another attempt under the same name is never taken for it. */
+const firstSends = new Map<string, string>();
 
 export type Gate =
   | { state: "free" }
@@ -60,7 +60,7 @@ export function gateFor(staffAccountId: string, propertyId: string, reservationI
     const stored = store.getItem(own);
     if (stored !== null) {
       const record = parse(own, stored);
-      return record ? { state: "own", record, firstSend: firstSends.has(own) } : { state: "storage" };
+      return record ? { state: "own", record, firstSend: firstSends.get(own) === record.key } : { state: "storage" };
     }
     return names(store, head(propertyId, reservationId)).length > 0 ? { state: "other" } : { state: "free" };
   } catch {
@@ -74,7 +74,7 @@ export function pendingOf(staffAccountId: string, propertyId: string): PendingCa
     const store = window.sessionStorage;
     return names(store, head(propertyId))
       .map((name) => parse(name, store.getItem(name)))
-      .filter((r): r is PendingCash => r !== null && lower(r.staffAccountId) === lower(staffAccountId) && !firstSends.has(nameOf(r)));
+      .filter((r): r is PendingCash => r !== null && lower(r.staffAccountId) === lower(staffAccountId) && firstSends.get(nameOf(r)) !== r.key);
   } catch {
     return null;
   }
@@ -105,15 +105,26 @@ export function savePending(record: PendingCash): boolean {
   }
 }
 
+/** Marks, or un-marks, THIS send (its key) as the first one on the wire; un-marking never touches another attempt's mark under the same name. */
 export function markFirstSend(record: PendingCash, on: boolean): void {
-  if (on) firstSends.add(nameOf(record));
-  else firstSends.delete(nameOf(record));
+  const name = nameOf(record);
+  if (on) firstSends.set(name, record.key);
+  else if (firstSends.get(name) === record.key) firstSends.delete(name);
   changed();
 }
 
+const sameTuple = (a: PendingCash, b: PendingCash) => nameOf(a) === nameOf(b) && a.amount === b.amount && a.key === b.key;
+
+/**
+ * Drops the stored record only while it is still exactly the tuple that was sent (Staff, Property, booking, amount and key). A record that is missing, corrupt, unreadable or belongs to another attempt —
+ * a late answer of attempt A, with attempt B stored under the same name — stays untouched.
+ */
 export function clearPending(record: PendingCash): void {
   try {
-    window.sessionStorage.removeItem(nameOf(record));
+    const store = window.sessionStorage;
+    const name = nameOf(record);
+    const stored = parse(name, store.getItem(name));
+    if (stored && sameTuple(stored, record)) store.removeItem(name);
   } catch {
     // Nothing more can be done: the tuple stays, and the next gate check says so.
   }

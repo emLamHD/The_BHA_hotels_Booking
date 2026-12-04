@@ -11,7 +11,7 @@
  * kết quả": the tuple stays, no new attempt for that booking is allowed in this tab, and the balance cannot settle it — only "Đối chiếu bằng lần gửi cũ", which sends the SAME booking, amount and key again (the server then answers
  * the first receipt, or records it for the first time if it never got the earlier request). Reconcile never looks at the balance and never edits the amount.
  *
- * A late answer for a view that is gone is not shown, but its storage outcome still applies (a valid receipt, or a definite refusal of a first send, ends the attempt), so nothing is left locked for no reason.
+ * A late answer for a view that is gone is not shown, but its storage outcome still applies (a valid receipt, or a definite refusal of a first send, ends the attempt), so nothing is left locked for no reason. It only ever drops the tuple that was sent: if another attempt is stored under the same name by then, that one stays.
  */
 
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";

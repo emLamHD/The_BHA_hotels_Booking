@@ -97,6 +97,13 @@ describe("a receipt is exactly the PR13B one for this booking and this amount", 
     for (const body of [null, undefined, "x", 3, [], [RECEIPT]]) expect(parseCashReceipt(body, R, "500000")).toBeNull();
   });
 
+  it.each([[202], [203], [206], [226]])("a %s with a perfectly valid receipt is not 'recorded' either: only 200 and 201 are", async (status) => {
+    vi.stubGlobal("fetch", respond(status, RECEIPT));
+    expect(toCashOutcome(await postCashPayment("p1", R, "500000", KEY))).toEqual({ kind: "unknown" });
+    vi.stubGlobal("fetch", respond(204));
+    expect(toCashOutcome(await postCashPayment("p1", R, "500000", KEY))).toEqual({ kind: "unknown" });
+  });
+
   it("a 2xx with such a body is not 'recorded': it is an unknown result", async () => {
     vi.stubGlobal("fetch", respond(201, { ...RECEIPT, amount: "1" }));
     expect(toCashOutcome(await postCashPayment("p1", R, "500000", KEY))).toEqual({ kind: "unknown" });

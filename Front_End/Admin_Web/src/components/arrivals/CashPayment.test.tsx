@@ -353,6 +353,29 @@ describe("a recorded payment", () => {
   });
 });
 
+describe("only a 200 or a 201 can be recorded", () => {
+  it.each([[202], [203], [206]])("a %s with a valid receipt is unconfirmed: the tuple stays, nothing is shown as recorded, and a reconcile with the same key settles it", async (status) => {
+    postHandler.mockImplementationOnce(async (url, init) => json(status, commit(url, init)));
+    await asManager();
+    await openDialog();
+    await startCash("500000");
+    await confirm();
+
+    await inScope().findByTestId("cash-unconfirmed");
+    expect(inScope().queryByTestId("cash-receipt")).toBeNull();
+    expect(document.body.textContent).not.toContain("Đã ghi nhận tiền mặt.");
+    expect(pendingOf(STAFF_A, "p2")).toHaveLength(1);
+    expect(inScope().queryByTestId("cash-open")).toBeNull(); // no new attempt for this booking
+    const key = header(posts()[0] as [string, RequestInit], "Idempotency-Key");
+
+    await userEvent.click(btn("cash-reconcile")); // the default handler answers 201 with the receipt
+    await inScope().findByTestId("cash-receipt");
+    expect(posts()).toHaveLength(2);
+    expect(header(posts()[1] as [string, RequestInit], "Idempotency-Key")).toBe(key);
+    expect(pendingOf(STAFF_A, "p2")).toEqual([]);
+  });
+});
+
 describe("a refusal of the first send ends the attempt, and is said without the server's text", () => {
   it.each([
     [400, "Máy chủ báo yêu cầu không hợp lệ."],

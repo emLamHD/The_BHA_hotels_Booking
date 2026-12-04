@@ -54,6 +54,58 @@ describe("saving and finding the tuple", () => {
   });
 });
 
+describe("clearing only ever drops the tuple that was sent", () => {
+  const stored = () => sessionStorage.getItem(sessionStorage.key(0) as string);
+
+  it.each([
+    ["another key", { key: "ffffffff-ffff-4fff-bfff-ffffffffffff" }],
+    ["another amount", { amount: "999" }],
+  ])("a record under the same name with %s is left alone", (_, other) => {
+    savePending(record(other));
+    const before = stored();
+    clearPending(record());
+    expect(stored()).toBe(before);
+    expect(gateFor(A, P, R1)).toMatchObject({ state: "own", record: record(other) });
+  });
+
+  it("a missing record stays missing and another booking's, Staff's or Property's record is not touched", () => {
+    savePending(record({ reservationId: R2 }));
+    savePending(record({ staffAccountId: B }));
+    clearPending(record());
+    expect(sessionStorage.length).toBe(2);
+  });
+
+  it("something corrupt under the name is kept, so the gate still says storage", () => {
+    savePending(record());
+    const name = sessionStorage.key(0) as string;
+    sessionStorage.setItem(name, "{not json");
+    clearPending(record());
+    expect(sessionStorage.getItem(name)).toBe("{not json");
+    expect(gateFor(A, P, R1)).toEqual({ state: "storage" });
+  });
+
+  it("an unreadable storage is not changed and does not throw", () => {
+    savePending(record());
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new DOMException("denied", "SecurityError");
+    });
+    expect(() => clearPending(record())).not.toThrow();
+    vi.restoreAllMocks();
+    expect(sessionStorage.length).toBe(1);
+  });
+
+  it("the end of an earlier first send does not take the mark of a newer one under the same name", () => {
+    const newer = record({ amount: "777", key: "ffffffff-ffff-4fff-bfff-ffffffffffff" });
+    savePending(newer);
+    markFirstSend(newer, true);
+    markFirstSend(record(), false); // the late end of the earlier attempt
+    expect(gateFor(A, P, R1)).toMatchObject({ state: "own", firstSend: true });
+    expect(pendingOf(A, P)).toEqual([]);
+    markFirstSend(newer, false);
+    expect(pendingOf(A, P)).toEqual([newer]);
+  });
+});
+
 describe("who sees what", () => {
   it("another Staff member's tuple for the same booking is only 'other': nothing of it is in the answer", () => {
     savePending(record({ staffAccountId: B }));

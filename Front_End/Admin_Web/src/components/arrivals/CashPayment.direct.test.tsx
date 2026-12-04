@@ -155,6 +155,54 @@ describe("an answer that arrives after its view is gone", () => {
     expect(screen.queryByTestId("cash-failed")).toBeNull();
   });
 
+  const B_KEY = "ffffffff-ffff-4fff-bfff-ffffffffffff";
+  /** Attempt A is on the wire; it is ended elsewhere and a NEWER attempt B (same Staff, Property, booking) is stored before A's answer arrives. */
+  const replaceWithNewer = () => {
+    sessionStorage.clear();
+    expect(savePending({ staffAccountId: A, propertyId: "p2", reservationId: R1, amount: "777777", key: B_KEY })).toBe(true);
+  };
+
+  it.each([
+    ["a valid 201", () => json(201, receipt)],
+    ["a valid 200", () => json(200, receipt)],
+    ["a 409", () => json(409)],
+    ["a 403", () => json(403)],
+    ["a 401", () => json(401)],
+  ])("the late answer of attempt A (%s) leaves attempt B's stored tuple, its gate and the view alone", async (_, answerOf) => {
+    const answer = deferred<Response>();
+    await sendAndLeave(answer, (view) => view.rerender(dialog(B))); // A's view is gone
+    replaceWithNewer();
+    const stored = sessionStorage.getItem(sessionStorage.key(0) as string);
+    answer.resolve(answerOf());
+    await settle();
+    expect(sessionStorage.getItem(sessionStorage.key(0) as string)).toBe(stored);
+    expect(pendingOf(A, "p2")).toEqual([expect.objectContaining({ key: B_KEY, amount: "777777" })]);
+    expect(host.onUnauthenticated).not.toHaveBeenCalled();
+    expect(host.onDenied).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("cash-receipt")).toBeNull();
+    expect(screen.queryByTestId("cash-failed")).toBeNull();
+  });
+
+  it("the late answer of the same tuple still ends the original attempt and changes no old view", async () => {
+    const answer = deferred<Response>();
+    await sendAndLeave(answer, (view) => view.rerender(dialog(B)));
+    answer.resolve(json(201, receipt));
+    await settle();
+    expect(sessionStorage.length).toBe(0);
+    expect(screen.queryByTestId("cash-receipt")).toBeNull();
+    expect(document.body.textContent).not.toContain("Đã ghi nhận tiền mặt.");
+    expect(host.onUnauthenticated).not.toHaveBeenCalled();
+  });
+
+  it("an unknown result of attempt A does not touch attempt B either", async () => {
+    const answer = deferred<Response>();
+    await sendAndLeave(answer, (view) => view.unmount());
+    replaceWithNewer();
+    answer.resolve(json(503));
+    await settle();
+    expect(pendingOf(A, "p2")).toEqual([expect.objectContaining({ key: B_KEY })]);
+  });
+
   it("an unknown result after the view is gone keeps the tuple, so the owner can still reconcile", async () => {
     const answer = deferred<Response>();
     await sendAndLeave(answer, (view) => view.unmount());
