@@ -339,6 +339,56 @@ public sealed partial class ReservationCheckInTests
         Assert.Empty(_hints);
     }
 
+    [Fact]
+    public async Task A_repeated_amount_member_is_a_400_whatever_its_value_escape_or_case_and_a_single_one_still_records()
+    {
+        using var rig = await StartAsync();
+        var (id, _) = await BookAsync(rig, "cp-dup");
+        var (host, client) = CashHost();
+        using var _ = host;
+        using var __ = client;
+        var manager = await LoginOnAsync(client, Manager);
+        var before = await WrittenStateAsync();
+        _hints.Clear();
+        var wrong = new List<string>();
+
+        // The first body is the one that mattered: two different amounts, both valid and both within the 1,500,000 due.
+        foreach (var body in new[]
+        {
+            """{"amount":"100000","amount":"900000"}""", """{"amount":"100000","amount":"100000"}""", """{"amount":"100000","a\u006dount":"900000"}""", """{"\u0061mount":"100000","amount":"900000"}""",
+            """{"amount":"100000","Amount":"900000"}""", """{"AMOUNT":"100000","amount":"900000"}""", """{"amount":null,"amount":"100000"}""", """{"amount":"100000","amount":null}""",
+            """{"amount":"100000","amount":900000}""", """{"amount":"100000","amount":"900000","amount":"700000"}"""
+        })
+        {
+            var response = await client.SendAsync(CashReq(PropertyId, id, manager, Guid.NewGuid().ToString(), body));
+            var text = await response.Content.ReadAsStringAsync();
+            var errors = JsonDocument.Parse(text).RootElement.TryGetProperty("errors", out var found) ? found.EnumerateObject().ToArray() : [];
+            var fixedMessage = errors.Length == 1 && errors[0].Name == "request" &&
+                               errors[0].Value.EnumerateArray().Select(value => value.GetString()).SequenceEqual([TheBha.Api.Controllers.AdminReservationFolioPaymentController.InvalidRequestMessage]);
+            var clean = !new[] { "100000", "900000", "700000", "TheBha", "System.", "Path:", "LineNumber" }.Any(text.Contains);
+            if (response.StatusCode != HttpStatusCode.BadRequest || response.Content.Headers.ContentType?.MediaType != "application/problem+json" ||
+                !response.Headers.GetValues("Cache-Control").SequenceEqual(["no-store"]) || !fixedMessage || !clean)
+            {
+                wrong.Add($"{(int)response.StatusCode} <= {body} :: {text.Replace('\n', ' ')}");
+            }
+        }
+
+        Assert.Empty(wrong);
+        Assert.Equal(before, await WrittenStateAsync()); // no entry, and nothing else
+        Assert.Equal(0, await PaymentsAsync(id));
+        Assert.Empty(_hints);
+
+        // One amount member is still fine, however the name is spelled.
+        foreach (var (body, amount) in new[] { ("""{"amount":"100000"}""", "100000"), ("""{"Amount":"110000"}""", "110000"), ("""{"a\u006dount":"120000"}""", "120000") })
+        {
+            var created = await client.SendAsync(CashReq(PropertyId, id, manager, Guid.NewGuid().ToString(), body));
+            Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+            Assert.Equal(amount, (await JsonAsync(created)).GetProperty("amount").GetString());
+        }
+
+        Assert.Equal(3, await PaymentsAsync(id));
+    }
+
     // ---- what it writes -----------------------------------------------------------------------------------------------------------
 
     [Fact]

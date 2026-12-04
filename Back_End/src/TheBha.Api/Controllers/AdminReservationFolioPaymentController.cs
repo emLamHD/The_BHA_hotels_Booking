@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
@@ -9,8 +10,8 @@ using TheBha.Application.Bookings;
 
 namespace TheBha.Api.Controllers;
 
-/// <summary>The body: exactly <c>amount</c>, a string of decimal digits for a positive whole number of đồng that fits a 64-bit integer. An unknown member, a JSON number or any other shape is a 400, so no actor, time, currency, kind, reason or reference can be sent.</summary>
-[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+/// <summary>The body: exactly one <c>amount</c> member, a string of decimal digits for a positive whole number of đồng that fits a 64-bit integer. An unknown member, a repeated one, a JSON number or any other shape is a 400, so no actor, time, currency, kind, reason or reference can be sent.</summary>
+[JsonConverter(typeof(StaffCashPaymentRequestConverter))]
 public sealed class StaffCashPaymentApiRequest
 {
     [Required]
@@ -39,6 +40,51 @@ public sealed class FolioCashPaymentGateFilter(FolioPilot readGate, FolioCashPay
 
         await next();
     }
+}
+
+/// <summary>
+/// BHA-CHECKOUT-001-PR13B.C2: reads the body token by token so a repeated <c>amount</c> is seen before the deserializer would keep only the last one. The name is compared after JSON unescaping and ignoring case, exactly as
+/// the binder matches a property, so <c>"a\u006dount"</c> and <c>"Amount"</c> count as the same member as <c>"amount"</c>. Exactly one member of that name, with a string (or null, which the validation refuses) value, and no other
+/// member: anything else throws, and the 400 of this action says only its one fixed message. Only this DTO uses it, so the shared JSON options are untouched.
+/// </summary>
+public sealed class StaffCashPaymentRequestConverter : JsonConverter<StaffCashPaymentApiRequest>
+{
+    public override StaffCashPaymentApiRequest Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType != JsonTokenType.StartObject)
+        {
+            throw new JsonException("The body must be a JSON object.");
+        }
+
+        string? amount = null;
+        var seen = false;
+        while (reader.Read())
+        {
+            if (reader.TokenType == JsonTokenType.EndObject)
+            {
+                return new StaffCashPaymentApiRequest { Amount = amount };
+            }
+
+            if (seen || !string.Equals(reader.GetString(), "amount", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new JsonException("The body must have exactly one amount member and nothing else.");
+            }
+
+            seen = true;
+            reader.Read();
+            amount = reader.TokenType switch
+            {
+                JsonTokenType.String => reader.GetString(),
+                JsonTokenType.Null => null,
+                _ => throw new JsonException("amount must be a string.")
+            };
+        }
+
+        throw new JsonException("The body is not complete.");
+    }
+
+    public override void Write(Utf8JsonWriter writer, StaffCashPaymentApiRequest value, JsonSerializerOptions options) =>
+        throw new NotSupportedException("The cash-payment request is only ever read.");
 }
 
 /// <summary>
