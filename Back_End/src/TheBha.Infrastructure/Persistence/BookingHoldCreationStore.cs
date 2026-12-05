@@ -174,6 +174,12 @@ internal sealed class BookingHoldCreationStore(
         {
             await transaction.RollbackAsync(cancellationToken);
             dbContext.ChangeTracker.Clear();
+
+            // The row that won is read again under the key's lock in a new transaction and put through the same replay decision as the two lookups above (a payment attempt's hold is never replayed): nothing decided before the rollback is reused.
+            await using var recovery = await dbContext.Database.BeginTransactionAsync(cancellationToken);
+            await AcquireLockAsync(
+                BookingAdvisoryLockKeys.ForIdempotency(request.IdempotencyKeyHash),
+                cancellationToken);
             var existing = await FindExistingAsync(
                 request.IdempotencyKeyHash,
                 cancellationToken);
@@ -182,10 +188,11 @@ internal sealed class BookingHoldCreationStore(
                 throw;
             }
 
-            return existing.RequestFingerprint == request.RequestFingerprint
-                ? BookingHoldCreationResult.Replayed(Map(existing, null))
-                : BookingHoldCreationResult.Conflict(
-                    "The Idempotency-Key was already used for a different booking request.");
+            return await CompleteReplayAsync(
+                recovery,
+                existing,
+                request.RequestFingerprint,
+                cancellationToken);
         }
     }
 
@@ -204,13 +211,19 @@ internal sealed class BookingHoldCreationStore(
     private Task AcquireLockAsync(long lockKey, CancellationToken cancellationToken) =>
         AdvisoryLockCoordinator.AcquireKeyAsync(dbContext, lockKey, cancellationToken);
 
-    private static async Task<BookingHoldCreationResult> CompleteReplayAsync(
+    /// <summary>
+    /// The one replay decision of the public create route (both lookups and the unique-violation recovery use it). A hold that a payment attempt references is internal (S2 §4.5): it is answered exactly as a different request
+    /// under the same key, so the caller learns neither its id nor that it exists, and it is never mapped. The row is not filtered out of the lookup: that would read as "no such key" and create a replacement hold.
+    /// </summary>
+    private async Task<BookingHoldCreationResult> CompleteReplayAsync(
         Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction transaction,
         InventoryHold existing,
         string requestFingerprint,
         CancellationToken cancellationToken)
     {
-        var result = existing.RequestFingerprint == requestFingerprint
+        var replayable = existing.RequestFingerprint == requestFingerprint &&
+            !await dbContext.PaymentAttempts.AnyAsync(attempt => attempt.HoldId == existing.Id, cancellationToken);
+        var result = replayable
             ? BookingHoldCreationResult.Replayed(Map(existing, null))
             : BookingHoldCreationResult.Conflict(
                 "The Idempotency-Key was already used for a different booking request.");
