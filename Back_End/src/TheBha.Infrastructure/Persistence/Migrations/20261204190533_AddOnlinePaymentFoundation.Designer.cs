@@ -2037,7 +2037,7 @@ namespace TheBha.Infrastructure.Persistence.Migrations
 
                             t.HasCheckConstraint("CK_PaymentAttempts_Reservation", "(\"Status\" = 'Confirmed') = (\"ReservationId\" IS NOT NULL)");
 
-                            t.HasCheckConstraint("CK_PaymentAttempts_Rules", "\"RulesVersion\" >= 1 AND (\"RulesVersion\" <> 1 OR \"PayableAmount\" = CASE \"Option\" WHEN 'Full' THEN \"TotalAmount\" ELSE LEAST(\"TotalAmount\", (\"TotalAmount\" * 30 + 99) / 100) END)");
+                            t.HasCheckConstraint("CK_PaymentAttempts_Rules", "\"RulesVersion\" = 1 AND \"PayableAmount\" = CASE \"Option\" WHEN 'Full' THEN \"TotalAmount\" ELSE LEAST(\"TotalAmount\", (\"TotalAmount\" * 30 + 99) / 100) END");
 
                             t.HasCheckConstraint("CK_PaymentAttempts_Session", "\"Status\" <> 'AwaitingPayment' OR \"ProviderSessionRef\" IS NOT NULL");
 
@@ -2223,7 +2223,7 @@ namespace TheBha.Infrastructure.Persistence.Migrations
 
                             t.HasCheckConstraint("CK_PaymentTransactions_Provider", "btrim(\"Provider\") <> '' AND btrim(\"ProviderReference\") <> '' AND (\"ProviderTransactionId\" IS NULL OR btrim(\"ProviderTransactionId\") <> '')");
 
-                            t.HasCheckConstraint("CK_PaymentTransactions_RefundShape", "\"Kind\" <> 'Refund' OR (\"RefundStatus\" IS NOT NULL AND \"RefundRequestKey\" IS NOT NULL AND btrim(\"RefundRequestKey\") <> '' AND \"RequestFingerprint\" IS NOT NULL AND \"OriginalTransactionId\" IS NOT NULL AND \"OriginalKind\" = 'Charge' AND \"Disposition\" IS NULL AND \"AttemptId\" IS NULL AND \"FolioEntryId\" IS NULL AND \"RefundReservedTotal\" IS NULL AND \"RefundedTotal\" IS NULL)");
+                            t.HasCheckConstraint("CK_PaymentTransactions_RefundShape", "\"Kind\" <> 'Refund' OR (\"RefundStatus\" IS NOT NULL AND \"RefundRequestKey\" IS NOT NULL AND btrim(\"RefundRequestKey\") <> '' AND \"RequestFingerprint\" IS NOT NULL AND \"OriginalTransactionId\" IS NOT NULL AND \"OriginalKind\" IS NOT NULL AND \"OriginalKind\" = 'Charge' AND \"Disposition\" IS NULL AND \"AttemptId\" IS NULL AND \"FolioEntryId\" IS NULL AND \"RefundReservedTotal\" IS NULL AND \"RefundedTotal\" IS NULL)");
 
                             t.HasCheckConstraint("CK_PaymentTransactions_RefundStatus", "\"RefundStatus\" IN ('Requested', 'Submitted', 'Succeeded', 'Failed', 'Cancelled')");
 

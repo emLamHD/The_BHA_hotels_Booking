@@ -179,6 +179,8 @@ public sealed partial class ReservationCheckInMigrationTests
             ("CK_PaymentAttempts_Rules", [("PayableAmount", "299")]),
             ("CK_PaymentAttempts_Rules", [("Option", "'Full'"), ("PayableAmount", "999")]), // Full collects the whole total
             ("CK_PaymentAttempts_Rules", [("RulesVersion", "0")]),
+            ("CK_PaymentAttempts_Rules", [("Option", "'Full'"), ("RulesVersion", "2"), ("PayableAmount", "300")]), // a later rule set is not accepted by this schema: Full with a collected amount that is not the total
+            ("CK_PaymentAttempts_Rules", [("RulesVersion", "2")]), // not even with the Rule-set-1 amount: the version is locked to 1 until a migration says otherwise
             ("CK_PaymentAttempts_Reservation", [("Status", "'Confirmed'")]), // confirmed with no reservation
             ("CK_PaymentAttempts_Reservation", [("ReservationId", Txt(seed.UsdDirectId.ToString()))]), // a reservation on an attempt that is not confirmed
             ("CK_PaymentAttempts_Session", [("Status", "'AwaitingPayment'")]),
@@ -194,7 +196,9 @@ public sealed partial class ReservationCheckInMigrationTests
             Assert.Equal(("23514", name), refused);
         }
 
-        Assert.Equal(2, await ScalarAsync<long>("""SELECT count(*) FROM "PaymentAttempts" """));
+        var fourth = await NewHoldAsync(context, seed.PropertyId);
+        Assert.Null(await RawAsync(_connectionString, AttemptRow(p, fourth.Id, ("Option", "'Full'"), ("PayableAmount", "1000")))); // the valid Full case still goes in (version 1, the whole total)
+        Assert.Equal(3, await ScalarAsync<long>("""SELECT count(*) FROM "PaymentAttempts" """));
     }
 
     [Fact]
@@ -247,6 +251,7 @@ public sealed partial class ReservationCheckInMigrationTests
             ("CK_PaymentTransactions_ChargeShape", ChargeRow(("RefundRequestKey", "'x'"))),
             ("CK_PaymentTransactions_ChargeShape", ChargeRow(("OriginalTransactionId", Txt(charge.ToString())), ("OriginalKind", "'Charge'"))),
             ("CK_PaymentTransactions_RefundShape", RefundRow(charge, "Charge", ("OriginalTransactionId", "NULL"), ("OriginalKind", "NULL"))), // a refund always points at a charge
+            ("CK_PaymentTransactions_RefundShape", RefundRow(charge, "Charge", ("OriginalKind", "NULL"))), // ... with OriginalKind = Charge set: a NULL kind would skip the composite foreign key (MATCH SIMPLE) and a NULL in the check is not a refusal
             ("CK_PaymentTransactions_RefundShape", RefundRow(charge, "Charge", ("RefundRequestKey", "NULL"))),
             ("CK_PaymentTransactions_RefundShape", RefundRow(charge, "Charge", ("RequestFingerprint", "NULL"))),
             ("CK_PaymentTransactions_RefundShape", RefundRow(charge, "Charge", ("Disposition", "'Pending'"))), // charge columns on a refund

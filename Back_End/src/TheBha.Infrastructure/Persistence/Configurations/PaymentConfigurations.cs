@@ -41,10 +41,10 @@ internal sealed class PaymentAttemptConfiguration : IEntityTypeConfiguration<Pay
             table.HasCheckConstraint(
                 "CK_PaymentAttempts_Amounts",
                 $"\"PayableAmount\" > 0 AND \"PayableAmount\" <= \"TotalAmount\" AND \"TotalAmount\" <= {PaymentAmountRules.MaxTotalAmount}");
-            // Rule set 1 (D1 + D3): Full collects the total; Deposit30 collects min(total, ceil(30% of total)). The database holds the server's formula, so no row can carry an amount the server did not decide.
+            // Rule set 1 (D1 + D3): Full collects the total; Deposit30 collects min(total, ceil(30% of total)). The database holds the server's formula and accepts only version 1 (a later rule set needs its own migration), so no row can carry an amount the server did not decide.
             table.HasCheckConstraint(
                 "CK_PaymentAttempts_Rules",
-                "\"RulesVersion\" >= 1 AND (\"RulesVersion\" <> 1 OR \"PayableAmount\" = CASE \"Option\" WHEN 'Full' THEN \"TotalAmount\" ELSE LEAST(\"TotalAmount\", (\"TotalAmount\" * 30 + 99) / 100) END)");
+                "\"RulesVersion\" = 1 AND \"PayableAmount\" = CASE \"Option\" WHEN 'Full' THEN \"TotalAmount\" ELSE LEAST(\"TotalAmount\", (\"TotalAmount\" * 30 + 99) / 100) END");
             table.HasCheckConstraint("CK_PaymentAttempts_Reservation", "(\"Status\" = 'Confirmed') = (\"ReservationId\" IS NOT NULL)");
             table.HasCheckConstraint("CK_PaymentAttempts_Session", "\"Status\" <> 'AwaitingPayment' OR \"ProviderSessionRef\" IS NOT NULL");
             table.HasCheckConstraint(
@@ -128,13 +128,13 @@ internal sealed class PaymentTransactionConfiguration : IEntityTypeConfiguration
             table.HasCheckConstraint(
                 "CK_PaymentTransactions_ReviewReasonSet",
                 "\"ReviewReason\" IN ('AttemptTerminal', 'SecondCharge', 'Mismatch', 'UnknownReference', 'NoStockLate', 'OutsideWindow', 'RefundMismatch')");
-            // A charge has the gateway's transaction id, a disposition and both totals, and nothing of a refund; a refund is the reverse and always points at a charge (OriginalKind makes the composite foreign key refuse a refund as its target).
+            // A charge has the gateway's transaction id, a disposition and both totals, and nothing of a refund; a refund is the reverse and always points at a charge (OriginalKind, tested explicitly as NOT NULL and Charge, makes the composite foreign key refuse a refund as its target and cannot be skipped by a NULL).
             table.HasCheckConstraint(
                 "CK_PaymentTransactions_ChargeShape",
                 "\"Kind\" <> 'Charge' OR (\"ProviderTransactionId\" IS NOT NULL AND \"Disposition\" IS NOT NULL AND \"RefundReservedTotal\" IS NOT NULL AND \"RefundedTotal\" IS NOT NULL AND \"RefundStatus\" IS NULL AND \"RefundRequestKey\" IS NULL AND \"RequestFingerprint\" IS NULL AND \"OriginalTransactionId\" IS NULL AND \"OriginalKind\" IS NULL)");
             table.HasCheckConstraint(
                 "CK_PaymentTransactions_RefundShape",
-                "\"Kind\" <> 'Refund' OR (\"RefundStatus\" IS NOT NULL AND \"RefundRequestKey\" IS NOT NULL AND btrim(\"RefundRequestKey\") <> '' AND \"RequestFingerprint\" IS NOT NULL AND \"OriginalTransactionId\" IS NOT NULL AND \"OriginalKind\" = 'Charge' AND \"Disposition\" IS NULL AND \"AttemptId\" IS NULL AND \"FolioEntryId\" IS NULL AND \"RefundReservedTotal\" IS NULL AND \"RefundedTotal\" IS NULL)");
+                "\"Kind\" <> 'Refund' OR (\"RefundStatus\" IS NOT NULL AND \"RefundRequestKey\" IS NOT NULL AND btrim(\"RefundRequestKey\") <> '' AND \"RequestFingerprint\" IS NOT NULL AND \"OriginalTransactionId\" IS NOT NULL AND \"OriginalKind\" IS NOT NULL AND \"OriginalKind\" = 'Charge' AND \"Disposition\" IS NULL AND \"AttemptId\" IS NULL AND \"FolioEntryId\" IS NULL AND \"RefundReservedTotal\" IS NULL AND \"RefundedTotal\" IS NULL)");
             table.HasCheckConstraint("CK_PaymentTransactions_Fingerprint", $"\"RequestFingerprint\" IS NULL OR \"RequestFingerprint\" ~ {PaymentSql.Hash}");
             table.HasCheckConstraint(
                 "CK_PaymentTransactions_RefundTotals",
