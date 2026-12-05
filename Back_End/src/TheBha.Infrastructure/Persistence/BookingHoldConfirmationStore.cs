@@ -30,12 +30,14 @@ internal sealed class BookingHoldConfirmationStore(
                 .ThenInclude(item => item.Nights)
                 .Include(x => x.PromotionApplication)
                 .SingleOrDefaultAsync(item => item.Id == holdId, cancellationToken);
+            // The hold of a payment attempt is internal (S2 §4.5): refused under the same lock, before the replay below can return a reservation.
             if (hold is null ||
                 !IsOwner(
                     hold.CustomerAccountId,
                     hold.GuestAccessTokenHash,
                     customerAccountId,
-                    guestAccessTokenHash))
+                    guestAccessTokenHash) ||
+                await dbContext.PaymentAttempts.AnyAsync(attempt => attempt.HoldId == holdId, cancellationToken))
             {
                 return await RollbackResultAsync(
                     transaction,
@@ -115,31 +117,57 @@ internal sealed class BookingHoldConfirmationStore(
             await transaction.RollbackAsync(cancellationToken);
             dbContext.ChangeTracker.Clear();
 
+            // What committed in between is read again under the hold's lock in a new transaction, and the owner and the payment-attempt guard are asked again before anything is returned: they may have changed since the first check.
+            await using var recovery = await dbContext.Database.BeginTransactionAsync(cancellationToken);
+            await AcquireLockAsync(
+                BookingAdvisoryLockKeys.ForHoldTransition(holdId),
+                cancellationToken);
             var reloadedHold = await dbContext.InventoryHolds
                 .AsNoTracking()
                 .Include(item => item.Items)
                 .ThenInclude(item => item.Nights)
                 .Include(x => x.PromotionApplication)
                 .SingleOrDefaultAsync(item => item.Id == holdId, cancellationToken);
+            if (reloadedHold is null ||
+                !IsOwner(
+                    reloadedHold.CustomerAccountId,
+                    reloadedHold.GuestAccessTokenHash,
+                    customerAccountId,
+                    guestAccessTokenHash) ||
+                await dbContext.PaymentAttempts.AnyAsync(attempt => attempt.HoldId == holdId, cancellationToken))
+            {
+                return await RollbackResultAsync(
+                    recovery,
+                    BookingHoldConfirmationResult.NotFound(
+                        "The requested Hold does not exist."),
+                    cancellationToken);
+            }
+
             var existing = await dbContext.Reservations
                 .AsNoTracking()
                 .Include(item => item.Units)
                 .ThenInclude(unit => unit.Nights)
                 .Include(x => x.PromotionApplication)
                 .SingleOrDefaultAsync(item => item.SourceHoldId == holdId, cancellationToken);
-            if (reloadedHold is null || existing is null)
+            if (existing is null)
             {
                 throw;
             }
 
             if (!reloadedHold.IsCoherentReservation(existing))
             {
-                return BookingHoldConfirmationResult.Conflict(
-                    "The Hold cannot be confirmed: existing confirmation state is " +
-                    "inconsistent.");
+                return await RollbackResultAsync(
+                    recovery,
+                    BookingHoldConfirmationResult.Conflict(
+                        "The Hold cannot be confirmed: existing confirmation state is " +
+                        "inconsistent."),
+                    cancellationToken);
             }
 
-            return BookingHoldConfirmationResult.Replayed(Map(existing));
+            return await RollbackResultAsync(
+                recovery,
+                BookingHoldConfirmationResult.Replayed(Map(existing)),
+                cancellationToken);
         }
     }
 

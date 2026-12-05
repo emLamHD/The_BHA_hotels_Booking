@@ -17,6 +17,8 @@ internal sealed class BookingHoldReadStore(TheBhaDbContext dbContext) : IBooking
             .ThenInclude(item => item.Nights)
             .Include(x => x.PromotionApplication)
             .Where(item => item.Id == holdId)
+            // The hold of a payment attempt is internal (S2 §4.5): it answers as a hold that does not exist, whoever asks.
+            .Where(item => !dbContext.PaymentAttempts.Any(attempt => attempt.HoldId == item.Id))
             .Where(item =>
                 (customerAccountId != null && item.CustomerAccountId == customerAccountId) ||
                 (guestAccessTokenHash != null &&
