@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
 using TheBha.Domain.Blog;
 using TheBha.Domain.Bookings;
+using TheBha.Domain.Payments;
 using TheBha.Infrastructure.Identity;
 using TheBha.Domain.Promotions;
 using TheBha.Domain.Properties;
@@ -21,6 +22,9 @@ public sealed class TheBhaDbContext(DbContextOptions<TheBhaDbContext> options)
     public DbSet<InventoryHoldItemNight> InventoryHoldItemNights => Set<InventoryHoldItemNight>();
     public DbSet<Reservation> Reservations => Set<Reservation>();
     public DbSet<FolioEntry> FolioEntries => Set<FolioEntry>();
+    public DbSet<PaymentAttempt> PaymentAttempts => Set<PaymentAttempt>();
+    public DbSet<PaymentTransaction> PaymentTransactions => Set<PaymentTransaction>();
+    public DbSet<PaymentProviderEvent> PaymentProviderEvents => Set<PaymentProviderEvent>();
     public DbSet<ReservationCreationRequest> ReservationCreationRequests => Set<ReservationCreationRequest>();
     public DbSet<ReservationManagementLink> ReservationManagementLinks => Set<ReservationManagementLink>();
     public DbSet<ReservationManagementSession> ReservationManagementSessions => Set<ReservationManagementSession>();

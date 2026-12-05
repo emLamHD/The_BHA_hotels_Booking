@@ -1895,6 +1895,347 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("TheBha.Domain.Payments.PaymentAttempt", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("CurrencyCode")
+                        .IsRequired()
+                        .HasMaxLength(3)
+                        .HasColumnType("character(3)")
+                        .IsFixedLength();
+
+                    b.Property<Guid?>("CustomerAccountId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("ExpiresAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("GuestAccessTokenHash")
+                        .HasMaxLength(64)
+                        .HasColumnType("character(64)")
+                        .IsFixedLength();
+
+                    b.Property<Guid>("HoldId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("KeyHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character(64)")
+                        .IsFixedLength();
+
+                    b.Property<DateTimeOffset?>("ObservedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<long?>("ObservedPaidTotal")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("Option")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<long>("PayableAmount")
+                        .HasColumnType("bigint");
+
+                    b.Property<Guid>("PropertyId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("ProviderReference")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("ProviderSessionRef")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<string>("RequestFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character(64)")
+                        .IsFixedLength();
+
+                    b.Property<Guid?>("ReservationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("RulesVersion")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("ScopeHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character(64)")
+                        .IsFixedLength();
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)");
+
+                    b.Property<long>("TotalAmount")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTimeOffset>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CustomerAccountId");
+
+                    b.HasIndex("HoldId")
+                        .IsUnique();
+
+                    b.HasIndex("ReservationId")
+                        .IsUnique();
+
+                    b.HasIndex("PropertyId", "HoldId");
+
+                    b.HasIndex("PropertyId", "ReservationId");
+
+                    b.HasIndex("Provider", "ProviderReference")
+                        .IsUnique();
+
+                    b.HasIndex("ScopeHash", "KeyHash")
+                        .IsUnique();
+
+                    b.ToTable("PaymentAttempts", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_PaymentAttempts_Amounts", "\"PayableAmount\" > 0 AND \"PayableAmount\" <= \"TotalAmount\" AND \"TotalAmount\" <= 9999999999999999");
+
+                            t.HasCheckConstraint("CK_PaymentAttempts_Currency", "\"CurrencyCode\" = 'VND'");
+
+                            t.HasCheckConstraint("CK_PaymentAttempts_Hashes", "\"ScopeHash\" ~ '^[0-9a-f]{64}$' AND \"KeyHash\" ~ '^[0-9a-f]{64}$' AND \"RequestFingerprint\" ~ '^[0-9a-f]{64}$' AND (\"GuestAccessTokenHash\" IS NULL OR \"GuestAccessTokenHash\" ~ '^[0-9a-f]{64}$')");
+
+                            t.HasCheckConstraint("CK_PaymentAttempts_Ids", "\"Id\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"PropertyId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"HoldId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND (\"ReservationId\" IS NULL OR \"ReservationId\" <> '00000000-0000-0000-0000-000000000000'::uuid) AND (\"CustomerAccountId\" IS NULL OR \"CustomerAccountId\" <> '00000000-0000-0000-0000-000000000000'::uuid)");
+
+                            t.HasCheckConstraint("CK_PaymentAttempts_Observed", "(\"ObservedPaidTotal\" IS NULL) = (\"ObservedAtUtc\" IS NULL) AND (\"ObservedPaidTotal\" IS NULL OR \"ObservedPaidTotal\" > 0)");
+
+                            t.HasCheckConstraint("CK_PaymentAttempts_Option", "\"Option\" IN ('Full', 'Deposit30')");
+
+                            t.HasCheckConstraint("CK_PaymentAttempts_Ownership", "(\"CustomerAccountId\" IS NOT NULL AND \"GuestAccessTokenHash\" IS NULL) OR (\"CustomerAccountId\" IS NULL AND \"GuestAccessTokenHash\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_PaymentAttempts_Provider", "btrim(\"Provider\") <> '' AND btrim(\"ProviderReference\") <> '' AND (\"ProviderSessionRef\" IS NULL OR btrim(\"ProviderSessionRef\") <> '')");
+
+                            t.HasCheckConstraint("CK_PaymentAttempts_Reservation", "(\"Status\" = 'Confirmed') = (\"ReservationId\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_PaymentAttempts_Rules", "\"RulesVersion\" = 1 AND \"PayableAmount\" = CASE \"Option\" WHEN 'Full' THEN \"TotalAmount\" ELSE LEAST(\"TotalAmount\", (\"TotalAmount\" * 30 + 99) / 100) END");
+
+                            t.HasCheckConstraint("CK_PaymentAttempts_Session", "\"Status\" <> 'AwaitingPayment' OR \"ProviderSessionRef\" IS NOT NULL");
+
+                            t.HasCheckConstraint("CK_PaymentAttempts_Status", "\"Status\" IN ('Initiated', 'AwaitingPayment', 'Confirmed', 'Expired', 'Cancelled', 'Failed', 'NeedsReview')");
+
+                            t.HasCheckConstraint("CK_PaymentAttempts_Times", "\"ExpiresAtUtc\" = \"CreatedAtUtc\" + INTERVAL '15 minutes' AND \"UpdatedAtUtc\" >= \"CreatedAtUtc\" AND \"Version\" >= 0");
+                        });
+                });
+
+            modelBuilder.Entity("TheBha.Domain.Payments.PaymentProviderEvent", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("AttemptId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("PayloadHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character(64)")
+                        .IsFixedLength();
+
+                    b.Property<string>("ProcessingStatus")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("ProviderEventId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<DateTimeOffset>("ReceivedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool>("SignatureValid")
+                        .HasColumnType("boolean");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AttemptId");
+
+                    b.HasIndex("Provider", "ProviderEventId")
+                        .IsUnique();
+
+                    b.ToTable("PaymentProviderEvents", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_PaymentProviderEvents_Ids", "\"Id\" <> '00000000-0000-0000-0000-000000000000'::uuid AND (\"AttemptId\" IS NULL OR \"AttemptId\" <> '00000000-0000-0000-0000-000000000000'::uuid)");
+
+                            t.HasCheckConstraint("CK_PaymentProviderEvents_Status", "\"ProcessingStatus\" IN ('Received', 'Processed', 'Ignored', 'Rejected') AND (\"SignatureValid\" OR \"ProcessingStatus\" = 'Rejected')");
+
+                            t.HasCheckConstraint("CK_PaymentProviderEvents_Text", "btrim(\"Provider\") <> '' AND btrim(\"ProviderEventId\") <> '' AND \"PayloadHash\" ~ '^[0-9a-f]{64}$'");
+                        });
+                });
+
+            modelBuilder.Entity("TheBha.Domain.Payments.PaymentTransaction", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("Amount")
+                        .HasColumnType("bigint");
+
+                    b.Property<Guid?>("AttemptId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("CreatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("CurrencyCode")
+                        .IsRequired()
+                        .HasMaxLength(3)
+                        .HasColumnType("character(3)")
+                        .IsFixedLength();
+
+                    b.Property<string>("Disposition")
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)");
+
+                    b.Property<Guid?>("FolioEntryId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(10)
+                        .HasColumnType("character varying(10)");
+
+                    b.Property<string>("OriginalKind")
+                        .HasMaxLength(10)
+                        .HasColumnType("character varying(10)");
+
+                    b.Property<Guid?>("OriginalTransactionId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("ProviderReference")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("ProviderTransactionId")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("RefundRequestKey")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<long?>("RefundReservedTotal")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("RefundStatus")
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)");
+
+                    b.Property<long?>("RefundedTotal")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("RequestFingerprint")
+                        .HasMaxLength(64)
+                        .HasColumnType("character(64)")
+                        .IsFixedLength();
+
+                    b.Property<string>("ReviewReason")
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)");
+
+                    b.Property<DateTimeOffset>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("VerifiedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AttemptId");
+
+                    b.HasIndex("FolioEntryId")
+                        .IsUnique();
+
+                    b.HasIndex("RefundRequestKey")
+                        .IsUnique();
+
+                    b.HasIndex("OriginalTransactionId", "OriginalKind");
+
+                    b.HasIndex("Provider", "ProviderTransactionId", "Kind")
+                        .IsUnique()
+                        .HasFilter("\"ProviderTransactionId\" IS NOT NULL");
+
+                    b.ToTable("PaymentTransactions", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_PaymentTransactions_Amount", "\"Amount\" > 0 AND \"Amount\" <= 9999999999999999");
+
+                            t.HasCheckConstraint("CK_PaymentTransactions_Applied", "(\"Disposition\" IS NOT DISTINCT FROM 'Applied') = (\"FolioEntryId\" IS NOT NULL) AND (\"Disposition\" IS DISTINCT FROM 'Applied' OR \"AttemptId\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_PaymentTransactions_ChargeShape", "\"Kind\" <> 'Charge' OR (\"ProviderTransactionId\" IS NOT NULL AND \"Disposition\" IS NOT NULL AND \"RefundReservedTotal\" IS NOT NULL AND \"RefundedTotal\" IS NOT NULL AND \"RefundStatus\" IS NULL AND \"RefundRequestKey\" IS NULL AND \"RequestFingerprint\" IS NULL AND \"OriginalTransactionId\" IS NULL AND \"OriginalKind\" IS NULL)");
+
+                            t.HasCheckConstraint("CK_PaymentTransactions_Currency", "\"CurrencyCode\" = 'VND'");
+
+                            t.HasCheckConstraint("CK_PaymentTransactions_Disposition", "\"Disposition\" IN ('Pending', 'Applicable', 'Applied', 'UnderReview', 'Failed')");
+
+                            t.HasCheckConstraint("CK_PaymentTransactions_Fingerprint", "\"RequestFingerprint\" IS NULL OR \"RequestFingerprint\" ~ '^[0-9a-f]{64}$'");
+
+                            t.HasCheckConstraint("CK_PaymentTransactions_Ids", "\"Id\" <> '00000000-0000-0000-0000-000000000000'::uuid AND (\"AttemptId\" IS NULL OR \"AttemptId\" <> '00000000-0000-0000-0000-000000000000'::uuid) AND (\"OriginalTransactionId\" IS NULL OR \"OriginalTransactionId\" <> '00000000-0000-0000-0000-000000000000'::uuid) AND (\"FolioEntryId\" IS NULL OR \"FolioEntryId\" <> '00000000-0000-0000-0000-000000000000'::uuid) AND \"OriginalTransactionId\" IS DISTINCT FROM \"Id\"");
+
+                            t.HasCheckConstraint("CK_PaymentTransactions_Kind", "\"Kind\" IN ('Charge', 'Refund')");
+
+                            t.HasCheckConstraint("CK_PaymentTransactions_Provider", "btrim(\"Provider\") <> '' AND btrim(\"ProviderReference\") <> '' AND (\"ProviderTransactionId\" IS NULL OR btrim(\"ProviderTransactionId\") <> '')");
+
+                            t.HasCheckConstraint("CK_PaymentTransactions_RefundShape", "\"Kind\" <> 'Refund' OR (\"RefundStatus\" IS NOT NULL AND \"RefundRequestKey\" IS NOT NULL AND btrim(\"RefundRequestKey\") <> '' AND \"RequestFingerprint\" IS NOT NULL AND \"OriginalTransactionId\" IS NOT NULL AND \"OriginalKind\" IS NOT NULL AND \"OriginalKind\" = 'Charge' AND \"Disposition\" IS NULL AND \"AttemptId\" IS NULL AND \"FolioEntryId\" IS NULL AND \"RefundReservedTotal\" IS NULL AND \"RefundedTotal\" IS NULL)");
+
+                            t.HasCheckConstraint("CK_PaymentTransactions_RefundStatus", "\"RefundStatus\" IN ('Requested', 'Submitted', 'Succeeded', 'Failed', 'Cancelled')");
+
+                            t.HasCheckConstraint("CK_PaymentTransactions_RefundTotals", "\"RefundedTotal\" IS NULL OR (\"RefundedTotal\" >= 0 AND \"RefundedTotal\" <= \"RefundReservedTotal\" AND \"RefundReservedTotal\" <= \"Amount\")");
+
+                            t.HasCheckConstraint("CK_PaymentTransactions_Review", "(\"Kind\" <> 'Charge' OR ((\"Disposition\" = 'UnderReview') = (\"ReviewReason\" IS NOT NULL) AND \"ReviewReason\" IS DISTINCT FROM 'RefundMismatch')) AND (\"Kind\" <> 'Refund' OR \"ReviewReason\" IS NULL OR (\"ReviewReason\" = 'RefundMismatch' AND \"RefundStatus\" = 'Submitted'))");
+
+                            t.HasCheckConstraint("CK_PaymentTransactions_ReviewReasonSet", "\"ReviewReason\" IN ('AttemptTerminal', 'SecondCharge', 'Mismatch', 'UnknownReference', 'NoStockLate', 'OutsideWindow', 'RefundMismatch')");
+
+                            t.HasCheckConstraint("CK_PaymentTransactions_Times", "\"UpdatedAtUtc\" >= \"CreatedAtUtc\" AND \"Version\" >= 0");
+
+                            t.HasCheckConstraint("CK_PaymentTransactions_Verified", "(\"Disposition\" IS NULL OR \"Disposition\" NOT IN ('Applicable', 'Applied', 'UnderReview') OR \"VerifiedAtUtc\" IS NOT NULL) AND (\"RefundStatus\" IS DISTINCT FROM 'Succeeded' OR \"VerifiedAtUtc\" IS NOT NULL)");
+                        });
+                });
+
             modelBuilder.Entity("TheBha.Domain.Promotions.Promotion", b =>
                 {
                     b.Property<Guid>("Id")
@@ -4876,6 +5217,60 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         .HasForeignKey("StaffAccountId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
+                });
+
+            modelBuilder.Entity("TheBha.Domain.Payments.PaymentAttempt", b =>
+                {
+                    b.HasOne("TheBha.Infrastructure.Identity.CustomerAccount", null)
+                        .WithMany()
+                        .HasForeignKey("CustomerAccountId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("TheBha.Domain.Properties.Property", null)
+                        .WithMany()
+                        .HasForeignKey("PropertyId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("TheBha.Domain.Bookings.InventoryHold", null)
+                        .WithMany()
+                        .HasForeignKey("PropertyId", "HoldId")
+                        .HasPrincipalKey("PropertyId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("TheBha.Domain.Bookings.Reservation", null)
+                        .WithMany()
+                        .HasForeignKey("PropertyId", "ReservationId")
+                        .HasPrincipalKey("PropertyId", "Id")
+                        .OnDelete(DeleteBehavior.Restrict);
+                });
+
+            modelBuilder.Entity("TheBha.Domain.Payments.PaymentProviderEvent", b =>
+                {
+                    b.HasOne("TheBha.Domain.Payments.PaymentAttempt", null)
+                        .WithMany()
+                        .HasForeignKey("AttemptId")
+                        .OnDelete(DeleteBehavior.Restrict);
+                });
+
+            modelBuilder.Entity("TheBha.Domain.Payments.PaymentTransaction", b =>
+                {
+                    b.HasOne("TheBha.Domain.Payments.PaymentAttempt", null)
+                        .WithMany()
+                        .HasForeignKey("AttemptId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("TheBha.Domain.Bookings.FolioEntry", null)
+                        .WithMany()
+                        .HasForeignKey("FolioEntryId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("TheBha.Domain.Payments.PaymentTransaction", null)
+                        .WithMany()
+                        .HasForeignKey("OriginalTransactionId", "OriginalKind")
+                        .HasPrincipalKey("Id", "Kind")
+                        .OnDelete(DeleteBehavior.Restrict);
                 });
 
             modelBuilder.Entity("TheBha.Domain.Promotions.Promotion", b =>

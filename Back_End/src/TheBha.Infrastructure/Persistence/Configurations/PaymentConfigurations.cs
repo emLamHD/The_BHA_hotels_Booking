@@ -1,0 +1,231 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata.Builders;
+using TheBha.Domain.Bookings;
+using TheBha.Domain.Payments;
+using TheBha.Domain.Properties;
+using TheBha.Infrastructure.Identity;
+
+namespace TheBha.Infrastructure.Persistence.Configurations;
+
+internal static class PaymentSql
+{
+    public const string NoUuid = "'00000000-0000-0000-0000-000000000000'::uuid";
+    public const string Hash = "'^[0-9a-f]{64}$'";
+}
+
+/// <summary>
+/// BHA-CHECKOUT-001-PR14 (S2 §4.2): the three payment tables. Additive: the foreign keys are declared from these tables' side and point at keys that already exist (InventoryHolds and Reservations by (PropertyId, Id)), so no existing
+/// configuration changes. What the database refuses is listed per table in the CHECK names; what only a locked transaction can keep (a charge's reserved total equals its open refunds, one attempt per hold being created in the same transaction,
+/// the hold of an attempt having no CustomerAccountId, a refund not exceeding what the folio holds) is deliberately not here.
+/// </summary>
+internal sealed class PaymentAttemptConfiguration : IEntityTypeConfiguration<PaymentAttempt>
+{
+    public void Configure(EntityTypeBuilder<PaymentAttempt> builder)
+    {
+        builder.ToTable("PaymentAttempts", table =>
+        {
+            table.HasCheckConstraint(
+                "CK_PaymentAttempts_Ids",
+                $"\"Id\" <> {PaymentSql.NoUuid} AND \"PropertyId\" <> {PaymentSql.NoUuid} AND \"HoldId\" <> {PaymentSql.NoUuid} AND (\"ReservationId\" IS NULL OR \"ReservationId\" <> {PaymentSql.NoUuid}) AND (\"CustomerAccountId\" IS NULL OR \"CustomerAccountId\" <> {PaymentSql.NoUuid})");
+            table.HasCheckConstraint(
+                "CK_PaymentAttempts_Hashes",
+                $"\"ScopeHash\" ~ {PaymentSql.Hash} AND \"KeyHash\" ~ {PaymentSql.Hash} AND \"RequestFingerprint\" ~ {PaymentSql.Hash} AND (\"GuestAccessTokenHash\" IS NULL OR \"GuestAccessTokenHash\" ~ {PaymentSql.Hash})");
+            table.HasCheckConstraint(
+                "CK_PaymentAttempts_Ownership",
+                "(\"CustomerAccountId\" IS NOT NULL AND \"GuestAccessTokenHash\" IS NULL) OR (\"CustomerAccountId\" IS NULL AND \"GuestAccessTokenHash\" IS NOT NULL)");
+            table.HasCheckConstraint("CK_PaymentAttempts_Option", "\"Option\" IN ('Full', 'Deposit30')");
+            table.HasCheckConstraint(
+                "CK_PaymentAttempts_Status",
+                "\"Status\" IN ('Initiated', 'AwaitingPayment', 'Confirmed', 'Expired', 'Cancelled', 'Failed', 'NeedsReview')");
+            table.HasCheckConstraint("CK_PaymentAttempts_Currency", "\"CurrencyCode\" = 'VND'");
+            table.HasCheckConstraint(
+                "CK_PaymentAttempts_Amounts",
+                $"\"PayableAmount\" > 0 AND \"PayableAmount\" <= \"TotalAmount\" AND \"TotalAmount\" <= {PaymentAmountRules.MaxTotalAmount}");
+            // Rule set 1 (D1 + D3): Full collects the total; Deposit30 collects min(total, ceil(30% of total)). The database holds the server's formula and accepts only version 1 (a later rule set needs its own migration), so no row can carry an amount the server did not decide.
+            table.HasCheckConstraint(
+                "CK_PaymentAttempts_Rules",
+                "\"RulesVersion\" = 1 AND \"PayableAmount\" = CASE \"Option\" WHEN 'Full' THEN \"TotalAmount\" ELSE LEAST(\"TotalAmount\", (\"TotalAmount\" * 30 + 99) / 100) END");
+            table.HasCheckConstraint("CK_PaymentAttempts_Reservation", "(\"Status\" = 'Confirmed') = (\"ReservationId\" IS NOT NULL)");
+            table.HasCheckConstraint("CK_PaymentAttempts_Session", "\"Status\" <> 'AwaitingPayment' OR \"ProviderSessionRef\" IS NOT NULL");
+            table.HasCheckConstraint(
+                "CK_PaymentAttempts_Provider",
+                "btrim(\"Provider\") <> '' AND btrim(\"ProviderReference\") <> '' AND (\"ProviderSessionRef\" IS NULL OR btrim(\"ProviderSessionRef\") <> '')");
+            table.HasCheckConstraint(
+                "CK_PaymentAttempts_Observed",
+                "(\"ObservedPaidTotal\" IS NULL) = (\"ObservedAtUtc\" IS NULL) AND (\"ObservedPaidTotal\" IS NULL OR \"ObservedPaidTotal\" > 0)");
+            table.HasCheckConstraint(
+                "CK_PaymentAttempts_Times",
+                "\"ExpiresAtUtc\" = \"CreatedAtUtc\" + INTERVAL '15 minutes' AND \"UpdatedAtUtc\" >= \"CreatedAtUtc\" AND \"Version\" >= 0");
+        });
+
+        builder.HasKey(attempt => attempt.Id);
+        builder.Property(attempt => attempt.GuestAccessTokenHash).HasMaxLength(BookingFieldLimits.Sha256Hash).IsFixedLength();
+        builder.Property(attempt => attempt.ScopeHash).HasMaxLength(BookingFieldLimits.Sha256Hash).IsFixedLength().IsRequired();
+        builder.Property(attempt => attempt.KeyHash).HasMaxLength(BookingFieldLimits.Sha256Hash).IsFixedLength().IsRequired();
+        builder.Property(attempt => attempt.RequestFingerprint).HasMaxLength(BookingFieldLimits.Sha256Hash).IsFixedLength().IsRequired();
+        builder.Property(attempt => attempt.Option).HasConversion<string>().HasMaxLength(16).IsRequired();
+        builder.Property(attempt => attempt.CurrencyCode).HasMaxLength(3).IsFixedLength().IsRequired();
+        builder.Property(attempt => attempt.TotalAmount).HasColumnType("bigint");
+        builder.Property(attempt => attempt.PayableAmount).HasColumnType("bigint");
+        builder.Property(attempt => attempt.Provider).HasMaxLength(PaymentFieldLimits.Provider).IsRequired();
+        builder.Property(attempt => attempt.ProviderReference).HasMaxLength(PaymentFieldLimits.ProviderReference).IsRequired();
+        builder.Property(attempt => attempt.ProviderSessionRef).HasMaxLength(PaymentFieldLimits.ProviderSessionRef);
+        builder.Property(attempt => attempt.Status).HasConversion<string>().HasMaxLength(20).IsRequired();
+        builder.Property(attempt => attempt.ObservedPaidTotal).HasColumnType("bigint");
+        builder.Property(attempt => attempt.ObservedAtUtc).HasColumnType("timestamp with time zone");
+        builder.Property(attempt => attempt.ExpiresAtUtc).HasColumnType("timestamp with time zone");
+        builder.Property(attempt => attempt.CreatedAtUtc).HasColumnType("timestamp with time zone");
+        builder.Property(attempt => attempt.UpdatedAtUtc).HasColumnType("timestamp with time zone");
+        builder.Property(attempt => attempt.Version).IsConcurrencyToken();
+
+        builder.HasIndex(attempt => new { attempt.ScopeHash, attempt.KeyHash }).IsUnique();
+        builder.HasIndex(attempt => attempt.HoldId).IsUnique(); // H1: one hold, one attempt
+        builder.HasIndex(attempt => attempt.ReservationId).IsUnique();
+        builder.HasIndex(attempt => new { attempt.Provider, attempt.ProviderReference }).IsUnique();
+
+        builder.HasOne<Property>()
+            .WithMany()
+            .HasForeignKey(attempt => attempt.PropertyId)
+            .OnDelete(DeleteBehavior.Restrict);
+        builder.HasOne<InventoryHold>()
+            .WithMany()
+            .HasForeignKey(attempt => new { attempt.PropertyId, attempt.HoldId })
+            .HasPrincipalKey(hold => new { hold.PropertyId, hold.Id })
+            .OnDelete(DeleteBehavior.Restrict);
+        builder.HasOne<Reservation>()
+            .WithMany()
+            .HasForeignKey(attempt => new { attempt.PropertyId, attempt.ReservationId })
+            .HasPrincipalKey(reservation => new { reservation.PropertyId, reservation.Id })
+            .OnDelete(DeleteBehavior.Restrict);
+        builder.HasOne<CustomerAccount>()
+            .WithMany()
+            .HasForeignKey(attempt => attempt.CustomerAccountId)
+            .OnDelete(DeleteBehavior.Restrict);
+    }
+}
+
+internal sealed class PaymentTransactionConfiguration : IEntityTypeConfiguration<PaymentTransaction>
+{
+    public void Configure(EntityTypeBuilder<PaymentTransaction> builder)
+    {
+        builder.ToTable("PaymentTransactions", table =>
+        {
+            table.HasCheckConstraint(
+                "CK_PaymentTransactions_Ids",
+                $"\"Id\" <> {PaymentSql.NoUuid} AND (\"AttemptId\" IS NULL OR \"AttemptId\" <> {PaymentSql.NoUuid}) AND (\"OriginalTransactionId\" IS NULL OR \"OriginalTransactionId\" <> {PaymentSql.NoUuid}) AND (\"FolioEntryId\" IS NULL OR \"FolioEntryId\" <> {PaymentSql.NoUuid}) AND \"OriginalTransactionId\" IS DISTINCT FROM \"Id\"");
+            table.HasCheckConstraint("CK_PaymentTransactions_Kind", "\"Kind\" IN ('Charge', 'Refund')");
+            table.HasCheckConstraint("CK_PaymentTransactions_Currency", "\"CurrencyCode\" = 'VND'");
+            table.HasCheckConstraint("CK_PaymentTransactions_Amount", $"\"Amount\" > 0 AND \"Amount\" <= {PaymentAmountRules.MaxTotalAmount}");
+            table.HasCheckConstraint(
+                "CK_PaymentTransactions_Provider",
+                "btrim(\"Provider\") <> '' AND btrim(\"ProviderReference\") <> '' AND (\"ProviderTransactionId\" IS NULL OR btrim(\"ProviderTransactionId\") <> '')");
+            table.HasCheckConstraint(
+                "CK_PaymentTransactions_Disposition",
+                "\"Disposition\" IN ('Pending', 'Applicable', 'Applied', 'UnderReview', 'Failed')");
+            table.HasCheckConstraint(
+                "CK_PaymentTransactions_RefundStatus",
+                "\"RefundStatus\" IN ('Requested', 'Submitted', 'Succeeded', 'Failed', 'Cancelled')");
+            table.HasCheckConstraint(
+                "CK_PaymentTransactions_ReviewReasonSet",
+                "\"ReviewReason\" IN ('AttemptTerminal', 'SecondCharge', 'Mismatch', 'UnknownReference', 'NoStockLate', 'OutsideWindow', 'RefundMismatch')");
+            // A charge has the gateway's transaction id, a disposition and both totals, and nothing of a refund; a refund is the reverse and always points at a charge (OriginalKind, tested explicitly as NOT NULL and Charge, makes the composite foreign key refuse a refund as its target and cannot be skipped by a NULL).
+            table.HasCheckConstraint(
+                "CK_PaymentTransactions_ChargeShape",
+                "\"Kind\" <> 'Charge' OR (\"ProviderTransactionId\" IS NOT NULL AND \"Disposition\" IS NOT NULL AND \"RefundReservedTotal\" IS NOT NULL AND \"RefundedTotal\" IS NOT NULL AND \"RefundStatus\" IS NULL AND \"RefundRequestKey\" IS NULL AND \"RequestFingerprint\" IS NULL AND \"OriginalTransactionId\" IS NULL AND \"OriginalKind\" IS NULL)");
+            table.HasCheckConstraint(
+                "CK_PaymentTransactions_RefundShape",
+                "\"Kind\" <> 'Refund' OR (\"RefundStatus\" IS NOT NULL AND \"RefundRequestKey\" IS NOT NULL AND btrim(\"RefundRequestKey\") <> '' AND \"RequestFingerprint\" IS NOT NULL AND \"OriginalTransactionId\" IS NOT NULL AND \"OriginalKind\" IS NOT NULL AND \"OriginalKind\" = 'Charge' AND \"Disposition\" IS NULL AND \"AttemptId\" IS NULL AND \"FolioEntryId\" IS NULL AND \"RefundReservedTotal\" IS NULL AND \"RefundedTotal\" IS NULL)");
+            table.HasCheckConstraint("CK_PaymentTransactions_Fingerprint", $"\"RequestFingerprint\" IS NULL OR \"RequestFingerprint\" ~ {PaymentSql.Hash}");
+            table.HasCheckConstraint(
+                "CK_PaymentTransactions_RefundTotals",
+                "\"RefundedTotal\" IS NULL OR (\"RefundedTotal\" >= 0 AND \"RefundedTotal\" <= \"RefundReservedTotal\" AND \"RefundReservedTotal\" <= \"Amount\")");
+            table.HasCheckConstraint(
+                "CK_PaymentTransactions_Applied",
+                "(\"Disposition\" IS NOT DISTINCT FROM 'Applied') = (\"FolioEntryId\" IS NOT NULL) AND (\"Disposition\" IS DISTINCT FROM 'Applied' OR \"AttemptId\" IS NOT NULL)");
+            table.HasCheckConstraint(
+                "CK_PaymentTransactions_Review",
+                "(\"Kind\" <> 'Charge' OR ((\"Disposition\" = 'UnderReview') = (\"ReviewReason\" IS NOT NULL) AND \"ReviewReason\" IS DISTINCT FROM 'RefundMismatch')) AND (\"Kind\" <> 'Refund' OR \"ReviewReason\" IS NULL OR (\"ReviewReason\" = 'RefundMismatch' AND \"RefundStatus\" = 'Submitted'))");
+            table.HasCheckConstraint(
+                "CK_PaymentTransactions_Verified",
+                "(\"Disposition\" IS NULL OR \"Disposition\" NOT IN ('Applicable', 'Applied', 'UnderReview') OR \"VerifiedAtUtc\" IS NOT NULL) AND (\"RefundStatus\" IS DISTINCT FROM 'Succeeded' OR \"VerifiedAtUtc\" IS NOT NULL)");
+            table.HasCheckConstraint("CK_PaymentTransactions_Times", "\"UpdatedAtUtc\" >= \"CreatedAtUtc\" AND \"Version\" >= 0");
+        });
+
+        builder.HasKey(transaction => transaction.Id);
+        builder.HasAlternateKey(transaction => new { transaction.Id, transaction.Kind });
+        builder.Property(transaction => transaction.Provider).HasMaxLength(PaymentFieldLimits.Provider).IsRequired();
+        builder.Property(transaction => transaction.ProviderReference).HasMaxLength(PaymentFieldLimits.ProviderReference).IsRequired();
+        builder.Property(transaction => transaction.Kind).HasConversion<string>().HasMaxLength(10).IsRequired();
+        builder.Property(transaction => transaction.OriginalKind).HasConversion<string>().HasMaxLength(10);
+        builder.Property(transaction => transaction.Amount).HasColumnType("bigint");
+        builder.Property(transaction => transaction.CurrencyCode).HasMaxLength(3).IsFixedLength().IsRequired();
+        builder.Property(transaction => transaction.ProviderTransactionId).HasMaxLength(PaymentFieldLimits.ProviderTransactionId);
+        builder.Property(transaction => transaction.ReviewReason).HasConversion<string>().HasMaxLength(20);
+        builder.Property(transaction => transaction.VerifiedAtUtc).HasColumnType("timestamp with time zone");
+        builder.Property(transaction => transaction.Disposition).HasConversion<string>().HasMaxLength(20);
+        builder.Property(transaction => transaction.RefundReservedTotal).HasColumnType("bigint");
+        builder.Property(transaction => transaction.RefundedTotal).HasColumnType("bigint");
+        builder.Property(transaction => transaction.RefundStatus).HasConversion<string>().HasMaxLength(20);
+        builder.Property(transaction => transaction.RefundRequestKey).HasMaxLength(PaymentFieldLimits.RefundRequestKey);
+        builder.Property(transaction => transaction.RequestFingerprint).HasMaxLength(BookingFieldLimits.Sha256Hash).IsFixedLength();
+        builder.Property(transaction => transaction.CreatedAtUtc).HasColumnType("timestamp with time zone");
+        builder.Property(transaction => transaction.UpdatedAtUtc).HasColumnType("timestamp with time zone");
+        builder.Property(transaction => transaction.Version).IsConcurrencyToken();
+
+        // One money amount, one Charge row: the gateway's own transaction id is the identity (S2 §4.2). Refund rows are unique by the request key.
+        builder.HasIndex(transaction => new { transaction.Provider, transaction.ProviderTransactionId, transaction.Kind })
+            .IsUnique()
+            .HasFilter("\"ProviderTransactionId\" IS NOT NULL");
+        builder.HasIndex(transaction => transaction.RefundRequestKey).IsUnique();
+        builder.HasIndex(transaction => transaction.FolioEntryId).IsUnique();
+        builder.HasIndex(transaction => transaction.AttemptId);
+
+        builder.HasOne<PaymentAttempt>()
+            .WithMany()
+            .HasForeignKey(transaction => transaction.AttemptId)
+            .OnDelete(DeleteBehavior.Restrict);
+        builder.HasOne<PaymentTransaction>()
+            .WithMany()
+            .HasForeignKey(transaction => new { transaction.OriginalTransactionId, transaction.OriginalKind })
+            .HasPrincipalKey(transaction => new { transaction.Id, transaction.Kind })
+            .OnDelete(DeleteBehavior.Restrict);
+        builder.HasOne<FolioEntry>()
+            .WithMany()
+            .HasForeignKey(transaction => transaction.FolioEntryId)
+            .OnDelete(DeleteBehavior.Restrict);
+    }
+}
+
+internal sealed class PaymentProviderEventConfiguration : IEntityTypeConfiguration<PaymentProviderEvent>
+{
+    public void Configure(EntityTypeBuilder<PaymentProviderEvent> builder)
+    {
+        builder.ToTable("PaymentProviderEvents", table =>
+        {
+            table.HasCheckConstraint(
+                "CK_PaymentProviderEvents_Ids",
+                $"\"Id\" <> {PaymentSql.NoUuid} AND (\"AttemptId\" IS NULL OR \"AttemptId\" <> {PaymentSql.NoUuid})");
+            table.HasCheckConstraint(
+                "CK_PaymentProviderEvents_Text",
+                "btrim(\"Provider\") <> '' AND btrim(\"ProviderEventId\") <> '' AND \"PayloadHash\" ~ " + PaymentSql.Hash);
+            table.HasCheckConstraint(
+                "CK_PaymentProviderEvents_Status",
+                "\"ProcessingStatus\" IN ('Received', 'Processed', 'Ignored', 'Rejected') AND (\"SignatureValid\" OR \"ProcessingStatus\" = 'Rejected')");
+        });
+
+        builder.HasKey(providerEvent => providerEvent.Id);
+        builder.Property(providerEvent => providerEvent.Provider).HasMaxLength(PaymentFieldLimits.Provider).IsRequired();
+        builder.Property(providerEvent => providerEvent.ProviderEventId).HasMaxLength(PaymentFieldLimits.ProviderEventId).IsRequired();
+        builder.Property(providerEvent => providerEvent.ReceivedAtUtc).HasColumnType("timestamp with time zone");
+        builder.Property(providerEvent => providerEvent.PayloadHash).HasMaxLength(BookingFieldLimits.Sha256Hash).IsFixedLength().IsRequired();
+        builder.Property(providerEvent => providerEvent.ProcessingStatus).HasConversion<string>().HasMaxLength(16).IsRequired();
+
+        builder.HasIndex(providerEvent => new { providerEvent.Provider, providerEvent.ProviderEventId }).IsUnique();
+        builder.HasIndex(providerEvent => providerEvent.AttemptId);
+
+        builder.HasOne<PaymentAttempt>()
+            .WithMany()
+            .HasForeignKey(providerEvent => providerEvent.AttemptId)
+            .OnDelete(DeleteBehavior.Restrict);
+    }
+}
