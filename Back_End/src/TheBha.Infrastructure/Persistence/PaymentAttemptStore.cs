@@ -1,0 +1,237 @@
+using System.Security.Cryptography;
+using Microsoft.EntityFrameworkCore;
+using TheBha.Application.Bookings;
+using TheBha.Application.Payments;
+using TheBha.Application.Properties;
+using TheBha.Domain.Bookings;
+using TheBha.Domain.Common;
+using TheBha.Domain.Payments;
+
+namespace TheBha.Infrastructure.Persistence;
+
+/// <summary>
+/// BHA-CHECKOUT-001-PR15B2, Tx A: creates one Active internal hold and one Initiated payment attempt in ONE READ COMMITTED transaction, or neither. In order:
+/// <list type="number">
+/// <item>the attempt idempotency key (scope = Property + owner), then the replay lookup: owner re-checked on the row, the guest 24-hour window, the fingerprint; a replay is answered whatever the gate, price, stock or quota are now;</item>
+/// <item>for a NEW attempt only: the global stop, the Property allowlist and the provider, as three distinct answers (nothing is locked or written);</item>
+/// <item>the e-mail quota lock (Property + normalized e-mail) and the count of attempts whose hold is still Active and unexpired, at most <see cref="PaymentAttemptLimits.MaxHeldAttemptsPerEmail"/>;</item>
+/// <item>the RoomType scope and per-night inventory locks of Holds and Direct, the shared <see cref="BookingOfferEvaluator"/> under them, then whether the price can be charged and equals both amounts the guest confirmed;</item>
+/// <item>one InventoryHold (no customer account, random key hash, fingerprint and secret hash) and one PaymentAttempt from the same clock reading, one SaveChanges, COMMIT.</item>
+/// </list>
+/// Any exception rolls both rows back. Nothing here calls a provider, writes a Reservation, folio, outbox or calendar row, and a unique violation on the attempt tuple is not recovered: the key's advisory lock serializes every request
+/// that could produce one, so it would be a defect that must surface as an exception rather than an answer. It is public because the test assembly has no access to internals; nothing registers it (PR15C does).
+/// </summary>
+public sealed class PaymentAttemptStore(TheBhaDbContext dbContext, TimeProvider timeProvider, OnlinePaymentPolicy? policy = null) : IPaymentAttemptStore
+{
+    private const string IdempotencyConflictMessage = "The Idempotency-Key was already used for a different payment request.";
+    private readonly OnlinePaymentPolicy _policy = policy ?? OnlinePaymentPolicy.Denied;
+
+    public async Task<PaymentAttemptCreationResult> CreateAsync(PreparedPaymentAttempt request, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
+        try
+        {
+            await AdvisoryLockCoordinator.AcquireKeyAsync(
+                dbContext, BookingAdvisoryLockKeys.ForPaymentIdempotency(request.ScopeHash, request.KeyHash), cancellationToken);
+
+            var admittedAt = timeProvider.GetUtcNow().ToUniversalTime();
+            var existing = await dbContext.PaymentAttempts
+                .AsNoTracking()
+                .SingleOrDefaultAsync(row => row.ScopeHash == request.ScopeHash && row.KeyHash == request.KeyHash, cancellationToken);
+            if (existing is not null)
+            {
+                return await RollbackResultAsync(transaction, Replay(existing, request, admittedAt), cancellationToken);
+            }
+
+            if (!_policy.AcceptingNewReservations)
+            {
+                return await RollbackResultAsync(
+                    transaction, PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.NotAccepting, "New reservations are not being accepted right now."), cancellationToken);
+            }
+
+            if (!_policy.AllowedPropertyIds.Contains(request.Request.PropertyId))
+            {
+                return await RollbackResultAsync(
+                    transaction, PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.PropertyNotAllowed, "Online payment is not available for this property."), cancellationToken);
+            }
+
+            if (string.IsNullOrWhiteSpace(_policy.Provider))
+            {
+                return await RollbackResultAsync(
+                    transaction, PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.ProviderUnavailable, "No payment provider is available."), cancellationToken);
+            }
+
+            await AdvisoryLockCoordinator.AcquireKeyAsync(
+                dbContext, BookingAdvisoryLockKeys.ForPaymentEmailQuota(request.Request.PropertyId, request.EmailKey), cancellationToken);
+            // The bucket is the very key the lock above was taken on (C# lower-casing), not SQL lower(): the two can disagree on non-ASCII e-mails, and a count that matched more than the lock would let a fourth attempt through.
+            var heldEmails = await dbContext.PaymentAttempts
+                .Where(attempt => attempt.PropertyId == request.Request.PropertyId)
+                .Join(
+                    dbContext.InventoryHolds.Where(hold => hold.Status == BookingHoldStatus.Active && hold.ExpiresAtUtc > admittedAt),
+                    attempt => attempt.HoldId,
+                    hold => hold.Id,
+                    (_, hold) => hold.Email)
+                .ToListAsync(cancellationToken);
+            var held = heldEmails.Count(email => email.ToLowerInvariant() == request.EmailKey);
+            if (held >= PaymentAttemptLimits.MaxHeldAttemptsPerEmail)
+            {
+                return await RollbackResultAsync(
+                    transaction, PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.QuotaExceeded, "Too many payment attempts are holding stock for this e-mail."), cancellationToken);
+            }
+
+            var booking = request.Request;
+            await AdvisoryLockCoordinator.AcquireAsync(
+                dbContext, BookingOfferEvaluator.BuildLockPlan(booking.PropertyId, booking.RoomTypeId, booking.CheckIn, booking.CheckOut), cancellationToken);
+
+            var utcNow = timeProvider.GetUtcNow().ToUniversalTime();
+            var evaluation = await BookingOfferEvaluator.EvaluateAsync(
+                dbContext,
+                new BookingOfferRequest(
+                    booking.PropertyId, booking.RoomTypeId, booking.RatePlanId, booking.CheckIn, booking.CheckOut, booking.Adults, booking.Children, booking.Rooms, request.CustomerAccountId),
+                utcNow,
+                cancellationToken);
+            if (evaluation.Offer is not { } offer)
+            {
+                return await RollbackResultAsync(
+                    transaction,
+                    PaymentAttemptCreationResult.Of(
+                        evaluation.Failure switch
+                        {
+                            BookingOfferFailure.Unauthorized => PaymentAttemptCreationStatus.Unauthorized,
+                            BookingOfferFailure.NotFound => PaymentAttemptCreationStatus.NotFound,
+                            BookingOfferFailure.Invalid => PaymentAttemptCreationStatus.Invalid,
+                            _ => PaymentAttemptCreationStatus.Conflict
+                        },
+                        evaluation.Error!),
+                    cancellationToken);
+            }
+
+            PaymentQuote quote;
+            try
+            {
+                quote = PaymentAmountRules.Quote(booking.Option, offer.Priced.FinalTotal, offer.CurrencyCode);
+            }
+            catch (DomainException exception)
+            {
+                return await RollbackResultAsync(
+                    transaction, PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.AmountUnsupported, $"The current price cannot be charged online: {exception.Message}"), cancellationToken);
+            }
+
+            if (quote.TotalAmount != booking.ExpectedTotalAmount || quote.PayableAmount != booking.ExpectedPayableAmount)
+            {
+                return await RollbackResultAsync(transaction, PaymentAttemptCreationResult.PriceChanged(offer.ToQuote(), quote), cancellationToken);
+            }
+
+            PaymentAttempt attempt;
+            try
+            {
+                // The hold's key hash, fingerprint and secret hash are three independent random values: none derives from the client's key or body, the attempt's token or the attempt id, and nobody holds the secret.
+                var hold = new InventoryHold(
+                    Guid.NewGuid(),
+                    booking.PropertyId,
+                    booking.RoomTypeId,
+                    booking.Rooms,
+                    null,
+                    booking.FullName!,
+                    booking.Email!,
+                    booking.Phone!,
+                    booking.CheckIn,
+                    booking.CheckOut,
+                    booking.Adults,
+                    booking.Children,
+                    offer.CurrencyCode,
+                    utcNow,
+                    RandomHash(),
+                    RandomHash(),
+                    RandomHash(),
+                    offer.NightPlan,
+                    offer.Priced.Promotion is { } applied
+                        ? new AppliedPromotionSnapshot(applied.Id, applied.Version, applied.Slug, applied.Title, applied.Kind, applied.Value, applied.CurrencyCode)
+                        : null);
+                attempt = new PaymentAttempt(
+                    Guid.NewGuid(),
+                    hold,
+                    booking.Option,
+                    request.CustomerAccountId,
+                    request.GuestAccessTokenHash,
+                    request.ScopeHash,
+                    request.KeyHash,
+                    request.RequestFingerprint,
+                    _policy.Provider!,
+                    "bha_" + Guid.NewGuid().ToString("N"),
+                    utcNow);
+                if (attempt.TotalAmount != quote.TotalAmount || attempt.PayableAmount != quote.PayableAmount)
+                {
+                    throw new InvalidOperationException("The attempt amounts differ from the amounts that were confirmed.");
+                }
+
+                dbContext.InventoryHolds.Add(hold);
+            }
+            catch (DomainException exception)
+            {
+                return await RollbackResultAsync(
+                    transaction, PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.Conflict, $"The current offer cannot be held: {exception.Message}"), cancellationToken);
+            }
+
+            dbContext.PaymentAttempts.Add(attempt);
+            await dbContext.SaveChangesAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return PaymentAttemptCreationResult.Created(Map(attempt));
+        }
+        catch
+        {
+            await transaction.RollbackAsync(CancellationToken.None);
+            dbContext.ChangeTracker.Clear();
+            throw;
+        }
+    }
+
+    public async Task<PaymentAttemptReadResult> ReadAsync(Guid attemptId, Guid? customerAccountId, string? guestAccessTokenHash, CancellationToken cancellationToken)
+    {
+        if (attemptId == Guid.Empty || (customerAccountId is null) == (guestAccessTokenHash is null))
+        {
+            return PaymentAttemptReadResult.NotFound;
+        }
+
+        var attempt = await dbContext.PaymentAttempts
+            .AsNoTracking()
+            .Where(row => row.Id == attemptId)
+            .Where(row => customerAccountId != null ? row.CustomerAccountId == customerAccountId : row.GuestAccessTokenHash == guestAccessTokenHash)
+            .SingleOrDefaultAsync(cancellationToken);
+        return attempt is null || (customerAccountId is null && GuestWindowClosed(attempt, timeProvider.GetUtcNow().ToUniversalTime()))
+            ? PaymentAttemptReadResult.NotFound
+            : new PaymentAttemptReadResult(PaymentAttemptReadStatus.Found, Map(attempt));
+    }
+
+    /// <summary>Owner on the row itself, then the guest window, then the fingerprint: an expired guest gets the same answer whatever they send, and the identified tuple is never created again.</summary>
+    private static PaymentAttemptCreationResult Replay(PaymentAttempt existing, PreparedPaymentAttempt request, DateTimeOffset now)
+    {
+        var owned = request.CustomerAccountId is { } accountId
+            ? existing.CustomerAccountId == accountId
+            : request.GuestAccessTokenHash is not null && existing.GuestAccessTokenHash == request.GuestAccessTokenHash;
+        if (!owned || (request.CustomerAccountId is null && GuestWindowClosed(existing, now)))
+        {
+            return PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.AttemptNotFound, "The payment attempt was not found.");
+        }
+
+        return existing.PropertyId == request.Request.PropertyId && string.Equals(existing.RequestFingerprint, request.RequestFingerprint, StringComparison.Ordinal)
+            ? PaymentAttemptCreationResult.Replayed(Map(existing))
+            : PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.IdempotencyConflict, IdempotencyConflictMessage);
+    }
+
+    private static bool GuestWindowClosed(PaymentAttempt attempt, DateTimeOffset now) => now >= attempt.CreatedAtUtc + PaymentAttemptLimits.GuestAccessWindow;
+
+    private static string RandomHash() => Convert.ToHexString(SHA256.HashData(RandomNumberGenerator.GetBytes(32))).ToLowerInvariant();
+
+    private static PaymentAttemptView Map(PaymentAttempt attempt) => new(
+        attempt.Id, attempt.Status, attempt.CurrencyCode, attempt.TotalAmount, attempt.PayableAmount, attempt.CreatedAtUtc, attempt.ExpiresAtUtc,
+        attempt.Provider, attempt.ProviderReference, attempt.ProviderSessionRef);
+
+    private static async Task<PaymentAttemptCreationResult> RollbackResultAsync(
+        Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction transaction, PaymentAttemptCreationResult result, CancellationToken cancellationToken)
+    {
+        await transaction.RollbackAsync(cancellationToken);
+        return result;
+    }
+}
