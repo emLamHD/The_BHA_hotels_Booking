@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
 using TheBha.Application.Bookings;
 using TheBha.Application.Customers;
 using TheBha.Application.Payments;
@@ -424,6 +425,64 @@ public sealed class PaymentAttemptCoreTests(PostgreSqlWebApplicationFactory fact
         Assert.Equal(PaymentAttemptCreationStatus.QuotaExceeded, (await CreateAsync(Req(offset: 12), NewKey(), token)).Status); // the holds still count one second before they expire
         Factory.Clock.UtcNow = FixedUtc.AddMinutes(15);
         Assert.Equal(PaymentAttemptCreationStatus.Created, (await CreateAsync(Req(offset: 12), NewKey(), token)).Status); // and no longer at their expiry
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task The_quota_count_uses_a_clock_reading_taken_after_the_quota_lock_so_a_hold_that_expires_during_the_wait_frees_its_slot(bool aHoldExpiresDuringTheWait)
+    {
+        await SeedAsync();
+        var token = NewToken();
+        Assert.Equal(PaymentAttemptCreationStatus.Created, (await CreateAsync(Req(offset: 3), NewKey(), token)).Status); // expires at T + 15 min
+        Factory.Clock.UtcNow = FixedUtc.AddMinutes(1);
+        Assert.Equal(PaymentAttemptCreationStatus.Created, (await CreateAsync(Req(offset: 6), NewKey(), token)).Status); // expire at T + 16 min
+        Assert.Equal(PaymentAttemptCreationStatus.Created, (await CreateAsync(Req(offset: 9), NewKey(), token)).Status);
+        var before = await WrittenAsync();
+        var quotaKey = BookingAdvisoryLockKeys.ForPaymentEmailQuota(PropertyId, ContactEmail);
+
+        // Another connection holds the quota lock. The request enters one second before the first hold expires (all three count), waits on that lock, and only then, maybe, the clock passes the first expiry.
+        await using var holder = new NpgsqlConnection(Factory.ConnectionString);
+        await holder.OpenAsync();
+        await using (var take = new NpgsqlCommand("SELECT pg_advisory_lock(@key)", holder))
+        {
+            take.Parameters.AddWithValue("key", quotaKey);
+            await take.ExecuteNonQueryAsync();
+        }
+
+        Factory.Clock.UtcNow = FixedUtc.AddMinutes(15).AddSeconds(-1);
+        PaymentAttemptCreationResult result;
+        try
+        {
+            var request = CreateAsync(Req(offset: 12), NewKey(), token);
+            await WaitForLockWaitAsync(quotaKey);
+            if (aHoldExpiresDuringTheWait)
+            {
+                Factory.Clock.UtcNow = FixedUtc.AddMinutes(15);
+            }
+
+            await using var release = new NpgsqlCommand("SELECT pg_advisory_unlock(@key)", holder);
+            release.Parameters.AddWithValue("key", quotaKey);
+            await release.ExecuteNonQueryAsync();
+            result = await request.WaitAsync(TimeSpan.FromSeconds(60));
+        }
+        finally
+        {
+            await using var unlockAll = new NpgsqlCommand("SELECT pg_advisory_unlock_all()", holder);
+            await unlockAll.ExecuteNonQueryAsync();
+        }
+
+        if (aHoldExpiresDuringTheWait)
+        {
+            Assert.Equal(PaymentAttemptCreationStatus.Created, result.Status);
+            Assert.Equal((4, 4), ((int)await CountAsync("PaymentAttempts"), (int)await CountAsync("InventoryHolds"))); // exactly one new pair
+            Assert.Equal(FixedUtc.AddMinutes(15), result.Attempt!.CreatedAtUtc); // the hold is dated by the clock after the stock locks, not by the quota reading
+        }
+        else
+        {
+            Assert.Equal(PaymentAttemptCreationStatus.QuotaExceeded, result.Status); // waiting alone never opens a slot
+            Assert.Equal(before, await WrittenAsync());
+        }
     }
 
     [Fact]

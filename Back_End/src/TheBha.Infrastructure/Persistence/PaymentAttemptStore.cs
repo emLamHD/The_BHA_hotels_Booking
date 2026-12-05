@@ -64,11 +64,13 @@ public sealed class PaymentAttemptStore(TheBhaDbContext dbContext, TimeProvider 
 
             await AdvisoryLockCoordinator.AcquireKeyAsync(
                 dbContext, BookingAdvisoryLockKeys.ForPaymentEmailQuota(request.Request.PropertyId, request.EmailKey), cancellationToken);
+            // Read AFTER the quota lock: waiting for it can outlast a hold, and a hold that expired during the wait must not count (admittedAt above serves the replay window only).
+            var countedAt = timeProvider.GetUtcNow().ToUniversalTime();
             // The bucket is the very key the lock above was taken on (C# lower-casing), not SQL lower(): the two can disagree on non-ASCII e-mails, and a count that matched more than the lock would let a fourth attempt through.
             var heldEmails = await dbContext.PaymentAttempts
                 .Where(attempt => attempt.PropertyId == request.Request.PropertyId)
                 .Join(
-                    dbContext.InventoryHolds.Where(hold => hold.Status == BookingHoldStatus.Active && hold.ExpiresAtUtc > admittedAt),
+                    dbContext.InventoryHolds.Where(hold => hold.Status == BookingHoldStatus.Active && hold.ExpiresAtUtc > countedAt),
                     attempt => attempt.HoldId,
                     hold => hold.Id,
                     (_, hold) => hold.Email)
