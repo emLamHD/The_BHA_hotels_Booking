@@ -1,6 +1,12 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
+using TheBha.Application.Bookings;
+using TheBha.Domain.Bookings;
+using TheBha.Infrastructure.Persistence;
 
 namespace TheBha.IntegrationTests;
 
@@ -81,6 +87,80 @@ public sealed class PaymentAttemptHoldGuardTests(PostgreSqlWebApplicationFactory
 
         Assert.Equal(HttpStatusCode.NotFound, again.StatusCode);
         Assert.Equal(before, await StateAsync());
+    }
+
+    /// <summary>
+    /// The confirm store's backstop for a lost insert race (IX_Reservations_SourceHoldId): it rolls back, reloads and replays what committed. The competing confirm commits at the first save of the confirm under test (a real unique violation, nothing
+    /// faked), so the main path has already passed its guard when the recovery runs. For a normal hold the recovery still replays (200, the competitor's reservation); once the hold is an attempt's by then, the recovery must ask the guard again.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_confirm_that_loses_the_reservation_insert_race_replays_for_a_normal_hold_and_is_refused_for_the_hold_of_an_attempt(bool holdBecomesAnAttemptsHold)
+    {
+        await SeedAsync();
+        var competitor = new CompetingConfirm(Factory, FixedUtc);
+        using var host = Host(enableDirect: false, configure: builder => builder.ConfigureServices(services =>
+            services.AddScoped(_ => new TheBhaDbContext(new DbContextOptionsBuilder<TheBhaDbContext>().UseNpgsql(Factory.ConnectionString).AddInterceptors(competitor).Options))));
+        using var client = host.CreateClient();
+        var hold = await CreateHoldAsync(client, "guard-recovery");
+        competitor.Arm(hold.HoldId, holdBecomesAnAttemptsHold ? () => AttachAttemptAsync(hold.HoldId) : null);
+
+        var response = await CallAsync(client, "confirm", hold).WaitAsync(TimeSpan.FromSeconds(60));
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.True(competitor.Fired, "the competing confirm did not commit, so the unique-violation recovery was not exercised");
+        Assert.Equal(1, await CountAsync("Reservations")); // the competitor's: the recovery wrote nothing
+        Assert.Equal(0, await CountAsync("FolioEntries"));
+        Assert.Equal(0, await CountAsync("EmailOutboxEvents"));
+        if (holdBecomesAnAttemptsHold)
+        {
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+            Assert.Equal("hold.not-found", Code(JsonDocument.Parse(body).RootElement));
+            Assert.DoesNotContain("confirmationNumber", body);
+        }
+        else
+        {
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Contains("confirmationNumber", body);
+        }
+    }
+
+    /// <summary>Commits a confirm of the armed hold from another connection the moment the confirm under test first saves a Reservation (before it has written anything of its own), then optionally makes the hold an attempt's.</summary>
+    private sealed class CompetingConfirm(PostgreSqlWebApplicationFactory factory, DateTimeOffset now) : SaveChangesInterceptor
+    {
+        private Guid _holdId;
+        private Func<Task>? _then;
+        private int _fired;
+
+        public bool Fired => _fired == 2;
+
+        public void Arm(Guid holdId, Func<Task>? then)
+        {
+            _then = then;
+            _holdId = holdId;
+            Interlocked.Exchange(ref _fired, 0);
+        }
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (_holdId != Guid.Empty && eventData.Context!.ChangeTracker.Entries<Reservation>().Any(entry => entry.State == EntityState.Added) && Interlocked.CompareExchange(ref _fired, 1, 0) == 0)
+            {
+                await using var context = factory.CreateDbContext();
+                var hold = await context.InventoryHolds.Include(item => item.Items).ThenInclude(item => item.Nights).Include(item => item.PromotionApplication).SingleAsync(item => item.Id == _holdId, cancellationToken);
+                var reservationId = Guid.NewGuid();
+                context.Reservations.Add(hold.Confirm(reservationId, ConfirmationNumberGenerator.Generate(reservationId), now));
+                await context.SaveChangesAsync(cancellationToken);
+                if (_then is not null)
+                {
+                    await _then();
+                }
+
+                Interlocked.Exchange(ref _fired, 2);
+            }
+
+            return result;
+        }
     }
 
     private sealed record HoldRef(Guid HoldId, string? Token);
