@@ -25,6 +25,8 @@ internal sealed class BookingHoldCancellationStore(TheBhaDbContext dbContext)
             .ThenInclude(item => item.Nights)
             .Include(x => x.PromotionApplication)
             .Where(item => item.Id == holdId)
+            // The hold of a payment attempt is internal (S2 §4.5): refused under the same lock, before any replay or write.
+            .Where(item => !dbContext.PaymentAttempts.Any(attempt => attempt.HoldId == item.Id))
             .Where(item =>
                 (customerAccountId != null && item.CustomerAccountId == customerAccountId) ||
                 (guestAccessTokenHash != null &&

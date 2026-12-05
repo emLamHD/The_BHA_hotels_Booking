@@ -30,12 +30,14 @@ internal sealed class BookingHoldConfirmationStore(
                 .ThenInclude(item => item.Nights)
                 .Include(x => x.PromotionApplication)
                 .SingleOrDefaultAsync(item => item.Id == holdId, cancellationToken);
+            // The hold of a payment attempt is internal (S2 §4.5): refused under the same lock, before the replay below can return a reservation.
             if (hold is null ||
                 !IsOwner(
                     hold.CustomerAccountId,
                     hold.GuestAccessTokenHash,
                     customerAccountId,
-                    guestAccessTokenHash))
+                    guestAccessTokenHash) ||
+                await dbContext.PaymentAttempts.AnyAsync(attempt => attempt.HoldId == holdId, cancellationToken))
             {
                 return await RollbackResultAsync(
                     transaction,
