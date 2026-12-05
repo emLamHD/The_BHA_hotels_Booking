@@ -1,9 +1,11 @@
 using System.Net;
+using System.Data.Common;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
 using TheBha.Application.Bookings;
 using TheBha.Domain.Bookings;
 using TheBha.Infrastructure.Persistence;
@@ -160,6 +162,207 @@ public sealed class PaymentAttemptHoldGuardTests(PostgreSqlWebApplicationFactory
             }
 
             return result;
+        }
+    }
+
+    // ---- PR15B1: the public create route must not replay the hold of a payment attempt, on any of its three replay branches ----
+
+    private static CreateBookingHoldRequest PublicRequest(int startOffset) => new(
+        PropertyId, DeluxeId, RatePlanId, LocalToday.AddDays(startOffset), LocalToday.AddDays(startOffset + 1), 1, 0, 1, "Guest Name", "guest@example.com", "+84 123 4567");
+
+    private static string FingerprintOf(CreateBookingHoldRequest request)
+    {
+        Assert.Null(BookingHoldRequestSecurity.TryNormalizeRequest(request, out var normalized));
+        return BookingHoldRequestSecurity.CreateFingerprint(normalized, null);
+    }
+
+    /// <summary>Another connection gives the hold the key hash and fingerprint of the request under test (and, for the internal case, an attempt), so the key lookup finds exactly that row.</summary>
+    private async Task MakeHoldTheKeysAsync(Guid holdId, string key, CreateBookingHoldRequest request, bool internalHold)
+    {
+        await ExecuteAsync($"""UPDATE "InventoryHolds" SET "IdempotencyKeyHash" = '{BookingHoldRequestSecurity.Sha256Hex(key)}', "RequestFingerprint" = '{FingerprintOf(request)}' WHERE "Id" = '{holdId}'""");
+        if (internalHold)
+        {
+            await AttachAttemptAsync(holdId);
+        }
+    }
+
+    private static string ConflictShape(JsonElement problem) => Flatten(problem);
+
+    private async Task AssertCreateAnswerAsync(HttpResponseMessage response, bool internalHold, Guid holdId, string conflictShape)
+    {
+        var text = await response.Content.ReadAsStringAsync();
+        if (internalHold)
+        {
+            Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+            Assert.DoesNotContain(holdId.ToString(), text, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("guestAccessToken", text);
+            Assert.Equal(conflictShape, ConflictShape(JsonDocument.Parse(text).RootElement)); // the answer of an ordinary key conflict: nothing says the hold is an attempt's
+            return;
+        }
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var body = JsonDocument.Parse(text).RootElement;
+        Assert.Equal(holdId, body.GetProperty("holdId").GetGuid());
+        Assert.Equal(JsonValueKind.Null, body.GetProperty("guestAccessToken").ValueKind);
+    }
+
+    /// <summary>The reference answer for "this key was used for a different request", taken from an ordinary hold and a body that differs.</summary>
+    private async Task<string> OrdinaryConflictShapeAsync(HttpClient client)
+    {
+        await CreateHoldAsync(client, "guard-ref-key", startOffset: 9);
+        var conflict = await PostHoldAsync(client, "guard-ref-key", Body(name: "Another Name", startOffset: 9).Without("expectedTotalAmount").Without("expectedCurrencyCode").Without("paymentMethod"));
+        Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+        return ConflictShape(await JsonAsync(conflict));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Public_create_replays_an_ordinary_hold_but_not_the_hold_of_a_payment_attempt_on_the_first_lookup(bool internalHold)
+    {
+        await SeedAsync();
+        using var client = Host(enableDirect: false).CreateClient();
+        var reference = await OrdinaryConflictShapeAsync(client);
+        var first = await CreateHoldAsync(client, "guard-create-1", startOffset: 3);
+        if (internalHold)
+        {
+            await AttachAttemptAsync(first.HoldId);
+        }
+
+        var before = await StateAsync();
+        var again = await PostHoldAsync(client, "guard-create-1", HoldBody(startOffset: 3));
+
+        await AssertCreateAnswerAsync(again, internalHold, first.HoldId, reference);
+        Assert.Equal(before, await StateAsync()); // no replacement hold, nothing written
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Public_create_replays_an_ordinary_hold_but_not_the_hold_of_a_payment_attempt_on_the_lookup_after_the_inventory_locks(bool internalHold)
+    {
+        await SeedAsync();
+        var probe = new KeyRaceProbe();
+        using var client = ProbeHost(probe).CreateClient();
+        var reference = await OrdinaryConflictShapeAsync(client);
+        var other = await CreateHoldAsync(client, "guard-create-2-other", startOffset: 6);
+        const string key = "guard-create-2";
+        var request = PublicRequest(3);
+        probe.Arm(KeyRaceProbe.Trigger.SecondLookup, () => MakeHoldTheKeysAsync(other.HoldId, key, request, internalHold));
+
+        var response = await PostHoldAsync(client, key, HoldBody(startOffset: 3)).WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.True(probe.Fired, "the key was not given to the other hold before the second lookup");
+        Assert.Equal(0, probe.HoldInserts); // answered from the second lookup: this is not the unique-violation path
+        await AssertCreateAnswerAsync(response, internalHold, other.HoldId, reference);
+        Assert.Equal(2, await CountAsync("InventoryHolds")); // the reference hold and the other one: no replacement
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Public_create_replays_an_ordinary_hold_but_not_the_hold_of_a_payment_attempt_after_a_unique_violation_on_the_key(bool internalHold)
+    {
+        await SeedAsync();
+        var probe = new KeyRaceProbe();
+        using var client = ProbeHost(probe).CreateClient();
+        var reference = await OrdinaryConflictShapeAsync(client);
+        var other = await CreateHoldAsync(client, "guard-create-3-other", startOffset: 6);
+        const string key = "guard-create-3";
+        var request = PublicRequest(3);
+        probe.Arm(KeyRaceProbe.Trigger.FirstHoldInsert, () => MakeHoldTheKeysAsync(other.HoldId, key, request, internalHold));
+        var holdsBefore = await CountAsync("InventoryHolds");
+        var itemsBefore = await CountAsync("InventoryHoldItems");
+        var nightsBefore = await CountAsync("InventoryHoldItemNights");
+
+        var response = await PostHoldAsync(client, key, HoldBody(startOffset: 3)).WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.True(probe.Fired, "the key was not given to the other hold before the insert");
+        Assert.Equal(("23505", "IX_InventoryHolds_IdempotencyKeyHash"), probe.Failure); // the unique-violation recovery branch ran
+        await AssertCreateAnswerAsync(response, internalHold, other.HoldId, reference);
+        Assert.Equal((holdsBefore, itemsBefore, nightsBefore), (await CountAsync("InventoryHolds"), await CountAsync("InventoryHoldItems"), await CountAsync("InventoryHoldItemNights")));
+    }
+
+    private Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactory<Program> ProbeHost(KeyRaceProbe probe) =>
+        Host(enableDirect: false, configure: builder => builder.ConfigureServices(services =>
+            services.AddScoped(_ => new TheBhaDbContext(new DbContextOptionsBuilder<TheBhaDbContext>().UseNpgsql(Factory.ConnectionString).AddInterceptors(probe).Options))));
+
+    /// <summary>
+    /// Runs one action from another connection at an exact point of the create under test: just before its second look-up of the key (after it took the inventory locks) or just before its first INSERT of a hold. It records that point was reached,
+    /// the hold inserts attempted, and the PostgreSQL error of a failed command, so a test can say which branch of the store answered.
+    /// </summary>
+    private sealed class KeyRaceProbe : DbCommandInterceptor
+    {
+        public enum Trigger
+        {
+            SecondLookup,
+            FirstHoldInsert
+        }
+
+        private Trigger _trigger;
+        private Func<Task>? _action;
+        private int _lookups;
+        private int _state; // 0 idle/armed, 1 running, 2 done
+
+        public bool Fired => _state == 2;
+
+        public int HoldInserts { get; private set; }
+
+        public (string SqlState, string? Constraint)? Failure { get; private set; }
+
+        public void Arm(Trigger trigger, Func<Task> action)
+        {
+            _trigger = trigger;
+            _action = action;
+            _lookups = 0;
+            HoldInserts = 0;
+            Failure = null;
+            Interlocked.Exchange(ref _state, 0);
+        }
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            await ObserveAsync(command.CommandText);
+            return result;
+        }
+
+        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command, CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            await ObserveAsync(command.CommandText);
+            return result;
+        }
+
+        public override Task CommandFailedAsync(DbCommand command, CommandErrorEventData eventData, CancellationToken cancellationToken = default)
+        {
+            if (_action is not null && eventData.Exception is PostgresException exception)
+            {
+                Failure = (exception.SqlState, exception.ConstraintName);
+            }
+
+            return Task.CompletedTask;
+        }
+
+        private async Task ObserveAsync(string text)
+        {
+            if (_action is null)
+            {
+                return;
+            }
+
+            var holdInsert = text.StartsWith("INSERT INTO \"InventoryHolds\"", StringComparison.Ordinal);
+            if (holdInsert)
+            {
+                HoldInserts++;
+            }
+
+            var fire = _trigger == Trigger.FirstHoldInsert
+                ? holdInsert
+                : text.Contains("\"IdempotencyKeyHash\" = @", StringComparison.Ordinal) && Interlocked.Increment(ref _lookups) == 2;
+            if (fire && Interlocked.CompareExchange(ref _state, 1, 0) == 0)
+            {
+                await _action();
+                Interlocked.Exchange(ref _state, 2);
+            }
         }
     }
 
