@@ -21,7 +21,7 @@ public sealed class PaymentAttemptsController(
 {
     [HttpPost]
     [AllowAnonymous]
-    [EnableCors(PaymentAttemptRoutes.CorsPolicy)]
+    [EnableCors(PaymentAttemptRoutes.CreateCorsPolicy)]
     [EnableRateLimiting(PaymentAttemptRateLimitOptions.PolicyName)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status401Unauthorized)]
@@ -86,7 +86,7 @@ public sealed class PaymentAttemptsController(
 
     [HttpGet("{attemptId}")]
     [AllowAnonymous]
-    [EnableCors(PaymentAttemptRoutes.CorsPolicy)]
+    [EnableCors(PaymentAttemptRoutes.ReadCorsPolicy)]
     [ProducesResponseType(typeof(PaymentAttemptDto), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status401Unauthorized)]

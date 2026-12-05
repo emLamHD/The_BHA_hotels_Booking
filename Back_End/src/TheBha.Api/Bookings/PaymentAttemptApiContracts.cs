@@ -46,7 +46,8 @@ public sealed class PaymentAttemptRateLimitOptions
 public static class PaymentAttemptRoutes
 {
     public const string PathPrefix = "/api/v1/payment-attempts";
-    public const string CorsPolicy = "payment-attempt";
+    public const string CreateCorsPolicy = "payment-attempt-create";
+    public const string ReadCorsPolicy = "payment-attempt-read";
     public const string TokenHeader = "X-Payment-Attempt-Token";
     public const string IdempotencyHeader = "Idempotency-Key";
 

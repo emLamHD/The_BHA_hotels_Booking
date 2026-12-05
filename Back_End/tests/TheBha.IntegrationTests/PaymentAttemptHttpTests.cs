@@ -415,21 +415,20 @@ public sealed class PaymentAttemptHttpTests(PostgreSqlWebApplicationFactory fact
         using var host = PayHost(settings: Allowed);
         using var client = host.CreateClient();
 
-        foreach (var (path, method) in new[] { (Route, "POST"), ($"{Route}/{id}", "GET") })
+        // Each path advertises exactly its own method and its own headers (a browser may cache every method a path lists, so a shared list would grant the other one).
+        var create = ("POST", "idempotency-key,x-payment-attempt-token,x-csrf-token,content-type", new[] { "POST" }, new[] { "content-type", "idempotency-key", "x-csrf-token", "x-payment-attempt-token" });
+        var read = ("GET", "x-payment-attempt-token", new[] { "GET" }, new[] { "x-payment-attempt-token" });
+        foreach (var (path, (method, requested, methods, headers)) in new[] { (Route, create), ($"{Route}/{id}", read) })
         {
-            var preflight = await PreflightAsync(client, path, method, "idempotency-key,x-payment-attempt-token,x-csrf-token,content-type", CustomerOrigin);
+            var preflight = await PreflightAsync(client, path, method, requested, CustomerOrigin);
             Assert.Equal(HttpStatusCode.NoContent, preflight.StatusCode);
             AssertNoStore(preflight);
             Assert.Equal(CustomerOrigin, preflight.Headers.GetValues("Access-Control-Allow-Origin").Single());
             Assert.Equal("true", preflight.Headers.GetValues("Access-Control-Allow-Credentials").Single());
-            Assert.Equal(["GET", "POST"], preflight.Headers.GetValues("Access-Control-Allow-Methods").Single().Split(',').Select(value => value.Trim()).Order().ToArray());
-            Assert.Equal(
-                ["content-type", "idempotency-key", "x-csrf-token", "x-payment-attempt-token"],
-                preflight.Headers.GetValues("Access-Control-Allow-Headers").Single().Split(',').Select(value => value.Trim().ToLowerInvariant()).Order().ToArray());
+            Assert.Equal(methods, preflight.Headers.GetValues("Access-Control-Allow-Methods").Single().Split(',').Select(value => value.Trim()).Order().ToArray());
+            Assert.Equal(headers, preflight.Headers.GetValues("Access-Control-Allow-Headers").Single().Split(',').Select(value => value.Trim().ToLowerInvariant()).Order().ToArray());
+            Assert.True(Grants(preflight, CustomerOrigin, method, requested));
 
-            // The answer always lists the same headers, so one outside the list is never granted (a browser then blocks the call); another origin gets nothing at all. (A preflight for a method the route does not have never reaches this policy.)
-            var badHeader = await PreflightAsync(client, path, method, "x-booking-access-token", CustomerOrigin);
-            Assert.DoesNotContain("x-booking-access-token", badHeader.Headers.GetValues("Access-Control-Allow-Headers").Single(), StringComparison.OrdinalIgnoreCase);
             var foreign = await PreflightAsync(client, path, method, "content-type", "https://evil.example");
             Assert.False(foreign.Headers.Contains("Access-Control-Allow-Origin"));
             AssertNoStore(foreign);
@@ -489,7 +488,8 @@ public sealed class PaymentAttemptHttpTests(PostgreSqlWebApplicationFactory fact
         // A header outside the list is never granted on either route, and a foreign origin is granted nothing.
         foreach (var (path, method) in new[] { (create, "POST"), (read, "GET") })
         {
-            foreach (var header in new[] { "x-booking-access-token", "authorization", "x-custom" })
+            // Headers outside the path's own list (the read path does not take the create path's headers either).
+            foreach (var header in path == create ? new[] { "x-booking-access-token", "authorization", "x-custom" } : new[] { "idempotency-key", "x-csrf-token", "content-type", "x-booking-access-token", "x-custom" })
             {
                 Assert.False(Grants(await PreflightAsync(client, path, method, header, CustomerOrigin), CustomerOrigin, method, header), $"{header} on {method} {path}");
             }

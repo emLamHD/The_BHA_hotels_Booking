@@ -449,14 +449,25 @@ builder.Services.AddCors(options =>
                 .AllowCredentials();
         }
     });
-    // BHA-CHECKOUT-001-PR15C: only the two payment-attempt actions carry this policy (endpoint metadata beats UseCors): the Customer origins, GET and POST, the credentials the guest and the session need, and exactly the request headers those two routes read.
-    options.AddPolicy(PaymentAttemptRoutes.CorsPolicy, policy =>
+    // BHA-CHECKOUT-001-PR15C1: one policy per payment-attempt action (endpoint metadata beats UseCors). A browser may cache every method a path lists, so each path advertises only its own method and only the request headers its own action reads:
+    // create = POST with the guest/idempotency/antiforgery headers; read = GET with the guest token. Customer origins and credentials, as the shared Customer policy; the shared policy itself is untouched.
+    options.AddPolicy(PaymentAttemptRoutes.CreateCorsPolicy, policy =>
     {
         if (cors.AllowedOrigins.Length > 0)
         {
             policy.WithOrigins(cors.AllowedOrigins)
                 .WithHeaders("Content-Type", PaymentAttemptRoutes.IdempotencyHeader, PaymentAttemptRoutes.TokenHeader, "X-CSRF-TOKEN")
-                .WithMethods("GET", "POST")
+                .WithMethods("POST")
+                .AllowCredentials();
+        }
+    });
+    options.AddPolicy(PaymentAttemptRoutes.ReadCorsPolicy, policy =>
+    {
+        if (cors.AllowedOrigins.Length > 0)
+        {
+            policy.WithOrigins(cors.AllowedOrigins)
+                .WithHeaders(PaymentAttemptRoutes.TokenHeader)
+                .WithMethods("GET")
                 .AllowCredentials();
         }
     });
