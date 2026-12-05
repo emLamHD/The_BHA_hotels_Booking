@@ -59,6 +59,14 @@ if (directReservationRateLimit.PermitLimit <= 0 || directReservationRateLimit.Wi
     throw new InvalidOperationException("Booking:DirectCheckout:RateLimiting values must be positive.");
 }
 
+var paymentAttemptRateLimit = builder.Configuration
+    .GetSection(PaymentAttemptRateLimitOptions.SectionName)
+    .Get<PaymentAttemptRateLimitOptions>() ?? new PaymentAttemptRateLimitOptions();
+if (paymentAttemptRateLimit.PermitLimit <= 0 || paymentAttemptRateLimit.WindowSeconds <= 0)
+{
+    throw new InvalidOperationException("Booking:OnlinePayment:RateLimiting values must be positive.");
+}
+
 var reservationManagementRateLimit = builder.Configuration
     .GetSection(ReservationManagementRateLimitOptions.SectionName)
     .Get<ReservationManagementRateLimitOptions>() ?? new ReservationManagementRateLimitOptions();
@@ -224,7 +232,17 @@ builder.Services
         // shape the Admin already shows; every other route keeps the framework's default answer.
         var framework = options.InvalidModelStateResponseFactory;
         options.InvalidModelStateResponseFactory = context =>
-            context.HttpContext.GetEndpoint()?.Metadata.GetMetadata<AllowStaffMultipartUploadAttribute>() is not null
+            // BHA-CHECKOUT-001-PR15C: the payment-attempt routes answer an unreadable body without the framework's per-member text (CLR type names, JSON paths).
+            context.HttpContext.GetEndpoint()?.Metadata.GetMetadata<PaymentAttemptRouteAttribute>() is not null
+                ? new ObjectResult(new ProblemDetails
+                {
+                    Status = StatusCodes.Status400BadRequest,
+                    Title = "Invalid payment attempt request",
+                    Detail = "The request body could not be read.",
+                    Extensions = { ["code"] = "validation.body-invalid" }
+                })
+                { StatusCode = StatusCodes.Status400BadRequest, ContentTypes = { "application/problem+json" } }
+                : context.HttpContext.GetEndpoint()?.Metadata.GetMetadata<AllowStaffMultipartUploadAttribute>() is not null
                 ? new ObjectResult(new ProblemDetails
                 {
                     Status = StatusCodes.Status400BadRequest,
@@ -264,6 +282,7 @@ builder.Services.AddSwaggerGen(options =>
     options.OperationFilter<StaffAuthOperationFilter>();
     options.OperationFilter<BookingHoldOperationFilter>();
     options.OperationFilter<DirectReservationOperationFilter>();
+    options.OperationFilter<PaymentAttemptOperationFilter>();
     options.OperationFilter<ReservationLifecycleOperationFilter>();
     options.OperationFilter<ReservationManagementOperationFilter>();
     options.OperationFilter<AdminReservationAssignmentOpenApiOperationFilter>();
@@ -427,6 +446,17 @@ builder.Services.AddCors(options =>
             policy.WithOrigins(cors.AllowedOrigins)
                 .AllowAnyHeader()
                 .AllowAnyMethod()
+                .AllowCredentials();
+        }
+    });
+    // BHA-CHECKOUT-001-PR15C: only the two payment-attempt actions carry this policy (endpoint metadata beats UseCors): the Customer origins, GET and POST, the credentials the guest and the session need, and exactly the request headers those two routes read.
+    options.AddPolicy(PaymentAttemptRoutes.CorsPolicy, policy =>
+    {
+        if (cors.AllowedOrigins.Length > 0)
+        {
+            policy.WithOrigins(cors.AllowedOrigins)
+                .WithHeaders("Content-Type", PaymentAttemptRoutes.IdempotencyHeader, PaymentAttemptRoutes.TokenHeader, "X-CSRF-TOKEN")
+                .WithMethods("GET", "POST")
                 .AllowCredentials();
         }
     });
@@ -624,13 +654,16 @@ builder.Services.AddRateLimiter(options =>
         var newsletter = context.HttpContext.Request.Path.StartsWithSegments(NewsletterRateLimit.PathPrefix, StringComparison.OrdinalIgnoreCase);
         // BHA-CHECKOUT-001-PR05: a booking write is not an authentication attempt: its own wording and code. Only POST /api/v1/reservations carries a limit (the policy is attached to that action alone).
         var booking = context.HttpContext.Request.Path.StartsWithSegments(DirectReservationRateLimitOptions.PathPrefix, StringComparison.OrdinalIgnoreCase);
+        // BHA-CHECKOUT-001-PR15C: the payment-attempt POST is the only limited action under its prefix; its own code.
+        var payment = context.HttpContext.Request.Path.StartsWithSegments(PaymentAttemptRoutes.PathPrefix, StringComparison.OrdinalIgnoreCase);
         await Results.Problem(
                 statusCode: StatusCodes.Status429TooManyRequests,
                 title: "Too many requests",
-                detail: newsletter || booking
+                detail: newsletter || booking || payment
                     ? "Please wait a moment before sending this again."
                     : "Please wait before attempting this authentication operation again.",
-                extensions: booking ? new Dictionary<string, object?> { ["code"] = "booking.rate-limited" } : null)
+                extensions: booking ? new Dictionary<string, object?> { ["code"] = "booking.rate-limited" }
+                    : payment ? new Dictionary<string, object?> { ["code"] = "payment.rate-limited" } : null)
             .ExecuteAsync(context.HttpContext);
     };
     options.AddPolicy("auth-register", context =>
@@ -653,6 +686,11 @@ builder.Services.AddRateLimiter(options =>
             context,
             directReservationRateLimit.PermitLimit,
             directReservationRateLimit.WindowSeconds));
+    options.AddPolicy(PaymentAttemptRateLimitOptions.PolicyName, context =>
+        CreateAuthenticationLimiter(
+            context,
+            paymentAttemptRateLimit.PermitLimit,
+            paymentAttemptRateLimit.WindowSeconds));
     options.AddPolicy(ReservationManagementRateLimitOptions.PolicyName, context =>
         CreateAuthenticationLimiter(
             context,
@@ -801,6 +839,35 @@ app.Use(async (context, next) =>
             context.Response.Headers.CacheControl = "no-store";
             return Task.CompletedTask;
         });
+    }
+
+    await next(context);
+});
+
+// BHA-CHECKOUT-001-PR15C: every answer of the payment-attempt routes is private (it carries an owner's attempt, or refuses to): no-store, set as the response starts so it also covers a preflight, antiforgery, binding, routing and the rate limiter.
+app.Use(async (context, next) =>
+{
+    if (context.Request.Path.StartsWithSegments(PaymentAttemptRoutes.PathPrefix, StringComparison.OrdinalIgnoreCase))
+    {
+        context.Response.OnStarting(() =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return Task.CompletedTask;
+        });
+    }
+
+    await next(context);
+});
+
+// BHA-CHECKOUT-001-PR15C1: a preflight for a method these two paths do not have is answered here, with no CORS grant, before the shared Customer policy (any method) can echo it back. Allowed pairings fall through to the routes' own policy.
+app.Use(async (context, next) =>
+{
+    if (HttpMethods.IsOptions(context.Request.Method) &&
+        context.Request.Headers.TryGetValue("Access-Control-Request-Method", out var requested) &&
+        !PaymentAttemptRoutes.AllowsPreflight(context.Request.Path, requested.ToString()))
+    {
+        context.Response.StatusCode = StatusCodes.Status204NoContent;
+        return;
     }
 
     await next(context);
