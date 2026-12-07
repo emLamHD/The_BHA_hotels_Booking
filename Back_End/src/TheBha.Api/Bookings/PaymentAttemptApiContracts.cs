@@ -3,7 +3,7 @@ using System.Text.Json.Serialization;
 namespace TheBha.Api.Bookings;
 
 /// <summary>
-/// BHA-CHECKOUT-001-PR15C1: the body of <c>POST /api/v1/payment-attempts</c>, which in this slice only validates and applies the gates. The two amounts are the price the guest confirmed, written as whole-đồng digit strings (never a JSON number, so no rounding can happen in transit); the
+/// BHA-CHECKOUT-001-PR15C1: the body of <c>POST /api/v1/payment-attempts</c>. The two amounts are the price the guest confirmed, written as whole-đồng digit strings (never a JSON number, so no rounding can happen in transit); the
 /// server reproduces both and never charges a number it was only told. A member this type does not define is refused, so nothing in the body can carry a credential or a provider field.
 /// </summary>
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
@@ -23,7 +23,7 @@ public sealed record CreatePaymentAttemptApiRequest(
     string? ExpectedTotalAmount,
     string? ExpectedPayableAmount);
 
-/// <summary>What the guest sees of an attempt: no Hold id, provider, provider reference, token or hash. Money is a string of whole đồng. <c>checkoutUrl</c> is null until the session step exists (PR15C2).</summary>
+/// <summary>What the guest sees of an attempt: no Hold id, provider, provider reference, token or hash. Money is a string of whole đồng. <c>checkoutUrl</c> is the payment page only while the attempt is AwaitingPayment and unexpired, otherwise null.</summary>
 public sealed record PaymentAttemptDto(
     Guid AttemptId,
     string Status,

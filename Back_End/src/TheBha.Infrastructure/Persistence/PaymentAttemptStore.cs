@@ -95,17 +95,24 @@ public sealed class PaymentAttemptStore(TheBhaDbContext dbContext, TimeProvider 
                 cancellationToken);
             if (evaluation.Offer is not { } offer)
             {
+                // A conflict says why as a value from the evaluator; nothing is read back out of its message.
                 return await RollbackResultAsync(
                     transaction,
-                    PaymentAttemptCreationResult.Of(
-                        evaluation.Failure switch
-                        {
-                            BookingOfferFailure.Unauthorized => PaymentAttemptCreationStatus.Unauthorized,
-                            BookingOfferFailure.NotFound => PaymentAttemptCreationStatus.NotFound,
-                            BookingOfferFailure.Invalid => PaymentAttemptCreationStatus.Invalid,
-                            _ => PaymentAttemptCreationStatus.Conflict
-                        },
-                        evaluation.Error!),
+                    evaluation.Failure switch
+                    {
+                        BookingOfferFailure.Unauthorized => PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.Unauthorized, evaluation.Error!),
+                        BookingOfferFailure.NotFound => PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.NotFound, evaluation.Error!),
+                        BookingOfferFailure.Invalid => PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.Invalid, evaluation.Error!),
+                        _ => PaymentAttemptCreationResult.Conflict(
+                            evaluation.Conflict switch
+                            {
+                                BookingOfferConflict.PricingUnavailable => PaymentAttemptConflictReason.PricingUnavailable,
+                                BookingOfferConflict.RoomsUnavailable => PaymentAttemptConflictReason.RoomsUnavailable,
+                                BookingOfferConflict.PricingOutOfRange => PaymentAttemptConflictReason.PricingOutOfRange,
+                                _ => PaymentAttemptConflictReason.OfferNotBookable
+                            },
+                            evaluation.Error!)
+                    },
                     cancellationToken);
             }
 
@@ -173,13 +180,55 @@ public sealed class PaymentAttemptStore(TheBhaDbContext dbContext, TimeProvider 
             catch (DomainException exception)
             {
                 return await RollbackResultAsync(
-                    transaction, PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.Conflict, $"The current offer cannot be held: {exception.Message}"), cancellationToken);
+                    transaction, PaymentAttemptCreationResult.Conflict(PaymentAttemptConflictReason.OfferNotBookable, $"The current offer cannot be held: {exception.Message}"), cancellationToken);
             }
 
             dbContext.PaymentAttempts.Add(attempt);
             await dbContext.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return PaymentAttemptCreationResult.Created(Map(attempt));
+        }
+        catch
+        {
+            await transaction.RollbackAsync(CancellationToken.None);
+            dbContext.ChangeTracker.Clear();
+            throw;
+        }
+    }
+
+    public async Task<PaymentSessionRecordResult> RecordSessionAsync(Guid attemptId, string providerSessionRef, CancellationToken cancellationToken)
+    {
+        // The scoped context still tracks the rows Tx A wrote. Forget them: the row read under the lock below must be the latest committed one, not a copy kept from before another request changed it.
+        dbContext.ChangeTracker.Clear();
+        await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
+        try
+        {
+            await AdvisoryLockCoordinator.AcquireKeyAsync(dbContext, BookingAdvisoryLockKeys.ForPaymentAttempt(attemptId), cancellationToken);
+            var attempt = await dbContext.PaymentAttempts.SingleOrDefaultAsync(row => row.Id == attemptId, cancellationToken);
+            if (attempt is null)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return new PaymentSessionRecordResult(PaymentSessionRecordStatus.NotFound, null);
+            }
+
+            // The clock is read after the lock: waiting for it can outlast the attempt's life.
+            var utcNow = timeProvider.GetUtcNow().ToUniversalTime();
+            if (attempt.ProviderSessionRef is { } stored && !string.Equals(stored, providerSessionRef, StringComparison.Ordinal))
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return new PaymentSessionRecordResult(PaymentSessionRecordStatus.ReferenceConflict, Map(attempt));
+            }
+
+            // A late answer for an attempt that is still Initiated at its expiry expires it first (the hold is not touched); RecordSession then only keeps the reference. Any other status keeps its own.
+            if (attempt.Status == PaymentAttemptStatus.Initiated && utcNow >= attempt.ExpiresAtUtc)
+            {
+                attempt.Expire(utcNow);
+            }
+
+            attempt.RecordSession(providerSessionRef, utcNow);
+            await dbContext.SaveChangesAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return new PaymentSessionRecordResult(PaymentSessionRecordStatus.Recorded, Map(attempt));
         }
         catch
         {

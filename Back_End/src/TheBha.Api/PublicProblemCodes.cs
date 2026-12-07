@@ -130,6 +130,18 @@ public static class PublicProblemCodes
         ("Payment attempt not found", null, "payment.attempt-not-found"),
         ("Payment provider unavailable", null, "payment.provider-unavailable"),
 
+        // BHA-CHECKOUT-001-PR15C2: POST /api/v1/payment-attempts creates and recovers a session. One title per code, a fixed public detail: the controller picks the title from a status or a value, never from a message.
+        ("Payment session unavailable", null, "payment.session-unavailable"),
+        ("Payment attempt expired", null, "payment.attempt-expired"),
+        ("Payment idempotency conflict", null, "payment.idempotency-conflict"),
+        ("Payment price changed", null, "payment.price-changed"),
+        ("Payment rooms unavailable", null, "payment.rooms-unavailable"),
+        ("Payment pricing unavailable", null, "payment.pricing-unavailable"),
+        ("Payment pricing out of range", null, "payment.pricing-out-of-range"),
+        ("Payment amount unsupported", null, "payment.amount-unsupported"),
+        ("Payment offer not bookable", null, "payment.offer-not-bookable"),
+        ("Payment quota exceeded", null, "payment.quota-exceeded"),
+
         // BHA-CHECKOUT-001-PR06: guest reservation management (the exchange, the private read, the estimated arrival).
         ("Invalid reservation management link", null, "reservation.manage-link-invalid"),
         ("Invalid reservation management session", null, "reservation.manage-session-invalid"),
