@@ -3,6 +3,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using TheBha.Application.Bookings;
+using TheBha.Application.Payments;
 using TheBha.Application.Properties;
 using TheBha.Application.Scheduling;
 using TheBha.Application.Website;
@@ -58,6 +59,13 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddSingleton((configuration.GetSection(BookingIntakeOptions.SectionName).Get<BookingIntakeOptions>() ?? new BookingIntakeOptions()).Build());
         services.AddScoped<IBookingHoldCreationStore, BookingHoldCreationStore>();
         services.AddScoped<IBookingHoldCreation, BookingHoldCreation>();
+        // BHA-CHECKOUT-001-PR15C1: online-payment attempts. The Property allowlist is validated here (a bad value stops the host before it listens). POST only runs the gates (PaymentAttemptIntakeGate) and creates nothing until PR15C2 wires the session step; GET reads through the real store.
+        var onlinePaymentPropertyIds = (configuration.GetSection(OnlinePaymentOptions.SectionName).Get<OnlinePaymentOptions>() ?? new OnlinePaymentOptions()).BuildPropertyIds();
+        services.AddSingleton(provider => new OnlinePaymentPolicy(provider.GetRequiredService<BookingIntake>().AcceptingNewReservations, onlinePaymentPropertyIds, null));
+        services.AddScoped<IPaymentAttemptStore, PaymentAttemptStore>();
+        services.AddScoped<IPaymentAttemptCreation>(provider => new PaymentAttemptCreation(
+            provider.GetRequiredService<TheBha.Application.Customers.ICurrentCustomer>(), new PaymentAttemptIntakeGate(provider.GetRequiredService<OnlinePaymentPolicy>())));
+        services.AddScoped<IPaymentAttemptRead, PaymentAttemptRead>();
         services.AddScoped<IDirectReservationCreationStore, DirectReservationCreationStore>();
         services.AddScoped<IDirectReservationCreation, DirectReservationCreation>();
         services.AddScoped<IBookingHoldConfirmationStore, BookingHoldConfirmationStore>();
