@@ -1,6 +1,6 @@
 # Runbook — Payment attempt over HTTP (BHA-CHECKOUT-001-PR15C1 boundary, PR15C2 session)
 
-`POST /api/v1/payment-attempts` creates a payment attempt (an internal 15-minute Hold plus a `PaymentAttempt`), opens a hosted payment session for it and answers `201` with the link; the same request sent again is a replay answered `200`. `GET /api/v1/payment-attempts/{attemptId}` reads it. Online payment stays **OFF**: no Property is allowed by default and **the runtime registers no payment provider** (no adapter exists, and the provider is still an open Owner decision), so every new attempt is `503 payment.provider-unavailable` before any lock or row. The only provider that exists is a fake in the test assembly.
+`POST /api/v1/payment-attempts` creates a payment attempt (an internal 15-minute Hold plus a `PaymentAttempt`), opens a hosted payment session for it and answers `201` with the link; the same request sent again is a replay answered `200`. `GET /api/v1/payment-attempts/{attemptId}` reads it. Online payment stays **OFF**: no Property is allowed by default and **the runtime registers no payment provider** (no adapter exists, and the provider is still an open Owner decision), so a new attempt is refused at the gates (the default empty allowlist: `409 payment.online-unavailable`; a Property allowed but no provider: `503 payment.provider-unavailable`) and writes no Hold or attempt. The only provider that exists is a fake in the test assembly.
 
 ## Switches
 
@@ -10,7 +10,7 @@
 | `Booking:AcceptingNewReservations` | `true` | Shared global stop (`503 booking.closed`). |
 | `Booking:OnlinePayment:RateLimiting:PermitLimit` / `WindowSeconds` | `10` / `60` | Limit on the POST only, per client address (the trusted-proxy settings decide the address). |
 
-A new attempt needs all three: the stop open, the Property listed, and a registered `IPaymentCheckoutGateway` (its `Provider` becomes the attempt's provider). An existing attempt is **replayed whatever the three are now**.
+A new attempt needs all three: the stop open, the Property listed, and a registered `IPaymentCheckoutGateway` (its `Provider` becomes the attempt's provider). They are checked in this order: global stop (`503 booking.closed`) → Property not in the allowlist (`409 payment.online-unavailable`, which includes the default empty list) → no provider (`503 payment.provider-unavailable`). A refusal at one of them stops before the e-mail quota and the stock locks and writes no Hold or attempt. An existing attempt is **replayed whatever the three are now**.
 
 ## POST
 
@@ -18,7 +18,7 @@ Headers: `Idempotency-Key` (one lower-case UUID), `X-Payment-Attempt-Token` (gue
 
 Steps, each in its own transaction scope:
 
-1. **Tx A** (one READ COMMITTED transaction): the idempotency key lock, then the replay (owner, the 24-hour guest window, the fingerprint) before the stop, the allowlist, the provider, the quota, the price and the stock; for a new attempt the e-mail quota lock, the room-type and per-night locks, the shared offer evaluator, and one Hold plus one attempt together.
+1. **Tx A** (one READ COMMITTED transaction; the headers, body and credential are validated first): the idempotency key lock, then the replay (owner, the 24-hour guest window, the fingerprint) before the stop, the allowlist, the provider, the quota, the price and the stock; for a new attempt the e-mail quota lock, the room-type and per-night locks, the shared offer evaluator, and one Hold plus one attempt together.
 2. **Tx B**: the gateway call, **outside** every transaction and lock, with the attempt's own stored `ProviderReference`, payable amount and expiry. At most one gateway call per HTTP request; a retry never makes a new reference. The gateway is asked at most once per request even when two requests with one key arrive together: both ask for the same reference and the adapter makes it one session.
 3. **Tx C1**: a short transaction under `BookingAdvisoryLockKeys.ForPaymentAttempt(attemptId)` that keeps the session reference once (the same one again changes nothing; another one is refused and the stored one kept) and moves `Initiated` to `AwaitingPayment` only while the attempt is unexpired. The row and the clock are read after the lock. An `Initiated` attempt found at or after its expiry becomes `Expired` (the Hold is not touched) and still keeps the reference; a status that moved on (`Confirmed`, `NeedsReview`, `Cancelled`, `Failed`) is never lowered.
 
@@ -41,7 +41,7 @@ The clock is read before the gateway call and again before a link is shown. `now
 | Quota of attempts holding rooms for one e-mail | 429 | `payment.quota-exceeded` |
 | Rate limit of the address (answered before anything else) | 429 | `payment.rate-limited` |
 
-After a `503 payment.session-unavailable` the attempt and its Hold are kept with their original expiry: send **the same key, body and credential** again; the next answer is a `200` replay. No time to retry is promised and `Retry-After` is never sent. A cancelled request is not turned into an answer. A database failure before Tx C1 commits is the sanitized `500`; the same request retries the same attempt and reference.
+After a `503 payment.session-unavailable` the attempt and its Hold are kept with their original expiry: send **the same key, body and credential** again; the retry is a `200` replay once the session can be opened and recorded (it may be `503 payment.session-unavailable` again, or `409 payment.attempt-expired` if the attempt has expired meanwhile). No time to retry is promised and `Retry-After` is never sent. A cancelled request is not turned into an answer. A database failure before Tx C1 commits is the sanitized `500`; the same request retries the same attempt and reference.
 
 ## GET
 

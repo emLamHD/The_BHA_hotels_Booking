@@ -43,7 +43,7 @@ public sealed partial class PaymentAttemptHttpTests
         return new Hosted(PayHost(builder => { builder.ConfigureTestServices(services => services.AddSingleton<IPaymentCheckoutGateway>(fake)); more?.Invoke(builder); }, settings: [.. settings]), fake);
     }
 
-    private static async Task<(HttpResponseMessage Response, JsonElement Json)> PostJsonAsync(HttpClient client, string key, string token, Dictionary<string, object?>? body = null, Action<HttpRequestMessage>? tweak = null)
+    private static async Task<(HttpResponseMessage Response, JsonElement Json)> PostJsonAsync(HttpClient client, string key, string? token, Dictionary<string, object?>? body = null, Action<HttpRequestMessage>? tweak = null)
     {
         var response = await PostAsync(client, body ?? Body(), key, token, tweak: tweak);
         var json = await JsonAsync(response); // the helper consumes the body, so it is kept for the assertions that look at it again
@@ -173,7 +173,7 @@ public sealed partial class PaymentAttemptHttpTests
             }
         }
 
-        // A lone allowlist opens nothing: without a registered capability there is no provider, so it stops before any lock or row.
+        // A lone allowlist opens nothing: without a registered capability there is no provider, so it stops at the provider gate, before the quota and stock locks, and writes no row.
         using (var runtime = PayHost(settings: Allowed))
         using (var client = runtime.CreateClient())
         {
@@ -331,8 +331,8 @@ public sealed partial class PaymentAttemptHttpTests
         var results = await Task.WhenAll(PostJsonAsync(client, key, token), PostJsonAsync(rival, key, token));
 
         Assert.Equal([HttpStatusCode.OK, HttpStatusCode.Created], results.Select(result => result.Response.StatusCode).Order().ToArray());
-        Assert.Equal(1, results.Select(result => result.Json.GetProperty("attemptId").GetGuid()).Distinct().Count());
-        Assert.Equal(1, results.Select(result => Url(result.Json)).Distinct().Count());
+        Assert.Single(results.Select(result => result.Json.GetProperty("attemptId").GetGuid()).Distinct());
+        Assert.Single(results.Select(result => Url(result.Json)).Distinct());
         Assert.Equal((2, 1), (fake.Calls, fake.LogicalSessions));
         Assert.Equal("AwaitingPayment", await AttemptAsync("Status"));
         await AssertOnePairOnlyAsync();

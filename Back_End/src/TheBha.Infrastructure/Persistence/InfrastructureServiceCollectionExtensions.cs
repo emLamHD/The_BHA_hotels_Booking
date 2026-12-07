@@ -60,7 +60,7 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddScoped<IBookingHoldCreationStore, BookingHoldCreationStore>();
         services.AddScoped<IBookingHoldCreation, BookingHoldCreation>();
         // BHA-CHECKOUT-001-PR15C1/C2: online-payment attempts. The Property allowlist is validated here (a bad value stops the host before it listens). The provider of a NEW attempt can only come from a registered IPaymentCheckoutGateway, never from
-        // configuration: none is registered at runtime (no adapter exists), so the policy has no provider, POST stops at 503 payment.provider-unavailable before any lock or row, and an existing attempt is still replayed. The capability is resolved lazily,
+        // configuration: none is registered at runtime (no adapter exists), so the policy has no provider: a new attempt is refused at the gates (stop, then allowlist, then provider; the empty default allowlist is 409 payment.online-unavailable) before the quota and stock locks, with no Hold or attempt written, and an existing attempt is still replayed. The capability is resolved lazily,
         // at first use, so a test host that registers a fake after this method still reaches the policy and the session steps.
         var onlinePaymentPropertyIds = (configuration.GetSection(OnlinePaymentOptions.SectionName).Get<OnlinePaymentOptions>() ?? new OnlinePaymentOptions()).BuildPropertyIds();
         services.AddSingleton(provider => new OnlinePaymentPolicy(
