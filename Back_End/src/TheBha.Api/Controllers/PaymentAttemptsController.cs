@@ -17,14 +17,18 @@ namespace TheBha.Api.Controllers;
 public sealed class PaymentAttemptsController(
     IPaymentAttemptCreation creation,
     IPaymentAttemptRead read,
-    ICurrentCustomer currentCustomer) : ControllerBase
+    ICurrentCustomer currentCustomer,
+    ILogger<PaymentAttemptsController> logger) : ControllerBase
 {
     [HttpPost]
     [AllowAnonymous]
     [EnableCors(PaymentAttemptRoutes.CreateCorsPolicy)]
     [EnableRateLimiting(PaymentAttemptRateLimitOptions.PolicyName)]
+    [ProducesResponseType(typeof(PaymentAttemptDto), StatusCodes.Status201Created)]
+    [ProducesResponseType(typeof(PaymentAttemptDto), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status429TooManyRequests)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status503ServiceUnavailable)]
@@ -68,21 +72,67 @@ public sealed class PaymentAttemptsController(
                 request.PropertyId, request.RoomTypeId, request.RatePlanId, request.CheckIn, request.CheckOut, request.Adults, request.Children, request.Rooms,
                 request.FullName, request.Email, request.Phone, option, total, payable),
             cancellationToken);
-        // PR15C1 reaches only these outcomes (the gate store creates nothing); any other one fails closed as "no provider" rather than inventing an answer.
-        return result.Status switch
+        // Every status has one answer, chosen from the status (and, for a conflict, from the reason the store reported as a value) with a fixed public detail: nothing is classified from a message.
+        switch (result.Status)
         {
-            PaymentAttemptCreationStatus.Invalid => Invalid(result.Error),
-            PaymentAttemptCreationStatus.Unauthorized => SessionProblem(),
-            PaymentAttemptCreationStatus.CredentialInvalid => Problem(
-                statusCode: StatusCodes.Status401Unauthorized, title: "Invalid payment attempt credential", detail: result.Error),
-            PaymentAttemptCreationStatus.PropertyNotAllowed => Problem(
-                statusCode: StatusCodes.Status409Conflict, title: "Online payment unavailable", detail: result.Error),
-            PaymentAttemptCreationStatus.NotAccepting => Problem(
-                statusCode: StatusCodes.Status503ServiceUnavailable, title: "Booking closed", detail: result.Error),
-            _ => Problem(
-                statusCode: StatusCodes.Status503ServiceUnavailable, title: "Payment provider unavailable", detail: "No payment provider is available.")
-        };
+            case PaymentAttemptCreationStatus.Created:
+                // A relative path: the Host header is the client's and is never echoed into a Location.
+                return new CreatedResult($"{PaymentAttemptRoutes.PathPrefix}/{result.Attempt!.AttemptId:D}", ToDto(result.Attempt, result.CheckoutUrl));
+            case PaymentAttemptCreationStatus.Replayed:
+                return Ok(ToDto(result.Attempt!, result.CheckoutUrl));
+            case PaymentAttemptCreationStatus.PriceChanged:
+                {
+                    // The price the server just computed, so the guest can confirm it again; nothing else about the quote.
+                    var problem = ProblemDetailsFactory.CreateProblemDetails(
+                        HttpContext, StatusCodes.Status409Conflict, "Payment price changed", detail: "The price changed since it was shown. Confirm the new price and try again.");
+                    problem.Extensions["totalAmount"] = Money(result.Amounts!.Value.TotalAmount);
+                    problem.Extensions["payableAmount"] = Money(result.Amounts.Value.PayableAmount);
+                    problem.Extensions["currencyCode"] = result.Quote!.CurrencyCode;
+                    return new ObjectResult(problem) { StatusCode = StatusCodes.Status409Conflict };
+                }
+
+            case PaymentAttemptCreationStatus.SessionUnavailable:
+                logger.LogWarning("A payment session could not be opened; the attempt is kept so the same request can be sent again.");
+                return Problem(
+                    statusCode: StatusCodes.Status503ServiceUnavailable, title: "Payment session unavailable",
+                    detail: "The payment session is not available right now. Send the same request again with the same Idempotency-Key, body and credential.");
+            default:
+                return Refusal(result);
+        }
     }
+
+    private ObjectResult Refusal(PaymentAttemptCreationResult result) => result.Status switch
+    {
+        PaymentAttemptCreationStatus.Invalid => Invalid(result.Error),
+        PaymentAttemptCreationStatus.Unauthorized => SessionProblem(),
+        PaymentAttemptCreationStatus.CredentialInvalid => Problem(
+            statusCode: StatusCodes.Status401Unauthorized, title: "Invalid payment attempt credential", detail: result.Error),
+        PaymentAttemptCreationStatus.NotFound => Problem(
+            statusCode: StatusCodes.Status404NotFound, title: "Booking selection not found", detail: "The selected property, room type or rate plan was not found."),
+        PaymentAttemptCreationStatus.AttemptNotFound => NotFoundProblem(),
+        PaymentAttemptCreationStatus.Conflict => result.ConflictReason switch
+        {
+            PaymentAttemptConflictReason.RoomsUnavailable => Conflict("Payment rooms unavailable", "The selected rooms are no longer available for the complete stay."),
+            PaymentAttemptConflictReason.PricingUnavailable => Conflict("Payment pricing unavailable", "Current pricing is unavailable for one or more stay dates."),
+            PaymentAttemptConflictReason.PricingOutOfRange => Conflict("Payment pricing out of range", "Current pricing exceeds the supported amount range."),
+            _ => Conflict("Payment offer not bookable", "The current offer cannot be held.")
+        },
+        PaymentAttemptCreationStatus.IdempotencyConflict => Conflict("Payment idempotency conflict", "The Idempotency-Key was already used for a different payment request."),
+        PaymentAttemptCreationStatus.AmountUnsupported => Conflict("Payment amount unsupported", "The current price cannot be charged online."),
+        PaymentAttemptCreationStatus.AttemptExpired => Conflict("Payment attempt expired", "The payment attempt has expired."),
+        PaymentAttemptCreationStatus.PropertyNotAllowed => Problem(
+            statusCode: StatusCodes.Status409Conflict, title: "Online payment unavailable", detail: result.Error),
+        PaymentAttemptCreationStatus.NotAccepting => Problem(
+            statusCode: StatusCodes.Status503ServiceUnavailable, title: "Booking closed", detail: result.Error),
+        PaymentAttemptCreationStatus.ProviderUnavailable => Problem(
+            statusCode: StatusCodes.Status503ServiceUnavailable, title: "Payment provider unavailable", detail: "No payment provider is available."),
+        PaymentAttemptCreationStatus.QuotaExceeded => Problem(
+            statusCode: StatusCodes.Status429TooManyRequests, title: "Payment quota exceeded", detail: "Too many payment attempts are holding rooms for this e-mail address."),
+        // A status this route has no answer for is a defect: it surfaces as the sanitized 500, never as an invented answer.
+        _ => throw new InvalidOperationException($"No answer is defined for {result.Status}.")
+    };
+
+    private ObjectResult Conflict(string title, string detail) => Problem(statusCode: StatusCodes.Status409Conflict, title: title, detail: detail);
 
     [HttpGet("{attemptId}")]
     [AllowAnonymous]
@@ -110,7 +160,7 @@ public sealed class PaymentAttemptsController(
         }
 
         var result = await read.GetAsync(id, token, cancellationToken);
-        return result.Status == PaymentAttemptReadStatus.Found ? Ok(ToDto(result.Attempt!)) : NotFoundProblem();
+        return result.Status == PaymentAttemptReadStatus.Found ? Ok(ToDto(result.Attempt!, result.CheckoutUrl)) : NotFoundProblem();
     }
 
     private bool InvalidSession() => Request.Cookies.ContainsKey(".TheBha.Customer") && !currentCustomer.IsAuthenticated;
@@ -140,6 +190,6 @@ public sealed class PaymentAttemptsController(
 
     private static string Money(long amount) => amount.ToString(CultureInfo.InvariantCulture);
 
-    private static PaymentAttemptDto ToDto(PaymentAttemptView view) =>
-        new(view.AttemptId, view.Status.ToString(), view.CurrencyCode, Money(view.TotalAmount), Money(view.PayableAmount), view.ExpiresAtUtc, null);
+    private static PaymentAttemptDto ToDto(PaymentAttemptView view, string? checkoutUrl) =>
+        new(view.AttemptId, view.Status.ToString(), view.CurrencyCode, Money(view.TotalAmount), Money(view.PayableAmount), view.ExpiresAtUtc, checkoutUrl);
 }

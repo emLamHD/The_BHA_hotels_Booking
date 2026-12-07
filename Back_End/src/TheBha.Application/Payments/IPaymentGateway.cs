@@ -24,6 +24,34 @@ public interface IPaymentGateway
     Task<GatewayReferenceStatus> QueryByReferenceAsync(string providerReference, CancellationToken cancellationToken);
 }
 
+/// <summary>
+/// BHA-CHECKOUT-001-PR15C2: what a provider adapter must add before the attempt route can hand out a payment link. Nothing registers one at runtime (no adapter exists, and the provider is still an open Owner decision); only a test host registers a fake.
+/// The adapter commits that <see cref="IPaymentGateway.CreateSessionAsync"/> is idempotent for one <see cref="CreatePaymentSession.ProviderReference"/> and the same parameters, also when two requests arrive at once or an answer was lost:
+/// it returns the one session it already made and never opens or collects a second. A failure it cannot call final (timeout, temporary error, unknown outcome) is <see cref="PaymentGatewayUnavailableException"/>.
+/// </summary>
+public interface IPaymentCheckoutGateway : IPaymentGateway
+{
+    /// <summary>The one HTTPS origin (scheme, host, effective port; no user information, path, query or fragment) every checkout link of this provider lives on. Fixed by the adapter, never taken from a request.</summary>
+    string CheckoutOrigin { get; }
+
+    /// <summary>The checkout link of one session. Pure: no I/O, no clock, the same answer for the same reference.</summary>
+    string BuildCheckoutUrl(string providerSessionRef);
+}
+
+/// <summary>The gateway could not (yet) say whether a session exists: a timeout, a temporary error or an outcome the adapter cannot judge. The attempt and its hold stay as they are and the caller may ask again with the same key.</summary>
+public sealed class PaymentGatewayUnavailableException : Exception
+{
+    public PaymentGatewayUnavailableException()
+        : base("The payment gateway could not open a session.")
+    {
+    }
+
+    public PaymentGatewayUnavailableException(Exception inner)
+        : base("The payment gateway could not open a session.", inner)
+    {
+    }
+}
+
 /// <summary>What is needed to open a session. The amount is whole đồng that the server decided; no card or guest-chosen number reaches here.</summary>
 public sealed record CreatePaymentSession(Guid AttemptId, string ProviderReference, long AmountVnd, DateTimeOffset ExpiresAtUtc);
 

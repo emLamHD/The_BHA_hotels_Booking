@@ -304,6 +304,7 @@ public static class BookingAdvisoryLockKeys
     private const string InventoryNamespace = "thebha:booking:inventory:v1:";
     private const string PaymentIdempotencyNamespace = "thebha:payment:attempt-idempotency:v1:";
     private const string PaymentEmailQuotaNamespace = "thebha:payment:attempt-email-quota:v1:";
+    private const string PaymentAttemptNamespace = "thebha:payment:attempt:v1:";
     private const string HoldTransitionNamespace = "thebha:booking:hold-transition:v1:";
     private const string ReservationTransitionNamespace = "thebha:booking:reservation-transition:v1:";
     private const string ReservationFolioNamespace = "thebha:booking:reservation-folio:v1:";
@@ -335,6 +336,13 @@ public static class BookingAdvisoryLockKeys
     /// </summary>
     public static long ForPaymentEmailQuota(Guid propertyId, string emailKey) =>
         HashToInt64(PaymentEmailQuotaNamespace + propertyId.ToString("D") + ":" + emailKey);
+
+    /// <summary>
+    /// BHA-CHECKOUT-001-PR15C2: class 1 for everything that changes one payment attempt after it exists (S2 §4.5): Tx C1 keeps the gateway session reference under it, and the later paths (settlement, cancel, refund, link) must take this very key for the same attempt.
+    /// Its own namespace, so it never equals a Hold, Direct, idempotency or quota key; <paramref name="attemptId"/> is the GUID in its lower-case "D" form.
+    /// </summary>
+    public static long ForPaymentAttempt(Guid attemptId) =>
+        HashToInt64(PaymentAttemptNamespace + attemptId.ToString("D"));
 
     public static long ForHoldTransition(Guid holdId) =>
         HashToInt64(HoldTransitionNamespace + holdId.ToString("D"));

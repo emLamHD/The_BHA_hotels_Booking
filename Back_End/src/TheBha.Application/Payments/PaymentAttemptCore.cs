@@ -87,7 +87,24 @@ public enum PaymentAttemptCreationStatus
 
     /// <summary>No provider is configured for new attempts (PR15C: 503, before any stock is held).</summary>
     ProviderUnavailable,
-    QuotaExceeded
+    QuotaExceeded,
+
+    /// <summary>The attempt exists but no usable payment session could be made or shown now (gateway timeout or temporary error, a reference or link the server refuses, a stored session that conflicts). Nothing is lost: ask again with the same key.</summary>
+    SessionUnavailable,
+
+    /// <summary>The attempt reached its own expiry (or is Expired) without a usable session: nothing is opened and nothing is extended.</summary>
+    AttemptExpired
+}
+
+/// <summary>Why <see cref="PaymentAttemptCreationStatus.Conflict"/> was answered, as a value: the stores say it, so nothing downstream reads it back out of a message.</summary>
+public enum PaymentAttemptConflictReason
+{
+    RoomsUnavailable,
+    PricingUnavailable,
+    PricingOutOfRange,
+
+    /// <summary>The offer exists but a hold or attempt cannot be made from it.</summary>
+    OfferNotBookable
 }
 
 public sealed record PaymentAttemptCreationResult(
@@ -95,9 +112,13 @@ public sealed record PaymentAttemptCreationResult(
     PaymentAttemptView? Attempt,
     string? Error,
     PriceQuoteDto? Quote = null,
-    PaymentQuote? Amounts = null)
+    PaymentQuote? Amounts = null,
+    PaymentAttemptConflictReason? ConflictReason = null,
+    string? CheckoutUrl = null)
 {
     public static PaymentAttemptCreationResult Of(PaymentAttemptCreationStatus status, string error) => new(status, null, error);
+
+    public static PaymentAttemptCreationResult Conflict(PaymentAttemptConflictReason reason, string error) => new(PaymentAttemptCreationStatus.Conflict, null, error, ConflictReason: reason);
 
     public static PaymentAttemptCreationResult Created(PaymentAttemptView attempt) => new(PaymentAttemptCreationStatus.Created, attempt, null);
 
@@ -113,7 +134,8 @@ public enum PaymentAttemptReadStatus
     NotFound
 }
 
-public sealed record PaymentAttemptReadResult(PaymentAttemptReadStatus Status, PaymentAttemptView? Attempt)
+/// <summary>The attempt for its owner and, only while a session can still be paid, the checkout link (rebuilt, never stored; null otherwise).</summary>
+public sealed record PaymentAttemptReadResult(PaymentAttemptReadStatus Status, PaymentAttemptView? Attempt, string? CheckoutUrl = null)
 {
     public static PaymentAttemptReadResult NotFound { get; } = new(PaymentAttemptReadStatus.NotFound, null);
 }
@@ -128,9 +150,28 @@ public sealed record PreparedPaymentAttempt(
     string RequestFingerprint,
     string EmailKey);
 
+public enum PaymentSessionRecordStatus
+{
+    /// <summary>The reference is the stored one now (kept as it was, or stored for the first time).</summary>
+    Recorded,
+
+    /// <summary>Another reference was stored first and is kept; the one offered was not stored.</summary>
+    ReferenceConflict,
+    NotFound
+}
+
+/// <summary>Tx C1's answer: what the row says after the step, whatever the step changed. The caller decides from it what the guest may be told.</summary>
+public sealed record PaymentSessionRecordResult(PaymentSessionRecordStatus Status, PaymentAttemptView? Attempt);
+
 public interface IPaymentAttemptStore
 {
     Task<PaymentAttemptCreationResult> CreateAsync(PreparedPaymentAttempt request, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Tx C1: one short READ COMMITTED transaction under the attempt's own lock that keeps the gateway's session reference (once; the same one again changes nothing) and, only while the attempt is still Initiated and unexpired, moves it to AwaitingPayment.
+    /// An Initiated attempt found at or after its expiry becomes Expired (the hold is not touched) and still keeps the reference; an attempt that has moved on (Confirmed, NeedsReview, …) keeps its status.
+    /// </summary>
+    Task<PaymentSessionRecordResult> RecordSessionAsync(Guid attemptId, string providerSessionRef, CancellationToken cancellationToken);
 
     Task<PaymentAttemptReadResult> ReadAsync(Guid attemptId, Guid? customerAccountId, string? guestAccessTokenHash, CancellationToken cancellationToken);
 }

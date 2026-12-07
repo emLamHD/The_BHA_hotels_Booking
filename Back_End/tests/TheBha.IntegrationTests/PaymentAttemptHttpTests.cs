@@ -10,11 +10,11 @@ using Microsoft.Extensions.Logging;
 namespace TheBha.IntegrationTests;
 
 /// <summary>
-/// BHA-CHECKOUT-001-PR15C1: the two HTTP routes of a payment attempt through the real host, on PostgreSQL. POST validates and applies the gates and never creates anything (no session step exists yet); GET reads an attempt that the B2
-/// core created as a fixture. Covers the wire contract, owners and credentials, the gates, CSRF, CORS, no-store, the rate limit, the problem codes and that no secret reaches a log. Synthetic data only.
+/// BHA-CHECKOUT-001-PR15C1: the two HTTP routes of a payment attempt through the real host, on PostgreSQL. This part is the wire contract of C1 (gates, credentials, CORS, no-store, rate limit, problem codes, logs); the session part of C2
+/// (create, replay, recovery) is in <c>PaymentAttemptSessionHttpTests.cs</c>. GET reads an attempt that the B2 core created as a fixture. Covers the wire contract, owners and credentials, the gates, CSRF, CORS, no-store, the rate limit, the problem codes and that no secret reaches a log. Synthetic data only.
 /// </summary>
 [Collection(PostgreSqlCollection.Name)]
-public sealed class PaymentAttemptHttpTests(PostgreSqlWebApplicationFactory factory) : PaymentAttemptCoreSupport(factory)
+public sealed partial class PaymentAttemptHttpTests(PostgreSqlWebApplicationFactory factory) : PaymentAttemptCoreSupport(factory)
 {
     private const string Route = "/api/v1/payment-attempts";
     private const string CustomerOrigin = "https://customer.example";
@@ -59,7 +59,7 @@ public sealed class PaymentAttemptHttpTests(PostgreSqlWebApplicationFactory fact
     }
 
     private static async Task<HttpResponseMessage> PostAsync(
-        HttpClient client, object? body, string? key, string? token, bool csrf = true, Action<HttpRequestMessage>? tweak = null, string? rawJson = null)
+        HttpClient client, object? body, string? key, string? token, bool csrf = true, Action<HttpRequestMessage>? tweak = null, string? rawJson = null, CancellationToken cancellationToken = default)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, Route)
         {
@@ -77,12 +77,12 @@ public sealed class PaymentAttemptHttpTests(PostgreSqlWebApplicationFactory fact
 
         if (csrf)
         {
-            var pair = (await client.GetFromJsonAsync<Csrf>("/api/v1/auth/csrf"))!;
+            var pair = (await client.GetFromJsonAsync<Csrf>("/api/v1/auth/csrf", cancellationToken))!;
             request.Headers.Add(pair.HeaderName, pair.Token);
         }
 
         tweak?.Invoke(request);
-        return await client.SendAsync(request);
+        return await client.SendAsync(request, cancellationToken);
     }
 
     private static async Task<HttpResponseMessage> GetAsync(HttpClient client, string id, string? token)
@@ -340,12 +340,12 @@ public sealed class PaymentAttemptHttpTests(PostgreSqlWebApplicationFactory fact
     }
 
     [Fact]
-    public async Task The_gates_decide_in_order_default_to_off_and_a_request_that_passes_them_is_refused_with_nothing_held_and_no_replay()
+    public async Task The_gates_decide_in_order_default_to_off_and_without_a_capability_a_request_that_passes_them_is_refused_with_nothing_held()
     {
         await SeedAsync();
         var token = NewToken();
         var key = NewKey();
-        await FixtureAsync(token, key); // an attempt already exists for this exact key, owner and body: POST must not replay it
+        await FixtureAsync(token, key); // an Initiated attempt (no session yet) exists for this exact key, owner and body: with no capability it cannot be continued either
         var written = await WrittenAsync();
 
         // Runtime default: no allowlist.
@@ -370,7 +370,8 @@ public sealed class PaymentAttemptHttpTests(PostgreSqlWebApplicationFactory fact
             await AssertRefusedAsync(await PostAsync(client, Body(), NewKey(), NewToken()), HttpStatusCode.ServiceUnavailable, "booking.closed", written);
         }
 
-        // Allowed Property, valid request: still refused (no payment session can be created), including the exact tuple of the existing attempt.
+        // Allowed Property, valid request, but no capability (the runtime default): 503 provider-unavailable with nothing held. The exact tuple of the existing Initiated attempt gets the same answer because continuing it needs the capability too
+        // (a replay of an attempt that already has a session, with the gates closed, is a 200: see PaymentAttemptSessionHttpTests).
         using (var host = PayHost(settings: Allowed))
         {
             using var client = host.CreateClient();
@@ -579,15 +580,20 @@ public sealed class PaymentAttemptHttpTests(PostgreSqlWebApplicationFactory fact
         string[] Headers(JsonElement operation) => operation.GetProperty("parameters").EnumerateArray().Where(p => p.GetProperty("in").GetString() == "header").Select(p => p.GetProperty("name").GetString()!).Order().ToArray();
         Assert.Equal(["Idempotency-Key", "X-CSRF-TOKEN", "X-Payment-Attempt-Token"], Headers(post));
         Assert.Equal(["X-Payment-Attempt-Token"], Headers(get));
-        Assert.Equal(["400", "401", "409", "429", "503"], post.GetProperty("responses").EnumerateObject().Select(response => response.Name).Order().ToArray());
+        Assert.Equal(["200", "201", "400", "401", "404", "409", "429", "503"], post.GetProperty("responses").EnumerateObject().Select(response => response.Name).Order().ToArray());
         Assert.Equal(["200", "400", "401", "404"], get.GetProperty("responses").EnumerateObject().Select(response => response.Name).Order().ToArray());
         Assert.Contains("payment.rate-limited", post.GetProperty("responses").GetProperty("429").GetProperty("description").GetString());
+        var created = post.GetProperty("responses").GetProperty("201");
+        Assert.Equal("string", created.GetProperty("headers").GetProperty("Location").GetProperty("schema").GetProperty("type").GetString());
+        Assert.Contains("PaymentAttemptDto", created.GetProperty("content").GetProperty("application/json").GetProperty("schema").GetProperty("$ref").GetString());
+        Assert.Contains("PaymentAttemptDto", post.GetProperty("responses").GetProperty("200").GetProperty("content").GetProperty("application/json").GetProperty("schema").GetProperty("$ref").GetString());
 
         var schemas = swagger.GetProperty("components").GetProperty("schemas");
         var request = schemas.GetProperty("CreatePaymentAttemptApiRequest").GetProperty("properties");
         Assert.Equal(["string", "string", "string"], new[] { "option", "expectedTotalAmount", "expectedPayableAmount" }.Select(name => request.GetProperty(name).GetProperty("type").GetString()!).ToArray());
         var dto = schemas.GetProperty("PaymentAttemptDto").GetProperty("properties");
         Assert.Equal(PublicFields, dto.EnumerateObject().Select(property => property.Name).Order().ToArray());
+        Assert.True(dto.GetProperty("checkoutUrl").GetProperty("nullable").GetBoolean()); // null whenever no session can be paid
         Assert.Equal(["string", "string"], new[] { "totalAmount", "payableAmount" }.Select(name => dto.GetProperty(name).GetProperty("type").GetString()!).ToArray());
         Assert.Equal("uuid", get.GetProperty("parameters").EnumerateArray().Single(p => p.GetProperty("in").GetString() == "path").GetProperty("schema").GetProperty("format").GetString());
     }

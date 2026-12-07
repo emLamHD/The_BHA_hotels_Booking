@@ -26,6 +26,14 @@ internal enum BookingOfferFailure
     Conflict
 }
 
+/// <summary>Why a <see cref="BookingOfferFailure.Conflict"/> was answered, as a value (BHA-CHECKOUT-001-PR15C2): the payment-attempt route maps it to a code without reading the message. Hold and Direct ignore it and keep their message-based codes.</summary>
+internal enum BookingOfferConflict
+{
+    PricingUnavailable,
+    RoomsUnavailable,
+    PricingOutOfRange
+}
+
 /// <summary>What the guest would pay now: the priced stay, the rate plan's currency, and the per-night snapshot the commitment stores.</summary>
 internal sealed record BookingOffer(PricedStay Priced, string CurrencyCode, NightlyCommitmentSnapshot[] NightPlan, string TimeZoneId)
 {
@@ -38,9 +46,9 @@ internal sealed record BookingOffer(PricedStay Priced, string CurrencyCode, Nigh
         Priced.ToDto());
 }
 
-internal sealed record BookingOfferResult(BookingOfferFailure? Failure, string? Error, BookingOffer? Offer)
+internal sealed record BookingOfferResult(BookingOfferFailure? Failure, string? Error, BookingOffer? Offer, BookingOfferConflict? Conflict = null)
 {
-    public static BookingOfferResult Fail(BookingOfferFailure failure, string error) => new(failure, error, null);
+    public static BookingOfferResult Fail(BookingOfferFailure failure, string error, BookingOfferConflict? conflict = null) => new(failure, error, null, conflict);
 
     public static BookingOfferResult Of(BookingOffer offer) => new(null, null, offer);
 }
@@ -162,7 +170,8 @@ internal static class BookingOfferEvaluator
         {
             return BookingOfferResult.Fail(
                 BookingOfferFailure.Conflict,
-                "Current pricing is unavailable for one or more stay dates.");
+                "Current pricing is unavailable for one or more stay dates.",
+                BookingOfferConflict.PricingUnavailable);
         }
 
         var activeRooms = await dbContext.PhysicalRooms
@@ -218,7 +227,8 @@ internal static class BookingOfferEvaluator
             {
                 return BookingOfferResult.Fail(
                     BookingOfferFailure.Conflict,
-                    "The selected rooms are no longer available for the complete stay.");
+                    "The selected rooms are no longer available for the complete stay.",
+                    BookingOfferConflict.RoomsUnavailable);
             }
         }
 
@@ -248,7 +258,8 @@ internal static class BookingOfferEvaluator
         {
             return BookingOfferResult.Fail(
                 BookingOfferFailure.Conflict,
-                "Current pricing exceeds the supported amount range.");
+                "Current pricing exceeds the supported amount range.",
+                BookingOfferConflict.PricingOutOfRange);
         }
     }
 
