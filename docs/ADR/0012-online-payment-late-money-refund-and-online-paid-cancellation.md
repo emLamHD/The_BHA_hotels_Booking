@@ -1,6 +1,6 @@
 # ADR 0012: Late online money, refunds, and cancellation of online-paid reservations (S2 D5, D8, D12)
 
-- Status: **Accepted by delegation.** OC decided D5, D8 and D12 on 2026-12-07 under the Owner's delegation (OC directive to the Owner, recorded by work item `BHA-CHECKOUT-001-PR15C2-DOCS-CLOSEOUT`). The Owner keeps the right to reopen any of them. **Nothing below is implemented**: the runtime has no webhook, no Tx D, no refund path and no change to self-cancel. Online payment stays **OFF** (no Property allowlisted, no provider registered at runtime).
+- Status: **Accepted by delegation.** OC decided D5, D8 and D12 on 2026-12-07 under the Owner's delegation (OC directive to the Owner, recorded by work item `BHA-CHECKOUT-001-PR15C2-DOCS-CLOSEOUT`). The Owner keeps the right to reopen any of them. **Nothing below is implemented**: the runtime has no webhook, no Tx D, no refund path and no change to self-cancel. The Owner keeps the pilot OFF. In the source of #207, `Booking:OnlinePayment:PropertyIds` defaults to empty and the application registers no checkout provider. The effective configuration of any deployed environment has not been verified.
 - Date: 2026-12-07
 - Related: `docs/design/BHA-CHECKOUT-001-S2-online-payment-design.md` (§2, §4.4–§4.9, §5), ADR 0005 (commercial commitment vs physical allocation), ADR 0007 (Staff identity and Property memberships), `docs/governance/RULES.md` §2.1. This ADR adds **no permission, role, column or table**; a Manager permission for refunds is PR18 work and will amend ADR 0007 then.
 
