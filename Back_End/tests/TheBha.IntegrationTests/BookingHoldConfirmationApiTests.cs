@@ -751,10 +751,12 @@ public sealed class BookingHoldConfirmationApiTests(PostgreSqlWebApplicationFact
             var operation = client.SendAsync(request, cancellation.Token);
 
             // Cancel only once the request's backend is parked behind the
-            // blocker's inventory lock. PostgreSQL ignores a cancel that reaches
-            // a backend before the statement does; Npgsql then gives up only on
-            // the client side after its 2 s cancellation timeout, and that
-            // backend keeps its transition lock until the blocker lets go.
+            // blocker's inventory lock. A cancel that reaches a backend before
+            // the statement does can be ignored by PostgreSQL; Npgsql may then
+            // give up only on the client side after its 2 s cancellation
+            // timeout, leaving that backend holding its transition lock until
+            // the blocker lets go. This was shown with an artificially delayed
+            // data path; it is not established as the cause of any CI failure.
             var requestPid = await WaitUntilBackendIsBlockedByAsync(
                 blockerConnection.ProcessID,
                 TimeSpan.FromSeconds(10));
