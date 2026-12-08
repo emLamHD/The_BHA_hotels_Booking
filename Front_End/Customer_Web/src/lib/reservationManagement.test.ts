@@ -20,7 +20,7 @@ import {
 
 const ID = "7b1f6c52-0a43-4d2e-9c1f-3d8a5e6b7c90";
 const ID_B = "11111111-2222-4333-8444-555555555555";
-const SECRET = "Zq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwabc";
+const SECRET = "TestOnlyTestOnlyTestOnlyTestOnlyTestOnlyabc";
 const GUEST: ManageContext = { reservationId: ID, identityKey: "guest" };
 const LOADING_CTX: ManageContext = { reservationId: ID, identityKey: null };
 const RES: ManagedReservation = {
@@ -72,7 +72,7 @@ describe("the fragment and the address", () => {
     expect(parseManageFragment("")).toEqual({ kind: "none" });
     expect(parseManageFragment("#")).toEqual({ kind: "none" });
     expect(parseManageFragment(`#${SECRET}`)).toEqual({ kind: "token", token: SECRET });
-    for (const bad of [`#${SECRET}x`, `#${SECRET.slice(1)}`, `#t=${SECRET}`, "#abc", `#${SECRET.replace("Z", "+")}`, `#${SECRET}&x=1`]) {
+    for (const bad of [`#${SECRET}x`, `#${SECRET.slice(1)}`, `#t=${SECRET}`, "#abc", `#${SECRET.replace("T", "+")}`, `#${SECRET}&x=1`]) {
       expect(parseManageFragment(bad)).toEqual({ kind: "malformed" });
     }
   });
@@ -924,7 +924,7 @@ describe("PR09-C4 P2-1: an unsettled arrival update keeps its hold through a ses
 });
 
 describe("PR09-C4 P2-2: a link opened in the same tab", () => {
-  const SECRET_2 = "Yq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwxyz";
+  const SECRET_2 = "TestOnl2TestOnlyTestOnlyTestOnlyTestOnlyxyz";
   it("after a 429 the visitor opens the link again: exactly one more exchange for that open, then the booking is read", async () => {
     const r = rig();
     r.exchange.mockRejectedValueOnce(problem(429, "booking.rate-limited"));
@@ -1413,7 +1413,7 @@ describe("PR09-C6 P3: one recovery read after the same signed-in account is veri
 
 describe("PR09-C7: a link the visitor opens on purpose is not held back by the session-recovery limit", () => {
   const OWNER: ManageContext = { reservationId: ID, identityKey: "customer:aaaa" };
-  const SECRET_2 = "Yq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwxyz";
+  const SECRET_2 = "TestOnl2TestOnlyTestOnlyTestOnlyTestOnlyxyz";
   const invalid = () => problem(401, "auth.session-invalid");
   const notFound = () => problem(404, "reservation.not-found"); // what the API answers a signed-in account that neither owns the booking nor holds a management session
   const refused = (r: ReturnType<typeof rig>) => vi.waitFor(() => expect(r.state).toMatchObject({ phase: "failed", failure: "session-invalid" }));
@@ -1925,7 +1925,7 @@ describe("PR09-C10 P2: a tab whose identity is stale gets one session re-check f
 
   it("a new explicit open replaces the one that waits: only the new link is exchanged, once", async () => {
     const r = rig();
-    const SECRET_2 = "Yq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwxyz";
+    const SECRET_2 = "TestOnl2TestOnlyTestOnlyTestOnlyTestOnlyxyz";
     r.read.mockRejectedValueOnce(notFound());
     const verifying = deferred<string | null>();
     r.verifySession.mockReturnValue(verifying.promise);
@@ -2095,7 +2095,7 @@ describe("PR09-C11 P2-2: the guidance of an open that stopped is kept across the
 
   it("a newer explicit open replaces it", async () => {
     const r = await failedVerification();
-    r.controller.openLink({ kind: "token", token: "Yq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwxyz" }); // the identity is not verified yet: the open waits for it
+    r.controller.openLink({ kind: "token", token: "TestOnl2TestOnlyTestOnlyTestOnlyTestOnlyxyz" }); // the identity is not verified yet: the open waits for it
     expect(r.state.openFailure).toBeNull();
     expect(r.exchange).not.toHaveBeenCalled();
   });
@@ -2339,7 +2339,7 @@ describe("PR09-C12 P2-2: a token waiting for its session re-check is not availab
     await tick();
     expect(r.exchange).not.toHaveBeenCalled();
     const { r: r2, verifying: v2 } = await pendingRecheck();
-    const NEWER = "Yq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwxyz";
+    const NEWER = "TestOnl2TestOnlyTestOnlyTestOnlyTestOnlyxyz";
     r2.read.mockRejectedValueOnce(notFound());
     r2.controller.openLink({ kind: "token", token: NEWER }); // a newer explicit open of the verified guest
     await vi.waitFor(() => expect(r2.read.mock.calls.length).toBeGreaterThanOrEqual(2));
