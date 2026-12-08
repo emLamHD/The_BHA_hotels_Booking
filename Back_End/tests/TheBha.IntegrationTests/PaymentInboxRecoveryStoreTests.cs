@@ -21,11 +21,17 @@ public sealed class PaymentInboxRecoveryStoreTests(PostgreSqlWebApplicationFacto
     {
         await using var connection = new NpgsqlConnection(Factory.ConnectionString);
         await connection.OpenAsync();
+        await InsertAsync(connection, null, n, eventId, reference, at, provider, status, signatureValid);
+    }
+
+    private static async Task InsertAsync(
+        NpgsqlConnection connection, NpgsqlTransaction? transaction, int n, string eventId, string? reference, DateTimeOffset at, string provider = "fake-test", string status = "Received", bool signatureValid = true)
+    {
         await using var command = new NpgsqlCommand(
             """
             INSERT INTO "PaymentProviderEvents" ("Id", "Provider", "ProviderEventId", "ReceivedAtUtc", "SignatureValid", "PayloadHash", "ProcessingStatus", "ProviderReference")
             VALUES (@id, @provider, @event, @at, @valid, repeat('a', 64), @status, @reference)
-            """, connection);
+            """, connection, transaction);
         command.Parameters.AddWithValue("id", Guid.Parse($"00000000-0000-0000-0000-{n:D12}"));
         command.Parameters.AddWithValue("provider", provider);
         command.Parameters.AddWithValue("event", eventId);
@@ -42,29 +48,30 @@ public sealed class PaymentInboxRecoveryStoreTests(PostgreSqlWebApplicationFacto
             SELECT coalesce(string_agg(to_jsonb(e)::text, '|' ORDER BY "Id"), '') AS "Value" FROM "PaymentProviderEvents" e
             """);
 
-    private async Task<PaymentInboxRecoveryBatch> RecoverAsync(FakeReferenceLookupGateway gateway, PaymentInboxCursor? after = null, int size = 50, CancellationToken cancellationToken = default)
+    private async Task<PaymentInboxRecoveryBatch> RecoverAsync(FakeReferenceLookupGateway gateway, PaymentInboxCursor? sweep = null, int size = 50, CancellationToken cancellationToken = default)
     {
         await using var context = NewContext();
-        return await new PaymentInboxRecovery(new PaymentProviderEventStore(context), [gateway]).RecoverAsync(after, size, cancellationToken);
+        return await new PaymentInboxRecovery(new PaymentProviderEventStore(context), [gateway]).RecoverAsync(sweep, size, cancellationToken);
     }
 
-    private async Task<List<PaymentInboxLookup>> DrainAsync(FakeReferenceLookupGateway gateway, int size)
+    /// <summary>One whole sweep: starts without a cursor and continues with each batch's cursor until the batch says the sweep is finished.</summary>
+    private async Task<List<PaymentInboxLookup>> SweepAsync(FakeReferenceLookupGateway gateway, int size)
     {
         var all = new List<PaymentInboxLookup>();
         PaymentInboxCursor? cursor = null;
         for (var guard = 0; guard < 50; guard++)
         {
             var batch = await RecoverAsync(gateway, cursor, size);
-            if (batch.Next is null)
+            all.AddRange(batch.Lookups);
+            if (batch.Finished)
             {
                 return all;
             }
 
-            all.AddRange(batch.Lookups);
             cursor = batch.Next;
         }
 
-        throw new InvalidOperationException("The cursor never reached the end.");
+        throw new InvalidOperationException("The sweep never finished.");
     }
 
     [Fact]
@@ -145,7 +152,7 @@ public sealed class PaymentInboxRecoveryStoreTests(PostgreSqlWebApplicationFacto
             BeforeAnswer = (reference, _) => reference == "ref_4" ? throw new PaymentGatewayUnavailableException() : Task.CompletedTask
         };
 
-        var seen = await DrainAsync(gateway, size: 2);
+        var seen = await SweepAsync(gateway, size: 2);
 
         Assert.Equal(["e1", "e2", "e3", "e4", "e5"], seen.Select(item => item.Entry.ProviderEventId));
         Assert.Equal(
@@ -200,5 +207,91 @@ public sealed class PaymentInboxRecoveryStoreTests(PostgreSqlWebApplicationFacto
         Assert.Equal(stored, await InboxAsync());
         var again = await RecoverAsync(new FakeReferenceLookupGateway(Factory.ConnectionString, new Dictionary<string, GatewayReferenceStatus>()));
         Assert.Equal(2, again.Lookups.Count(item => item.Outcome == PaymentInboxLookupOutcome.Looked));
+    }
+
+    private FakeReferenceLookupGateway LookupOf() => new(Factory.ConnectionString, new Dictionary<string, GatewayReferenceStatus>());
+
+    private async Task<(NpgsqlConnection Connection, NpgsqlTransaction Transaction)> HoldInsertAsync(int n, string eventId, string reference, DateTimeOffset at)
+    {
+        var connection = new NpgsqlConnection(Factory.ConnectionString);
+        await connection.OpenAsync();
+        var transaction = await connection.BeginTransactionAsync();
+        await InsertAsync(connection, transaction, n, eventId, reference, at);
+        return (connection, transaction);
+    }
+
+    private static string[] Events(PaymentInboxRecoveryBatch batch) => batch.Lookups.Select(item => item.Entry.ProviderEventId).ToArray();
+
+    /// <summary>
+    /// Row A is written by a second connection and stays UNCOMMITTED while the first page is read, so the page ends on B, a key after A's. A is then committed and sits BEHIND the cursor. The running sweep does not read it (its range was fixed at its
+    /// start); the next sweep, started with no cursor, looks it up, with no notification sent again, and every row is still Received after all the lookups. Each step awaits the one before it: no sleeps.
+    /// </summary>
+    private async Task AssertTheNextSweepReadsARowThatCommittedBehindTheCursorAsync(DateTimeOffset aAt, DateTimeOffset bAt, DateTimeOffset cAt)
+    {
+        await Factory.ResetDatabaseAsync();
+        await InsertAsync(2, "e_b", "ref_b", bAt);
+        await InsertAsync(3, "e_c", "ref_c", cAt);
+        var gateway = LookupOf();
+        PaymentInboxRecoveryBatch firstPage;
+        var (connection, transaction) = await HoldInsertAsync(1, "e_a", "ref_a", aAt);
+        await using (connection)
+        {
+            await using (transaction)
+            {
+                Assert.Equal(2L, await ScalarAsync<long>("""SELECT count(*) AS "Value" FROM "PaymentProviderEvents" """)); // A is really not visible to another connection yet
+                firstPage = await RecoverAsync(gateway, size: 1);
+                await transaction.CommitAsync(); // A now exists behind the cursor
+            }
+        }
+
+        Assert.Equal(["e_b"], Events(firstPage));
+        Assert.False(firstPage.Finished);
+        var stored = await InboxAsync();
+
+        var secondPage = await RecoverAsync(gateway, firstPage.Next, size: 1); // the same sweep goes on
+        Assert.Equal(["e_c"], Events(secondPage));
+        Assert.True(secondPage.Finished);
+        Assert.Null(secondPage.Next); // no cursor left to hold on to
+        Assert.Equal(["ref_b", "ref_c"], gateway.Calls); // the running sweep never saw A
+
+        var nextSweep = await SweepAsync(gateway, size: 1);
+
+        Assert.Equal(["e_a", "e_b", "e_c"], nextSweep.Select(item => item.Entry.ProviderEventId));
+        Assert.Equal(["ref_b", "ref_c", "ref_a", "ref_b", "ref_c"], gateway.Calls); // A looked up now; B and C, still Received, looked up again
+        Assert.Equal(stored, await InboxAsync()); // every row byte for byte: no sweep changed any row
+        Assert.Equal(3L, await ScalarAsync<long>("""SELECT count(*) AS "Value" FROM "PaymentProviderEvents" WHERE "ProcessingStatus" = 'Received' """));
+    }
+
+    [Fact]
+    public async Task A_row_that_commits_behind_the_cursor_with_an_earlier_timestamp_is_looked_up_by_the_next_sweep_and_not_lost() =>
+        await AssertTheNextSweepReadsARowThatCommittedBehindTheCursorAsync(FirstAt.AddSeconds(5), FirstAt.AddSeconds(10), FirstAt.AddSeconds(20));
+
+    [Fact]
+    public async Task A_row_that_commits_behind_the_cursor_with_the_same_timestamp_and_an_id_before_it_is_looked_up_by_the_next_sweep_and_not_lost() =>
+        await AssertTheNextSweepReadsARowThatCommittedBehindTheCursorAsync(FirstAt, FirstAt, FirstAt.AddSeconds(20)); // ids 1 < 2: A sorts before B, and PostgreSQL orders uuids by their bytes
+
+    [Fact]
+    public async Task Rows_that_arrive_after_a_sweep_started_do_not_stretch_it_and_the_next_sweep_reads_them_and_asks_again_about_the_rows_still_Received()
+    {
+        await Factory.ResetDatabaseAsync();
+        await InsertAsync(2, "e_b", "ref_b", FirstAt.AddSeconds(10));
+        await InsertAsync(3, "e_c", "ref_c", FirstAt.AddSeconds(20));
+        var gateway = LookupOf();
+
+        var firstPage = await RecoverAsync(gateway, size: 1);
+        await InsertAsync(4, "e_d", "ref_d", FirstAt.AddSeconds(30)); // a key beyond the bound this sweep fixed
+        var secondPage = await RecoverAsync(gateway, firstPage.Next, size: 2); // room for D: only the sweep's own bound keeps it out
+
+        Assert.Equal(["e_b"], Events(firstPage));
+        Assert.Equal(["e_c"], Events(secondPage));
+        Assert.True(secondPage.Finished); // finished at the bound: D is not in this sweep
+        Assert.Equal(["ref_b", "ref_c"], gateway.Calls);
+        var stored = await InboxAsync();
+
+        var nextSweep = await SweepAsync(gateway, size: 10);
+
+        Assert.Equal(["e_b", "e_c", "e_d"], nextSweep.Select(item => item.Entry.ProviderEventId));
+        Assert.Equal(["ref_b", "ref_c", "ref_b", "ref_c", "ref_d"], gateway.Calls);
+        Assert.Equal(stored, await InboxAsync());
     }
 }

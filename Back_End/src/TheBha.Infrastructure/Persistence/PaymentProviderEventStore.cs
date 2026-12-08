@@ -34,12 +34,16 @@ public sealed class PaymentProviderEventStore(TheBhaDbContext dbContext) : IPaym
         }
     }
 
-    public async Task<IReadOnlyList<PaymentInboxEntry>> ReadReceivedAsync(PaymentInboxCursor? after, int limit, CancellationToken cancellationToken)
+    public async Task<PaymentInboxKey?> ReadUpperBoundAsync(CancellationToken cancellationToken) =>
+        await Received().OrderByDescending(row => row.ReceivedAtUtc).ThenByDescending(row => row.Id)
+            .Select(row => new PaymentInboxKey(row.ReceivedAtUtc, row.Id)).FirstOrDefaultAsync(cancellationToken);
+
+    public async Task<IReadOnlyList<PaymentInboxEntry>> ReadReceivedAsync(PaymentInboxKey? after, PaymentInboxKey bound, int limit, CancellationToken cancellationToken)
     {
-        var query = dbContext.PaymentProviderEvents.AsNoTracking().Where(row => row.ProcessingStatus == PaymentEventProcessingStatus.Received && row.SignatureValid);
-        if (after is { } cursor)
+        var query = Received().Where(row => row.ReceivedAtUtc < bound.ReceivedAtUtc || (row.ReceivedAtUtc == bound.ReceivedAtUtc && row.Id.CompareTo(bound.Id) <= 0));
+        if (after is not null)
         {
-            query = query.Where(row => row.ReceivedAtUtc > cursor.ReceivedAtUtc || (row.ReceivedAtUtc == cursor.ReceivedAtUtc && row.Id.CompareTo(cursor.Id) > 0));
+            query = query.Where(row => row.ReceivedAtUtc > after.ReceivedAtUtc || (row.ReceivedAtUtc == after.ReceivedAtUtc && row.Id.CompareTo(after.Id) > 0));
         }
 
         // One finished read: the connection is back in the pool when this returns, so nothing is open while the caller then asks the provider.
@@ -47,4 +51,7 @@ public sealed class PaymentProviderEventStore(TheBhaDbContext dbContext) : IPaym
             .Select(row => new PaymentInboxEntry(row.Id, row.Provider, row.ProviderEventId, row.ProviderReference, row.ReceivedAtUtc))
             .ToListAsync(cancellationToken);
     }
+
+    private IQueryable<PaymentProviderEvent> Received() =>
+        dbContext.PaymentProviderEvents.AsNoTracking().Where(row => row.ProcessingStatus == PaymentEventProcessingStatus.Received && row.SignatureValid);
 }

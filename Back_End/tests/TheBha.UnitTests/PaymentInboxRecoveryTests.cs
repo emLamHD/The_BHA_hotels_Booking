@@ -12,14 +12,26 @@ public sealed class PaymentInboxRecoveryTests
 
     private static GatewayReferenceStatus Status(string reference) => new(reference, [], null);
 
+    private static PaymentInboxKey Key(PaymentInboxEntry entry) => new(entry.ReceivedAtUtc, entry.Id);
+
+    /// <summary>The bound the stub reports is the key of the last entry unless told otherwise; a read answers with the entries it was built with, whatever it is asked.</summary>
     private sealed class StubReader(List<string> log, params PaymentInboxEntry[] entries) : IPaymentInboxReader
     {
-        public (PaymentInboxCursor? After, int Limit)? Asked { get; private set; }
+        public PaymentInboxKey? Bound { get; set; } = entries.Length == 0 ? null : Key(entries[^1]);
+        public int BoundReads { get; private set; }
+        public (PaymentInboxKey? After, PaymentInboxKey Bound, int Limit)? Asked { get; private set; }
 
-        public Task<IReadOnlyList<PaymentInboxEntry>> ReadReceivedAsync(PaymentInboxCursor? after, int limit, CancellationToken cancellationToken)
+        public Task<PaymentInboxKey?> ReadUpperBoundAsync(CancellationToken cancellationToken)
+        {
+            log.Add("bound");
+            BoundReads++;
+            return Task.FromResult(Bound);
+        }
+
+        public Task<IReadOnlyList<PaymentInboxEntry>> ReadReceivedAsync(PaymentInboxKey? after, PaymentInboxKey bound, int limit, CancellationToken cancellationToken)
         {
             log.Add("read");
-            Asked = (after, limit);
+            Asked = (after, bound, limit);
             return Task.FromResult<IReadOnlyList<PaymentInboxEntry>>(entries);
         }
     }
@@ -51,13 +63,13 @@ public sealed class PaymentInboxRecoveryTests
 
         var batch = await new PaymentInboxRecovery(reader, [other, fake]).RecoverAsync(null, 10, CancellationToken.None);
 
-        Assert.Equal(["read", "lookup", "lookup"], log);
+        Assert.Equal(["bound", "read", "lookup", "lookup"], log);
         Assert.Equal(["MixedCase.Ref-1"], fake.Asked);
         Assert.Equal(["ref_2"], other.Asked);
         Assert.Equal([PaymentInboxLookupOutcome.Looked, PaymentInboxLookupOutcome.Looked], batch.Lookups.Select(lookup => lookup.Outcome));
         Assert.Equal(Status("MixedCase.Ref-1"), batch.Lookups[0].Status);
-        Assert.Equal(new PaymentInboxCursor(T0.AddSeconds(2), Entry(2).Id), batch.Next);
-        Assert.Equal((null, 10), reader.Asked);
+        Assert.True(batch.Finished); // fewer rows than the batch size: this sweep is read to its bound
+        Assert.Equal((null, Key(Entry(2)), 10), reader.Asked);
     }
 
     [Fact]
@@ -92,7 +104,7 @@ public sealed class PaymentInboxRecoveryTests
 
         Assert.Equal([outcome, PaymentInboxLookupOutcome.Looked], batch.Lookups.Select(lookup => lookup.Outcome));
         Assert.Null(batch.Lookups[0].Status);
-        Assert.Equal(new PaymentInboxCursor(T0.AddSeconds(2), Entry(2).Id), batch.Next);
+        Assert.True(batch.Finished);
     }
 
     [Fact]
@@ -133,23 +145,63 @@ public sealed class PaymentInboxRecoveryTests
     [InlineData(PaymentInboxRecovery.MaxBatchSize + 1)]
     public async Task A_batch_is_bounded(int size)
     {
-        var reader = new StubReader([]);
+        var reader = new StubReader([], Entry(1));
 
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => new PaymentInboxRecovery(reader, []).RecoverAsync(null, size, CancellationToken.None));
 
         Assert.Null(reader.Asked);
+        Assert.Equal(0, reader.BoundReads);
     }
 
     [Fact]
-    public async Task An_empty_read_means_the_queue_is_drained_and_the_cursor_is_handed_back_to_the_reader()
+    public async Task An_empty_inbox_finishes_the_sweep_at_once_without_reading_a_page_or_asking_a_gateway()
     {
-        var cursor = new PaymentInboxCursor(T0, Guid.NewGuid());
-        var reader = new StubReader([]);
+        var log = new List<string>();
+        var gateway = new StubGateway(log);
 
-        var batch = await new PaymentInboxRecovery(reader, []).RecoverAsync(cursor, PaymentInboxRecovery.MaxBatchSize, CancellationToken.None);
+        var batch = await new PaymentInboxRecovery(new StubReader(log), [gateway]).RecoverAsync(null, 10, CancellationToken.None);
 
+        Assert.True(batch.Finished);
         Assert.Empty(batch.Lookups);
-        Assert.Null(batch.Next);
-        Assert.Equal((cursor, PaymentInboxRecovery.MaxBatchSize), reader.Asked);
+        Assert.Equal(["bound"], log);
+    }
+
+    [Fact]
+    public async Task A_full_page_short_of_the_bound_gives_a_cursor_that_keeps_the_bound_and_a_later_batch_continues_the_same_sweep_without_a_new_bound()
+    {
+        var log = new List<string>();
+        var bound = Key(Entry(5));
+        var first = new StubReader(log, Entry(1), Entry(2)) { Bound = bound };
+        var recovery = new PaymentInboxRecovery(first, [new StubGateway(log)]);
+
+        var page = await recovery.RecoverAsync(null, 2, CancellationToken.None);
+
+        Assert.False(page.Finished);
+        Assert.Equal(new PaymentInboxCursor(bound, Key(Entry(2))), page.Next);
+
+        var second = new StubReader(log, Entry(3), Entry(4)) { Bound = Key(Entry(9)) }; // a larger key has arrived meanwhile: this sweep must not move to it
+        var next = await new PaymentInboxRecovery(second, [new StubGateway(log)]).RecoverAsync(page.Next, 2, CancellationToken.None);
+
+        Assert.Equal(0, second.BoundReads);
+        Assert.Equal((Key(Entry(2)), bound, 2), second.Asked);
+        Assert.Equal(new PaymentInboxCursor(bound, Key(Entry(4))), next.Next);
+    }
+
+    [Fact]
+    public async Task A_page_that_ends_on_the_bound_finishes_the_sweep_even_when_it_is_full_and_the_next_call_starts_again_from_the_beginning()
+    {
+        var log = new List<string>();
+        var reader = new StubReader(log, Entry(1), Entry(2));
+
+        var last = await new PaymentInboxRecovery(reader, [new StubGateway(log)]).RecoverAsync(null, 2, CancellationToken.None);
+
+        Assert.True(last.Finished);
+        Assert.Null(last.Next);
+
+        var again = await new PaymentInboxRecovery(reader, [new StubGateway(log)]).RecoverAsync(null, 2, CancellationToken.None);
+
+        Assert.Equal(2, reader.BoundReads); // a new sweep takes a new bound
+        Assert.Equal((null, Key(Entry(2)), 2), reader.Asked); // and starts from the beginning
+        Assert.Equal(2, again.Lookups.Count);
     }
 }
