@@ -196,20 +196,103 @@ public sealed class PaymentChargeCaptureTests
         Assert.Equal(1, result.UnidentifiedPaidCharges);
     }
 
-    [Theory]
-    [InlineData("", Merchant)]
-    [InlineData("VND", "")]
-    [InlineData("VND\u0007", Merchant)]
-    [InlineData("VND", "m\ner")]
-    [InlineData("ABCDEFGHIJKLMNOPQ", Merchant)] // 17 > 16
-    public async Task Currency_or_merchant_text_that_cannot_be_stored_writes_nothing_and_says_so(string currency, string merchant)
+    /// <summary>The unstorable values are built here, not passed as test data, so no test display name (and no TRX) carries them.</summary>
+    private static string Bad(string kind) => kind switch
     {
-        var (capture, store, _, _) = Build(expected: merchant.Length == 0 ? null : merchant);
+        "empty" => "",
+        "spaces" => "   ",
+        "long" => new string('X', 200),
+        "control" => "AB\u0007C",
+        "newline" => "A\nB",
+        "nul" => "A\0B",
+        "surrogate" => "A\uD800B",
+        _ => throw new ArgumentOutOfRangeException(nameof(kind))
+    };
 
-        var result = await capture.CaptureAsync(Looked(Charge(currency: currency, merchant: merchant)), CancellationToken.None);
+    public static TheoryData<string> BadKinds => new() { "empty", "spaces", "long", "control", "newline", "nul", "surrogate" };
 
-        Assert.Empty(store.Seen);
-        Assert.Equal(PaymentChargeCaptureOutcome.Unrecordable, Assert.Single(result.Entries).Outcome);
+    [Theory]
+    [MemberData(nameof(BadKinds))]
+    public async Task A_currency_that_cannot_be_stored_keeps_the_observation_as_NULL_with_its_own_flag_and_no_Charge(string kind)
+    {
+        var (capture, store, _, _) = Build(script: [PaymentChargeRecordStatus.EvidenceRecorded]);
+
+        var result = await capture.CaptureAsync(Looked(Charge(currency: Bad(kind))), CancellationToken.None);
+
+        var seen = Assert.Single(store.Seen);
+        Assert.Null(seen.ReportedCurrency);
+        Assert.Equal(PaymentChargeReview.CurrencyUnrecordable, seen.Review); // one flag for the field: not also CurrencyNotVnd
+        Assert.False(seen.ChargeGrounded);
+        Assert.Equal((Payable, Merchant, AttemptId, T0, "tx-1"), (seen.ReportedAmount, seen.ReportedMerchant, seen.AttemptId, seen.ObservedAtUtc, seen.ProviderTransactionId));
+        Assert.Equal(PaymentChargeCaptureOutcome.EvidenceRecorded, Assert.Single(result.Entries).Outcome);
+    }
+
+    [Theory]
+    [MemberData(nameof(BadKinds))]
+    public async Task A_merchant_that_cannot_be_stored_keeps_the_observation_as_NULL_with_its_own_flag_and_no_Charge(string kind)
+    {
+        var (capture, store, _, known) = Build(script: [PaymentChargeRecordStatus.EvidenceRecorded]);
+
+        await capture.CaptureAsync(Looked(Charge(merchant: Bad(kind))), CancellationToken.None);
+
+        var seen = Assert.Single(store.Seen);
+        Assert.Null(seen.ReportedMerchant);
+        Assert.Equal(PaymentChargeReview.MerchantUnrecordable, seen.Review); // not also MerchantMismatch: nothing was compared
+        Assert.False(seen.ChargeGrounded);
+        Assert.Equal(("VND", Payable), (seen.ReportedCurrency, seen.ReportedAmount));
+        Assert.Equal(0, known.Asked);
+    }
+
+    [Theory]
+    [MemberData(nameof(BadKinds))]
+    public async Task With_no_attempt_a_merchant_that_cannot_be_stored_is_never_looked_up(string kind)
+    {
+        var (capture, store, _, known) = Build(attempt: false, known: true, script: [PaymentChargeRecordStatus.EvidenceRecorded]);
+
+        await capture.CaptureAsync(Looked(Charge(merchant: Bad(kind))), CancellationToken.None);
+
+        var seen = Assert.Single(store.Seen);
+        Assert.Null(seen.AttemptId);
+        Assert.Equal(PaymentChargeReview.MerchantUnrecordable | PaymentChargeReview.NoMerchantBasis, seen.Review);
+        Assert.False(seen.ChargeGrounded);
+        Assert.Equal(0, known.Asked); // the value never reaches the lookup
+    }
+
+    [Fact]
+    public async Task Both_a_currency_and_a_merchant_that_cannot_be_stored_give_both_flags_and_keep_the_amount_and_time()
+    {
+        var (capture, store, _, known) = Build(script: [PaymentChargeRecordStatus.EvidenceRecorded]);
+
+        await capture.CaptureAsync(Looked(Charge(currency: Bad("control"), merchant: Bad("long"))), CancellationToken.None);
+
+        var seen = Assert.Single(store.Seen);
+        Assert.Equal((null, null, PaymentChargeReview.CurrencyUnrecordable | PaymentChargeReview.MerchantUnrecordable, Payable, T0), (seen.ReportedCurrency, seen.ReportedMerchant, seen.Review, seen.ReportedAmount, seen.ObservedAtUtc));
+        Assert.Equal(0, known.Asked);
+    }
+
+    [Theory]
+    [InlineData(" VND", PaymentChargeReview.CurrencyNotVnd)]
+    [InlineData("VND ", PaymentChargeReview.CurrencyNotVnd)]
+    public async Task Padding_around_text_is_kept_as_reported_while_only_white_space_is_dropped(string currency, PaymentChargeReview review)
+    {
+        var (capture, store, _, _) = Build(script: [PaymentChargeRecordStatus.EvidenceRecorded]);
+
+        await capture.CaptureAsync(Looked(Charge(currency: currency)), CancellationToken.None);
+
+        var seen = Assert.Single(store.Seen);
+        Assert.Equal((currency, review), (seen.ReportedCurrency, seen.Review)); // not trimmed, not dropped
+    }
+
+    [Fact]
+    public async Task Values_exactly_at_the_limits_are_stored_and_one_over_is_dropped()
+    {
+        var (capture, store, _, _) = Build(expected: new string('M', 128), script: [PaymentChargeRecordStatus.EvidenceRecorded, PaymentChargeRecordStatus.EvidenceRecorded]);
+
+        await capture.CaptureAsync(Looked(Charge(currency: new string('C', 16), merchant: new string('M', 128))), CancellationToken.None);
+        await capture.CaptureAsync(Looked(Charge(currency: new string('C', 17), merchant: new string('M', 129))), CancellationToken.None);
+
+        Assert.Equal((new string('C', 16), new string('M', 128)), (store.Seen[0].ReportedCurrency, store.Seen[0].ReportedMerchant));
+        Assert.Equal((null, null), (store.Seen[1].ReportedCurrency, store.Seen[1].ReportedMerchant));
     }
 
     [Fact]

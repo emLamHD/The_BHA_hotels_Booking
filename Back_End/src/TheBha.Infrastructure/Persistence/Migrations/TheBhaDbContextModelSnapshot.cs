@@ -2075,12 +2075,10 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         .HasColumnType("bigint");
 
                     b.Property<string>("ReportedCurrency")
-                        .IsRequired()
                         .HasMaxLength(16)
                         .HasColumnType("character varying(16)");
 
                     b.Property<string>("ReportedMerchant")
-                        .IsRequired()
                         .HasMaxLength(128)
                         .HasColumnType("character varying(128)");
 
@@ -2096,11 +2094,13 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         {
                             t.HasCheckConstraint("CK_PaymentChargeEvidence_Ids", "\"Id\" <> '00000000-0000-0000-0000-000000000000'::uuid");
 
-                            t.HasCheckConstraint("CK_PaymentChargeEvidence_Review", "\"ReviewReasons\" >= 0 AND \"ReviewReasons\" <= 15");
+                            t.HasCheckConstraint("CK_PaymentChargeEvidence_Review", "\"ReviewReasons\" >= 0 AND \"ReviewReasons\" <= 63");
 
-                            t.HasCheckConstraint("CK_PaymentChargeEvidence_Text", "btrim(\"Provider\") <> '' AND btrim(\"ProviderTransactionId\") <> '' AND btrim(\"ProviderReference\") <> '' AND char_length(\"ReportedCurrency\") >= 1 AND char_length(\"ReportedMerchant\") >= 1");
+                            t.HasCheckConstraint("CK_PaymentChargeEvidence_Text", "btrim(\"Provider\") <> '' AND btrim(\"ProviderTransactionId\") <> '' AND btrim(\"ProviderReference\") <> '' AND (\"ReportedCurrency\" IS NULL OR char_length(\"ReportedCurrency\") >= 1) AND (\"ReportedMerchant\" IS NULL OR char_length(\"ReportedMerchant\") >= 1)");
 
                             t.HasCheckConstraint("CK_PaymentChargeEvidence_Times", "\"ConflictObservedAtUtc\" IS NULL OR \"ConflictObservedAtUtc\" >= \"FirstObservedAtUtc\"");
+
+                            t.HasCheckConstraint("CK_PaymentChargeEvidence_Unrecordable", "(\"ReportedCurrency\" IS NULL) = ((\"ReviewReasons\" & 16) <> 0) AND (\"ReportedMerchant\" IS NULL) = ((\"ReviewReasons\" & 32) <> 0)");
                         });
                 });
 

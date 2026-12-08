@@ -10,8 +10,8 @@ namespace TheBha.Infrastructure.Persistence;
 /// returned (a lock on an attempt is never requested while the charge's lock is held). Under the locks the evidence is looked up by <c>(Provider, ProviderTransactionId)</c>:
 /// <list type="bullet">
 /// <item>none: the evidence is written (with the observation's time, which is the first-detection time), and, in a SECOND save of the same transaction, the Pending Charge when the observation says every ground exists, so both rows commit or neither does;</item>
-/// <item>one that reports the same data, or one already marked as conflicting: nothing changes (the stored time stays);</item>
-/// <item>one that reports other data, or an observation that contradicts itself: the conflict mark is set once. The evidence and the Charge are otherwise left as they were.</item>
+/// <item>one that provably reports the same data (every field stored and equal), or one already marked as conflicting: nothing changes (the stored time stays);</item>
+/// <item>one that reports other data, an observation that contradicts itself, or any comparison that involves a field stored as NULL (a dropped value proves nothing about what was sent, not even against another dropped value): the review mark is set once and blocks any automatic money application. The evidence and the Charge are otherwise left as they were.</item>
 /// </list>
 /// Writes no booking, folio, outbox row, attempt, inbox row or refund. Public because the test assembly has no access to internals; nothing registers it.
 /// </summary>

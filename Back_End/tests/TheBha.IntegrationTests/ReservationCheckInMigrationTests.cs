@@ -50,7 +50,7 @@ public sealed partial class ReservationCheckInMigrationTests(ITestOutputHelper o
 
         Assert.Equal(before, await DigestAsync()); // every row, the two new columns aside
         Assert.Equal(rows, await ScalarAsync<long>("""SELECT count(*) FROM "Reservations" WHERE "CheckedInAtUtc" IS NULL AND "CheckedInByStaffId" IS NULL"""));
-        Assert.Equal([NoShowMigration, CancellationMigration, DigestMigration, ArrivalRequestsMigration, DecisionsMigration, PaymentMigration, ReferenceMigration, SweepIndexMigration, EvidenceMigration], await context.Database.GetPendingMigrationsAsync()); // only the later PR10B/PR10C migrations are left; the whole chain and today's model are checked in its own test
+        Assert.Equal([NoShowMigration, CancellationMigration, DigestMigration, ArrivalRequestsMigration, DecisionsMigration, PaymentMigration, ReferenceMigration, SweepIndexMigration, EvidenceMigration, UnrecordableMigration], await context.Database.GetPendingMigrationsAsync()); // only the later PR10B/PR10C migrations are left; the whole chain and today's model are checked in its own test
     }
 
     [Fact]

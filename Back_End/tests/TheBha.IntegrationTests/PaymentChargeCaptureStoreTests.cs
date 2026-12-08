@@ -28,7 +28,13 @@ public sealed class PaymentChargeCaptureStoreTests(PostgreSqlWebApplicationFacto
 
     private sealed class FixtureKnown(params string[] merchants) : IPaymentKnownMerchants
     {
-        public Task<bool> IsKnownAsync(string provider, string merchantId, CancellationToken cancellationToken) => Task.FromResult(merchants.Contains(merchantId));
+        public int Asked { get; private set; }
+
+        public Task<bool> IsKnownAsync(string provider, string merchantId, CancellationToken cancellationToken)
+        {
+            Asked++;
+            return Task.FromResult(merchants.Contains(merchantId));
+        }
     }
 
     /// <summary>Throws once on the first command whose text contains the needle.</summary>
@@ -93,14 +99,14 @@ public sealed class PaymentChargeCaptureStoreTests(PostgreSqlWebApplicationFacto
 
     /// <summary>Recovery in a new scope (the "restart"), then the capture of each finished lookup in another new scope, with the clock the caller gives.</summary>
     private async Task<(PaymentChargeCaptureResult[] Results, FakeReferenceLookupGateway Lookup)> CaptureAsync(
-        Dictionary<string, GatewayReferenceStatus> fixture, Dictionary<(string, Guid), string> merchants, DateTimeOffset at, string[]? known = null, IInterceptor[]? interceptors = null)
+        Dictionary<string, GatewayReferenceStatus> fixture, Dictionary<(string, Guid), string> merchants, DateTimeOffset at, string[]? known = null, IInterceptor[]? interceptors = null, FixtureKnown? knownSource = null)
     {
         var lookup = new FakeReferenceLookupGateway(Factory.ConnectionString, fixture);
         await using var recoveryContext = NewContext();
         var batch = await new PaymentInboxRecovery(new PaymentProviderEventStore(recoveryContext), [lookup]).RecoverAsync(null, 10, CancellationToken.None);
         await using var context = NewContext(interceptors ?? []);
         var capture = new PaymentChargeCapture(
-            new PaymentChargeVerifier(new PaymentAttemptSnapshotReader(context), new FixtureMerchants(merchants)), new FixtureKnown(known ?? []), new PaymentChargeStore(context), new PostgreSqlWebApplicationFactory.MutableTimeProvider(at));
+            new PaymentChargeVerifier(new PaymentAttemptSnapshotReader(context), new FixtureMerchants(merchants)), knownSource ?? new FixtureKnown(known ?? []), new PaymentChargeStore(context), new PostgreSqlWebApplicationFactory.MutableTimeProvider(at));
         var results = new List<PaymentChargeCaptureResult>();
         foreach (var item in batch.Lookups)
         {
@@ -224,7 +230,7 @@ public sealed class PaymentChargeCaptureStoreTests(PostgreSqlWebApplicationFacto
         }
     }
 
-    private sealed record Observation(string Provider, string Reference, string Id, long Amount, string Currency, string Merchant, Guid? AttemptId, bool Grounded, PaymentChargeReview Review, bool Conflicting, DateTimeOffset At)
+    private sealed record Observation(string Provider, string Reference, string Id, long Amount, string? Currency, string? Merchant, Guid? AttemptId, bool Grounded, PaymentChargeReview Review, bool Conflicting, DateTimeOffset At)
     {
         public static implicit operator PaymentChargeObservation(Observation o) =>
             new(o.Provider, o.Reference, o.Id, o.Amount, o.Currency, o.Merchant, o.AttemptId, o.Grounded, o.Review, o.Conflicting, o.At);
@@ -365,6 +371,240 @@ public sealed class PaymentChargeCaptureStoreTests(PostgreSqlWebApplicationFacto
         Assert.Equal(1, result.UnidentifiedPaidCharges);
         Assert.Equal(0L, await CountAsync("PaymentChargeEvidence"));
         Assert.Equal(written, await WrittenAsync());
+    }
+
+    private const string Mark = "DROPPED-MARK";
+
+    /// <summary>Unstorable values are built here, never passed as test data; each carries a marker so the tests can prove it is nowhere in the database.</summary>
+    private static string Bad(string kind) => kind switch
+    {
+        "empty" => "",
+        "spaces" => "   ",
+        "long" => Mark + new string('X', 200),
+        "control" => Mark + "\u0007",
+        "nul" => Mark + "\0",
+        "surrogate" => Mark + (char)0xD800,
+        _ => throw new ArgumentOutOfRangeException(nameof(kind))
+    };
+
+    public static TheoryData<string, string> BadFields
+    {
+        get
+        {
+            var data = new TheoryData<string, string>();
+            foreach (var field in new[] { "currency", "merchant", "both" })
+            {
+                foreach (var kind in new[] { "empty", "spaces", "long", "control", "nul", "surrogate" })
+                {
+                    data.Add(field, kind);
+                }
+            }
+
+            return data;
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(BadFields))]
+    public async Task A_currency_or_merchant_that_cannot_be_stored_is_kept_as_NULL_with_its_flag_the_amount_and_the_first_observed_time_and_makes_no_Charge(string field, string kind)
+    {
+        var (attempt, propertyId) = await NewAttemptAsync();
+        await ReceiveAsync("evt_bad", attempt.ProviderReference);
+        var state = await InboxAndAttemptsAsync();
+        var written = await WrittenAsync();
+        var currency = field is "currency" or "both" ? Bad(kind) : "VND";
+        var merchant = field is "merchant" or "both" ? Bad(kind) : Merchant;
+        var expectedFlags = (field is "currency" or "both" ? 16 : 0) | (field is "merchant" or "both" ? 32 : 0);
+
+        var (results, lookup) = await CaptureAsync(Fixture(attempt.ProviderReference, Paid("txn_b", attempt.PayableAmount, currency, merchant)), new() { [(FakeProvider, propertyId)] = Merchant }, T1);
+
+        Assert.Equal(PaymentChargeCaptureOutcome.EvidenceRecorded, Assert.Single(Assert.Single(results).Entries).Outcome);
+        Assert.Equal((1L, 0L), await CountsAsync("txn_b"));
+        Assert.Equal(
+            (field is "currency" or "both" ? null : "VND", field is "merchant" or "both" ? null : Merchant, expectedFlags, attempt.PayableAmount, T1, attempt.ProviderReference),
+            (await ScalarAsync<string?>("""SELECT "ReportedCurrency" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_b'"""),
+             await ScalarAsync<string?>("""SELECT "ReportedMerchant" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_b'"""),
+             await ScalarAsync<int>("""SELECT "ReviewReasons" & 48 AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_b'"""),
+             await ScalarAsync<long>("""SELECT "ReportedAmount" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_b'"""),
+             await ScalarAsync<DateTimeOffset>("""SELECT "FirstObservedAtUtc" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_b'"""),
+             await ScalarAsync<string>("""SELECT "ProviderReference" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_b'""")));
+        Assert.Equal(0L, await ScalarAsync<long>($"""SELECT count(*) AS "Value" FROM "PaymentChargeEvidence" e WHERE to_jsonb(e)::text LIKE '%{Mark}%'""")); // the dropped value is nowhere
+        Assert.Equal(state, await InboxAndAttemptsAsync());
+        Assert.Equal(written, await WrittenAsync());
+        Assert.All(lookup.Probes, probe => Assert.Equal((0L, 0L), probe));
+        Assert.Equal((0L, 0L), (await HeldLocksAsync(), await OpenTransactionsAsync()));
+    }
+
+    [Theory]
+    [InlineData(" VND", 1, " VND")]
+    [InlineData("VND ", 1, "VND ")]
+    [InlineData("   ", 16, null)]
+    public async Task Padding_around_text_is_stored_as_reported_and_flagged_while_white_space_only_is_dropped(string currency, int flags, string? stored)
+    {
+        var (attempt, propertyId) = await NewAttemptAsync();
+        await ReceiveAsync("evt_pad", attempt.ProviderReference);
+
+        await CaptureAsync(Fixture(attempt.ProviderReference, Paid("txn_pad", attempt.PayableAmount, currency)), new() { [(FakeProvider, propertyId)] = Merchant }, T1);
+
+        Assert.Equal((stored, flags), (await ScalarAsync<string?>("""SELECT "ReportedCurrency" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_pad'"""), await ScalarAsync<int>("""SELECT "ReviewReasons" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_pad'""")));
+        Assert.Equal((1L, 0L), await CountsAsync("txn_pad"));
+    }
+
+    [Fact]
+    public async Task With_no_attempt_a_merchant_that_cannot_be_stored_is_never_looked_up_and_makes_no_Charge()
+    {
+        await SeedAsync();
+        await ReceiveAsync("evt_nolookup", "ref_no_attempt");
+        var known = new FixtureKnown(Merchant, Bad("control"));
+
+        await CaptureAsync(Fixture("ref_no_attempt", Paid("txn_nl", 750_000, merchant: Bad("control"))), new(), T1, knownSource: known);
+
+        Assert.Equal(0, known.Asked);
+        Assert.Equal((1L, 0L), await CountsAsync("txn_nl"));
+        Assert.Equal(32 | 8, await ScalarAsync<int>("""SELECT "ReviewReasons" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_nl'"""));
+    }
+
+    [Fact]
+    public async Task A_replay_of_a_row_with_a_dropped_field_is_never_taken_as_the_same_and_marks_it_once()
+    {
+        var (attempt, propertyId) = await NewAttemptAsync();
+        await ReceiveAsync("evt_dropped_replay", attempt.ProviderReference);
+        var fixture = Fixture(attempt.ProviderReference, Paid("txn_dr", attempt.PayableAmount, merchant: Bad("control")));
+        var merchants = new Dictionary<(string, Guid), string> { [(FakeProvider, propertyId)] = Merchant };
+        await CaptureAsync(fixture, merchants, T1);
+
+        var (second, _) = await CaptureAsync(fixture, merchants, T2); // NULL against NULL proves nothing
+        var (third, _) = await CaptureAsync(fixture, merchants, T3);
+
+        Assert.Equal(PaymentChargeCaptureOutcome.ConflictMarked, Assert.Single(Assert.Single(second).Entries).Outcome);
+        Assert.Equal(PaymentChargeCaptureOutcome.Replayed, Assert.Single(Assert.Single(third).Entries).Outcome); // already marked: nothing more changes
+        Assert.Equal((1L, 0L), await CountsAsync("txn_dr"));
+        Assert.Equal((T1, T2), (
+            await ScalarAsync<DateTimeOffset>("""SELECT "FirstObservedAtUtc" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_dr'"""),
+            await ScalarAsync<DateTimeOffset>("""SELECT "ConflictObservedAtUtc" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_dr'""")));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Two_writers_of_one_dropped_observation_leave_one_row_the_winners_time_and_one_review_mark(bool withAttempt)
+    {
+        var (attempt, _) = await NewAttemptAsync();
+        var reference = withAttempt ? attempt.ProviderReference : "ref_without_attempt";
+        var blocker = withAttempt ? BookingAdvisoryLockKeys.ForPaymentAttempt(attempt.AttemptId) : BookingAdvisoryLockKeys.ForPaymentTransaction(FakeProvider, "txn_dropped_race");
+        Observation Make(DateTimeOffset at) => new(FakeProvider, reference, "txn_dropped_race", 1_000_000, "VND", null, withAttempt ? attempt.AttemptId : null, false, PaymentChargeReview.MerchantUnrecordable | PaymentChargeReview.NoMerchantBasis, false, at);
+
+        await using var holder = new NpgsqlConnection(Factory.ConnectionString);
+        await holder.OpenAsync();
+        await using var transaction = await holder.BeginTransactionAsync();
+        await using (var hold = new NpgsqlCommand($"SELECT pg_advisory_xact_lock({blocker})", holder, transaction)) await hold.ExecuteNonQueryAsync();
+
+        async Task<PaymentChargeRecordStatus> Run(DateTimeOffset at)
+        {
+            await using var context = NewContext();
+            return await new PaymentChargeStore(context).RecordAsync(Make(at), CancellationToken.None);
+        }
+
+        var first = Run(T1);
+        var second = Run(T2);
+        await WaitForWaitersAsync(blocker, 2);
+        await transaction.CommitAsync();
+        var statuses = await Task.WhenAll(first, second);
+
+        Assert.Equal(new[] { PaymentChargeRecordStatus.EvidenceRecorded, PaymentChargeRecordStatus.ConflictMarked }.Order(), statuses.Order());
+        var (winner, loser) = statuses[0] == PaymentChargeRecordStatus.EvidenceRecorded ? (T1, T2) : (T2, T1);
+        Assert.Equal((1L, 0L), await CountsAsync("txn_dropped_race"));
+        Assert.Equal((winner, winner > loser ? winner : loser), (
+            await ScalarAsync<DateTimeOffset>("""SELECT "FirstObservedAtUtc" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_dropped_race'"""),
+            await ScalarAsync<DateTimeOffset>("""SELECT "ConflictObservedAtUtc" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_dropped_race'""")));
+        Assert.Equal((0L, 0L), (await HeldLocksAsync(), await OpenTransactionsAsync()));
+    }
+
+    [Fact]
+    public async Task A_valid_value_arriving_for_a_field_that_was_dropped_keeps_the_first_evidence_marks_it_and_makes_no_Charge()
+    {
+        var (attempt, propertyId) = await NewAttemptAsync();
+        await ReceiveAsync("evt_dropped_then_valid", attempt.ProviderReference);
+        var merchants = new Dictionary<(string, Guid), string> { [(FakeProvider, propertyId)] = Merchant };
+        await CaptureAsync(Fixture(attempt.ProviderReference, Paid("txn_dv", attempt.PayableAmount, Bad("control"))), merchants, T1);
+        var evidence = await EvidenceAsync("txn_dv");
+
+        var (later, _) = await CaptureAsync(Fixture(attempt.ProviderReference, Paid("txn_dv", attempt.PayableAmount)), merchants, T2); // the very answer that would have earned a Charge
+
+        Assert.Equal(PaymentChargeCaptureOutcome.ConflictMarked, Assert.Single(Assert.Single(later).Entries).Outcome);
+        Assert.Equal((1L, 0L), await CountsAsync("txn_dv"));
+        Assert.Null(await ScalarAsync<string?>("""SELECT "ReportedCurrency" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_dv'"""));
+        Assert.Equal((T1, T2), (
+            await ScalarAsync<DateTimeOffset>("""SELECT "FirstObservedAtUtc" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_dv'"""),
+            await ScalarAsync<DateTimeOffset>("""SELECT "ConflictObservedAtUtc" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_dv'""")));
+        Assert.NotEqual(evidence, await EvidenceAsync("txn_dv")); // only the mark was added
+        Assert.Equal(evidence.Replace("\"ConflictObservedAtUtc\": null", "X"), (await EvidenceAsync("txn_dv")).Replace($"\"ConflictObservedAtUtc\": \"{T2:yyyy-MM-ddTHH:mm:ss}+00:00\"", "X"));
+    }
+
+    [Fact]
+    public async Task A_dropped_field_arriving_after_a_Charge_exists_keeps_the_Charge_and_the_original_evidence_and_blocks_automatic_application()
+    {
+        var (attempt, propertyId) = await NewAttemptAsync();
+        await ReceiveAsync("evt_charge_then_dropped", attempt.ProviderReference);
+        var merchants = new Dictionary<(string, Guid), string> { [(FakeProvider, propertyId)] = Merchant };
+        await CaptureAsync(Fixture(attempt.ProviderReference, Paid("txn_cd", attempt.PayableAmount)), merchants, T1);
+        var charge = await ScalarAsync<string>("""SELECT to_jsonb(t)::text AS "Value" FROM "PaymentTransactions" t WHERE "ProviderTransactionId" = 'txn_cd'""");
+
+        var (later, _) = await CaptureAsync(Fixture(attempt.ProviderReference, Paid("txn_cd", attempt.PayableAmount, merchant: Bad("control"))), merchants, T2);
+
+        Assert.Equal(PaymentChargeCaptureOutcome.ConflictMarked, Assert.Single(Assert.Single(later).Entries).Outcome);
+        Assert.Equal((1L, 1L), await CountsAsync("txn_cd"));
+        Assert.Equal(charge, await ScalarAsync<string>("""SELECT to_jsonb(t)::text AS "Value" FROM "PaymentTransactions" t WHERE "ProviderTransactionId" = 'txn_cd'"""));
+        Assert.Equal((Merchant, T1, T2), (
+            await ScalarAsync<string>("""SELECT "ReportedMerchant" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_cd'"""),
+            await ScalarAsync<DateTimeOffset>("""SELECT "FirstObservedAtUtc" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_cd'"""),
+            await ScalarAsync<DateTimeOffset>("""SELECT "ConflictObservedAtUtc" AS "Value" FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'txn_cd'""")));
+    }
+
+    [Theory]
+    [InlineData("control")]
+    [InlineData("long")]
+    [InlineData("padded")]
+    [InlineData("spaces")]
+    public async Task A_transaction_identity_that_cannot_be_stored_creates_no_row_no_lock_and_no_stand_in_identity(string kind)
+    {
+        var (attempt, propertyId) = await NewAttemptAsync();
+        await ReceiveAsync("evt_badid", attempt.ProviderReference);
+        var written = await WrittenAsync();
+        var id = kind switch { "control" => "tx\u0007", "long" => new string('i', 129), "padded" => " txn_padded ", _ => "   " };
+
+        var (results, lookup) = await CaptureAsync(Fixture(attempt.ProviderReference, Paid(id, attempt.PayableAmount)), new() { [(FakeProvider, propertyId)] = Merchant }, T1);
+
+        var result = Assert.Single(results);
+        Assert.Empty(result.Entries);
+        Assert.Equal(1, result.UnidentifiedPaidCharges);
+        Assert.Equal(0L, await CountAsync("PaymentChargeEvidence"));
+        Assert.Equal(written, await WrittenAsync());
+        Assert.Equal((0L, 0L), (await HeldLocksAsync(), await OpenTransactionsAsync()));
+        Assert.All(lookup.Probes, probe => Assert.Equal((0L, 0L), probe));
+    }
+
+    [Fact]
+    public async Task A_lone_surrogate_cannot_round_trip_through_the_driver_which_is_why_it_is_dropped_before_any_write()
+    {
+        var original = "A" + (char)0xD800 + "B";
+        await using var connection = new NpgsqlConnection(Factory.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("SELECT @p::text", connection);
+        command.Parameters.AddWithValue("p", original);
+
+        string? back = null;
+        var threw = false;
+        try
+        {
+            back = (string?)await command.ExecuteScalarAsync();
+        }
+        catch (Exception)
+        {
+            threw = true;
+        }
+
+        Assert.True(threw || back != original); // either refused (and the write would have rolled back) or silently changed: neither keeps "what was reported"
     }
 
     [Fact]

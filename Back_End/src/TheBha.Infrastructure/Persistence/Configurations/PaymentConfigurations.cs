@@ -248,8 +248,12 @@ internal sealed class PaymentChargeEvidenceConfiguration : IEntityTypeConfigurat
             table.HasCheckConstraint("CK_PaymentChargeEvidence_Ids", $"\"Id\" <> {PaymentSql.NoUuid}");
             table.HasCheckConstraint(
                 "CK_PaymentChargeEvidence_Text",
-                "btrim(\"Provider\") <> '' AND btrim(\"ProviderTransactionId\") <> '' AND btrim(\"ProviderReference\") <> '' AND char_length(\"ReportedCurrency\") >= 1 AND char_length(\"ReportedMerchant\") >= 1");
-            table.HasCheckConstraint("CK_PaymentChargeEvidence_Review", "\"ReviewReasons\" >= 0 AND \"ReviewReasons\" <= 15");
+                "btrim(\"Provider\") <> '' AND btrim(\"ProviderTransactionId\") <> '' AND btrim(\"ProviderReference\") <> '' AND (\"ReportedCurrency\" IS NULL OR char_length(\"ReportedCurrency\") >= 1) AND (\"ReportedMerchant\" IS NULL OR char_length(\"ReportedMerchant\") >= 1)");
+            table.HasCheckConstraint("CK_PaymentChargeEvidence_Review", "\"ReviewReasons\" >= 0 AND \"ReviewReasons\" <= 63");
+            // A value is NULL exactly when its Unrecordable flag (16 currency, 32 merchant) says it could not be stored: the flag is the only trace of what was dropped.
+            table.HasCheckConstraint(
+                "CK_PaymentChargeEvidence_Unrecordable",
+                "(\"ReportedCurrency\" IS NULL) = ((\"ReviewReasons\" & 16) <> 0) AND (\"ReportedMerchant\" IS NULL) = ((\"ReviewReasons\" & 32) <> 0)");
             table.HasCheckConstraint("CK_PaymentChargeEvidence_Times", "\"ConflictObservedAtUtc\" IS NULL OR \"ConflictObservedAtUtc\" >= \"FirstObservedAtUtc\"");
         });
 
@@ -258,8 +262,8 @@ internal sealed class PaymentChargeEvidenceConfiguration : IEntityTypeConfigurat
         builder.Property(evidence => evidence.ProviderTransactionId).HasMaxLength(PaymentFieldLimits.ProviderTransactionId).IsRequired();
         builder.Property(evidence => evidence.ProviderReference).HasMaxLength(PaymentFieldLimits.ProviderReference).IsRequired();
         builder.Property(evidence => evidence.ReportedAmount).HasColumnType("bigint");
-        builder.Property(evidence => evidence.ReportedCurrency).HasMaxLength(PaymentChargeEvidence.MaxCurrencyLength).IsRequired();
-        builder.Property(evidence => evidence.ReportedMerchant).HasMaxLength(PaymentChargeEvidence.MaxMerchantLength).IsRequired();
+        builder.Property(evidence => evidence.ReportedCurrency).HasMaxLength(PaymentChargeEvidence.MaxCurrencyLength);
+        builder.Property(evidence => evidence.ReportedMerchant).HasMaxLength(PaymentChargeEvidence.MaxMerchantLength);
         builder.Property(evidence => evidence.ReviewReasons).HasConversion<int>();
         builder.Property(evidence => evidence.FirstObservedAtUtc).HasColumnType("timestamp with time zone");
         builder.Property(evidence => evidence.ConflictObservedAtUtc).HasColumnType("timestamp with time zone");

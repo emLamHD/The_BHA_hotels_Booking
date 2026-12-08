@@ -19,7 +19,13 @@ public enum PaymentChargeReview
     MerchantMismatch = 4,
 
     /// <summary>The server has no basis to say the merchant is The BHA's: no expected merchant for the attempt's Property, or, with no attempt, a merchant it does not recognise.</summary>
-    NoMerchantBasis = 8
+    NoMerchantBasis = 8,
+
+    /// <summary>The currency the provider reported cannot be stored safely (empty, only white space, over-long, or with a control character or an unpaired surrogate), so <see cref="PaymentChargeEvidence.ReportedCurrency"/> is NULL. The value itself is not kept anywhere.</summary>
+    CurrencyUnrecordable = 16,
+
+    /// <summary>Same for the merchant: <see cref="PaymentChargeEvidence.ReportedMerchant"/> is NULL and the value is not kept anywhere.</summary>
+    MerchantUnrecordable = 32
 }
 
 /// <summary>
@@ -45,15 +51,23 @@ public sealed class PaymentChargeEvidence
         string providerTransactionId,
         string providerReference,
         long reportedAmount,
-        string reportedCurrency,
-        string reportedMerchant,
+        string? reportedCurrency,
+        string? reportedMerchant,
         PaymentChargeReview review,
         bool conflicting,
         DateTimeOffset observedAtUtc)
     {
-        if ((review & ~(PaymentChargeReview.CurrencyNotVnd | PaymentChargeReview.AmountNotRepresentable | PaymentChargeReview.MerchantMismatch | PaymentChargeReview.NoMerchantBasis)) != 0)
+        const PaymentChargeReview all = PaymentChargeReview.CurrencyNotVnd | PaymentChargeReview.AmountNotRepresentable | PaymentChargeReview.MerchantMismatch | PaymentChargeReview.NoMerchantBasis
+            | PaymentChargeReview.CurrencyUnrecordable | PaymentChargeReview.MerchantUnrecordable;
+        if ((review & ~all) != 0)
         {
             throw new DomainException("review is invalid.");
+        }
+
+        // A field is NULL exactly when its Unrecordable flag says the provider's value could not be stored: the flag is the only trace of it.
+        if ((reportedCurrency is null) != review.HasFlag(PaymentChargeReview.CurrencyUnrecordable) || (reportedMerchant is null) != review.HasFlag(PaymentChargeReview.MerchantUnrecordable))
+        {
+            throw new DomainException("A reported currency or merchant is missing exactly when its unrecordable flag is set.");
         }
 
         var observed = BookingGuard.RequireUtc(observedAtUtc, nameof(observedAtUtc));
@@ -64,8 +78,8 @@ public sealed class PaymentChargeEvidence
             ProviderTransactionId = Identifier(providerTransactionId, nameof(providerTransactionId), PaymentFieldLimits.ProviderTransactionId),
             ProviderReference = Identifier(providerReference, nameof(providerReference), PaymentFieldLimits.ProviderReference),
             ReportedAmount = reportedAmount,
-            ReportedCurrency = ExactText(reportedCurrency, nameof(reportedCurrency), MaxCurrencyLength),
-            ReportedMerchant = ExactText(reportedMerchant, nameof(reportedMerchant), MaxMerchantLength),
+            ReportedCurrency = reportedCurrency is null ? null : ExactText(reportedCurrency, nameof(reportedCurrency), MaxCurrencyLength),
+            ReportedMerchant = reportedMerchant is null ? null : ExactText(reportedMerchant, nameof(reportedMerchant), MaxMerchantLength),
             ReviewReasons = review,
             FirstObservedAtUtc = observed,
             ConflictObservedAtUtc = conflicting ? observed : null
@@ -82,11 +96,11 @@ public sealed class PaymentChargeEvidence
     /// <summary>The number the provider reported, in the unit of <see cref="ReportedCurrency"/>: never assumed to be đồng, never converted, and not checked here (it may be zero or negative).</summary>
     public long ReportedAmount { get; private set; }
 
-    /// <summary>Exactly as reported.</summary>
-    public string ReportedCurrency { get; private set; } = string.Empty;
+    /// <summary>Exactly as reported (padding kept), or NULL when it could not be stored safely: then <see cref="PaymentChargeReview.CurrencyUnrecordable"/> is set.</summary>
+    public string? ReportedCurrency { get; private set; }
 
-    /// <summary>Exactly as reported.</summary>
-    public string ReportedMerchant { get; private set; } = string.Empty;
+    /// <summary>Exactly as reported (padding kept), or NULL when it could not be stored safely: then <see cref="PaymentChargeReview.MerchantUnrecordable"/> is set.</summary>
+    public string? ReportedMerchant { get; private set; }
 
     /// <summary>Why no <see cref="PaymentTransaction"/> was made when this row was first written; <see cref="PaymentChargeReview.None"/> when one was. A later slice's view of the same facts may differ: this is the record of that moment.</summary>
     public PaymentChargeReview ReviewReasons { get; private set; }
@@ -97,10 +111,14 @@ public sealed class PaymentChargeEvidence
     /// <summary>The first time the provider's data for this transaction contradicted itself, or null. Set once.</summary>
     public DateTimeOffset? ConflictObservedAtUtc { get; private set; }
 
-    /// <summary>True when an observation reports the very data this row holds.</summary>
-    public bool Reports(string providerReference, long amount, string currency, string merchant) =>
+    /// <summary>
+    /// True only when an observation PROVES it reports the very data this row holds. A NULL on either side proves nothing: a dropped value says nothing about what the provider sent, so two NULLs are not "the same", and a NULL against a value is a difference. The caller then marks the row
+    /// for review instead of treating the observation as a replay.
+    /// </summary>
+    public bool Reports(string providerReference, long amount, string? currency, string? merchant) =>
         string.Equals(ProviderReference, providerReference, StringComparison.Ordinal) && ReportedAmount == amount
-        && string.Equals(ReportedCurrency, currency, StringComparison.Ordinal) && string.Equals(ReportedMerchant, merchant, StringComparison.Ordinal);
+        && ReportedCurrency is not null && string.Equals(ReportedCurrency, currency, StringComparison.Ordinal)
+        && ReportedMerchant is not null && string.Equals(ReportedMerchant, merchant, StringComparison.Ordinal);
 
     /// <summary>Keeps the first mark: a later contradiction does not move it. Returns whether this call set it.</summary>
     public bool MarkConflict(DateTimeOffset observedAtUtc)
@@ -128,14 +146,29 @@ public sealed class PaymentChargeEvidence
         return value;
     }
 
-    /// <summary>Evidence is what the provider said, so padding is kept; only an empty value, a control character or an over-long value cannot be stored.</summary>
-    private static string ExactText(string? value, string name, int maximumLength)
+    /// <summary>
+    /// The one test of whether a provider-reported currency or merchant can be stored as it came: not empty, not only white space, within <paramref name="maximumLength"/>, with no control character (NUL included, which PostgreSQL cannot hold) and no unpaired surrogate (which UTF-8 cannot
+    /// encode). Padding around other text is allowed and kept: " VND" is stored as reported and is simply not <c>VND</c>.
+    /// </summary>
+    public static bool CanStore(string? value, int maximumLength)
     {
-        if (string.IsNullOrEmpty(value) || value.Length > maximumLength || value.Any(char.IsControl))
+        if (string.IsNullOrWhiteSpace(value) || value.Length > maximumLength)
         {
-            throw new DomainException($"{name} must be 1 to {maximumLength} characters without control characters.");
+            return false;
         }
 
-        return value;
+        for (var index = 0; index < value.Length; index++)
+        {
+            var character = value[index];
+            if (char.IsControl(character) || (char.IsHighSurrogate(character) ? index + 1 >= value.Length || !char.IsLowSurrogate(value[++index]) : char.IsLowSurrogate(character)))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
+
+    private static string ExactText(string value, string name, int maximumLength) =>
+        CanStore(value, maximumLength) ? value : throw new DomainException($"{name} cannot be stored as reported.");
 }
