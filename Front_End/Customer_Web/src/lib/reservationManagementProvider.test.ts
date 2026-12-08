@@ -26,7 +26,7 @@ import { CustomerSessionProvider } from "../app/CustomerSessionProvider";
 import ManageReservation from "../app/reservations/[reservationId]/manage/ManageReservation";
 
 const ID = "7b1f6c52-0a43-4d2e-9c1f-3d8a5e6b7c90";
-const SECRET = "Zq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwabc";
+const SECRET = "TestOnlyTestOnlyTestOnlyTestOnlyTestOnlyabc";
 const ACCOUNT_X = "aaaaaaaa-0000-4000-8000-000000000001";
 const ACCOUNT_Y = "bbbbbbbb-0000-4000-8000-000000000002";
 const MANAGE_PATH = `/api/v1/reservations/${ID}/manage`;

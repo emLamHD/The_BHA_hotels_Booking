@@ -30,7 +30,7 @@ import { loadPack, withI18n } from "@/lib/i18n/testkit";
 import ManageReservation from "../app/reservations/[reservationId]/manage/ManageReservation";
 
 const ID = "7b1f6c52-0a43-4d2e-9c1f-3d8a5e6b7c90";
-const SECRET = "Zq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwabc";
+const SECRET = "TestOnlyTestOnlyTestOnlyTestOnlyTestOnlyabc";
 const MANAGE_PATH = `/api/v1/reservations/${ID}/manage`;
 const EXCHANGE = `${MANAGE_PATH}/exchange`;
 const ARRIVAL = `${MANAGE_PATH}/estimated-arrival`;
