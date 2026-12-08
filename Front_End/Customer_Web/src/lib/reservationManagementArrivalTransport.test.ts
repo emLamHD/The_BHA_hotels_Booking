@@ -137,7 +137,7 @@ describe("a 200 for the arrival update that does not carry the submitted arrival
 describe("a POST that waits for its CSRF token when the view changes (PR09-C5 P2-2)", () => {
   const CSRF = "/api/v1/auth/csrf";
   const EXCHANGE = `${MANAGE_PATH}/exchange`;
-  const SECRET = "Zq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwabc";
+  const SECRET = "TestOnlyTestOnlyTestOnlyTestOnlyTestOnlyabc";
   const GUEST: ManageContext = { reservationId: ID, identityKey: "guest" };
   const OWNER: ManageContext = { reservationId: ID, identityKey: "customer:aaaa" };
   const TOKEN = { token: "t", headerName: "X-CSRF-TOKEN" };
@@ -339,7 +339,7 @@ describe("a POST that waits for its CSRF token when the view changes (PR09-C5 P2
 describe("a return to the tab while the exchange POST has not been sent (PR09-C13)", () => {
   const CSRF = "/api/v1/auth/csrf";
   const EXCHANGE = `${MANAGE_PATH}/exchange`;
-  const SECRET = "Zq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwZq9xK2pwabc";
+  const SECRET = "TestOnlyTestOnlyTestOnlyTestOnlyTestOnlyabc";
   const GUEST: ManageContext = { reservationId: ID, identityKey: "guest" };
   const OWNER: ManageContext = { reservationId: ID, identityKey: "customer:aaaa" };
   const TOKEN = { token: "t", headerName: "X-CSRF-TOKEN" };
