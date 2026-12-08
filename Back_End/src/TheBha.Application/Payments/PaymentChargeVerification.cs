@@ -70,10 +70,17 @@ public sealed record PaymentChargeVerification(
     Guid? AttemptId = null,
     Guid? PropertyId = null,
     IReadOnlyList<PaymentChargeVerdict>? Verdicts = null,
-    int UnidentifiedPaidCharges = 0)
+    int UnidentifiedPaidCharges = 0,
+    IReadOnlyList<PaymentObservedCharge>? Observed = null)
 {
     public IReadOnlyList<PaymentChargeVerdict> Verdicts { get; } = Verdicts ?? [];
+
+    /// <summary>The Paid transactions that have a storable id, as the provider reported them, whatever became of the attempt and merchant checks (set for <see cref="PaymentChargeVerificationOutcome.Compared"/>, <see cref="PaymentChargeVerificationOutcome.NoExpectedMerchant"/> and <see cref="PaymentChargeVerificationOutcome.NoAttempt"/>).</summary>
+    public IReadOnlyList<PaymentObservedCharge> Observed { get; } = Observed ?? [];
 }
+
+/// <summary>One Paid transaction with a storable id, by that id. <see cref="Charge"/> is the reported data, or the first listed copy when the id was reported more than once with different data (<see cref="Conflicting"/>), in which case no copy is believed.</summary>
+public sealed record PaymentObservedCharge(GatewayCharge Charge, bool Conflicting);
 
 /// <summary>
 /// BHA-CHECKOUT-001-PR16C, S2 §4.6 item 2 without any consequence: compares what the provider itself answered about a stored reference (the lookup of <see cref="PaymentInboxRecovery"/>, already finished) with the attempt that owns that reference and
@@ -96,20 +103,9 @@ public sealed class PaymentChargeVerifier(IPaymentAttemptSnapshotReader attempts
             return new PaymentChargeVerification(lookup, PaymentChargeVerificationOutcome.ReferenceMismatch);
         }
 
-        if (await attempts.FindAsync(lookup.Entry.Provider, reference, cancellationToken) is not { } attempt)
-        {
-            return new PaymentChargeVerification(lookup, PaymentChargeVerificationOutcome.NoAttempt);
-        }
-
-        var expectedMerchant = await merchants.FindAsync(lookup.Entry.Provider, attempt.PropertyId, cancellationToken);
-        if (string.IsNullOrWhiteSpace(expectedMerchant))
-        {
-            return new PaymentChargeVerification(lookup, PaymentChargeVerificationOutcome.NoExpectedMerchant, attempt.AttemptId, attempt.PropertyId);
-        }
-
-        var paid = (status.Charges ?? []).Where(charge => charge is { State: GatewayChargeState.Paid }).ToList();
-        var unidentified = paid.Count(charge => !PaymentNotificationIntake.IsStorable(charge.ProviderTransactionId, PaymentFieldLimits.ProviderTransactionId));
-        var verdicts = new List<PaymentChargeVerdict>();
+        var unidentified = (status.Charges ?? []).Count(charge => charge is { State: GatewayChargeState.Paid }
+            && !PaymentNotificationIntake.IsStorable(charge.ProviderTransactionId, PaymentFieldLimits.ProviderTransactionId));
+        var observed = new List<PaymentObservedCharge>();
         foreach (var transaction in (status.Charges ?? []).Where(charge => charge is not null && PaymentNotificationIntake.IsStorable(charge.ProviderTransactionId, PaymentFieldLimits.ProviderTransactionId))
                      .GroupBy(charge => charge.ProviderTransactionId, StringComparer.Ordinal))
         {
@@ -120,20 +116,37 @@ public sealed class PaymentChargeVerifier(IPaymentAttemptSnapshotReader attempts
             }
 
             // GatewayCharge is a record: equality is over all five fields, so any difference between copies of one id is a conflict.
-            if (copies.Any(charge => charge != copies[0]))
+            observed.Add(new PaymentObservedCharge(copies[0], copies.Any(charge => charge != copies[0])));
+        }
+
+        if (await attempts.FindAsync(lookup.Entry.Provider, reference, cancellationToken) is not { } attempt)
+        {
+            return new PaymentChargeVerification(lookup, PaymentChargeVerificationOutcome.NoAttempt, UnidentifiedPaidCharges: unidentified, Observed: observed);
+        }
+
+        var expectedMerchant = await merchants.FindAsync(lookup.Entry.Provider, attempt.PropertyId, cancellationToken);
+        if (string.IsNullOrWhiteSpace(expectedMerchant))
+        {
+            return new PaymentChargeVerification(lookup, PaymentChargeVerificationOutcome.NoExpectedMerchant, attempt.AttemptId, attempt.PropertyId, UnidentifiedPaidCharges: unidentified, Observed: observed);
+        }
+
+        var verdicts = new List<PaymentChargeVerdict>();
+        foreach (var item in observed)
+        {
+            var charge = item.Charge;
+            if (item.Conflicting)
             {
-                verdicts.Add(new PaymentChargeVerdict(transaction.Key, PaymentChargeVerdictKind.Conflicting, PaymentChargeDivergence.None));
+                verdicts.Add(new PaymentChargeVerdict(charge.ProviderTransactionId, PaymentChargeVerdictKind.Conflicting, PaymentChargeDivergence.None));
                 continue;
             }
 
-            var charge = copies[0];
             var divergence = PaymentChargeDivergence.None;
             divergence |= charge.AmountVnd == attempt.PayableAmount ? PaymentChargeDivergence.None : PaymentChargeDivergence.Amount;
             divergence |= string.Equals(charge.CurrencyCode, FolioEntry.Vnd, StringComparison.Ordinal) ? PaymentChargeDivergence.None : PaymentChargeDivergence.Currency;
             divergence |= string.Equals(charge.MerchantId, expectedMerchant, StringComparison.Ordinal) ? PaymentChargeDivergence.None : PaymentChargeDivergence.Merchant;
-            verdicts.Add(new PaymentChargeVerdict(transaction.Key, divergence == PaymentChargeDivergence.None ? PaymentChargeVerdictKind.Matched : PaymentChargeVerdictKind.Diverged, divergence));
+            verdicts.Add(new PaymentChargeVerdict(charge.ProviderTransactionId, divergence == PaymentChargeDivergence.None ? PaymentChargeVerdictKind.Matched : PaymentChargeVerdictKind.Diverged, divergence));
         }
 
-        return new PaymentChargeVerification(lookup, PaymentChargeVerificationOutcome.Compared, attempt.AttemptId, attempt.PropertyId, verdicts, unidentified);
+        return new PaymentChargeVerification(lookup, PaymentChargeVerificationOutcome.Compared, attempt.AttemptId, attempt.PropertyId, verdicts, unidentified, observed);
     }
 }
