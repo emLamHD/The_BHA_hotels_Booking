@@ -24,13 +24,18 @@ public sealed class FakeNotificationGateway : IPaymentGateway
     /// <summary>Called inside <see cref="VerifyNotification"/>, before it answers (a probe of what exists at that moment).</summary>
     public Action? OnVerify { get; set; }
 
-    /// <summary>A body carrying the event id (and a reference), signed with this instance's key. A null id leaves the field out.</summary>
-    public (byte[] Body, IReadOnlyDictionary<string, string> Headers) Signed(string? eventId, string reference = "ref_synthetic")
+    /// <summary>A body carrying the event id and the reference, signed with this instance's key. A null id or reference leaves the field out.</summary>
+    public (byte[] Body, IReadOnlyDictionary<string, string> Headers) Signed(string? eventId, string? reference = "ref_synthetic")
     {
-        var fields = new Dictionary<string, string> { ["reference"] = reference };
+        var fields = new Dictionary<string, string>();
         if (eventId is not null)
         {
             fields["eventId"] = eventId;
+        }
+
+        if (reference is not null)
+        {
+            fields["reference"] = reference;
         }
 
         var body = JsonSerializer.SerializeToUtf8Bytes(fields);

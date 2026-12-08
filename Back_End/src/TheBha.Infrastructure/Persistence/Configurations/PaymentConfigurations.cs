@@ -209,6 +209,9 @@ internal sealed class PaymentProviderEventConfiguration : IEntityTypeConfigurati
                 "CK_PaymentProviderEvents_Text",
                 "btrim(\"Provider\") <> '' AND btrim(\"ProviderEventId\") <> '' AND \"PayloadHash\" ~ " + PaymentSql.Hash);
             table.HasCheckConstraint(
+                "CK_PaymentProviderEvents_Reference",
+                "\"ProviderReference\" IS NULL OR (\"ProviderReference\" <> '' AND \"ProviderReference\" = btrim(\"ProviderReference\"))");
+            table.HasCheckConstraint(
                 "CK_PaymentProviderEvents_Status",
                 "\"ProcessingStatus\" IN ('Received', 'Processed', 'Ignored', 'Rejected') AND (\"SignatureValid\" OR \"ProcessingStatus\" = 'Rejected')");
         });
@@ -218,10 +221,16 @@ internal sealed class PaymentProviderEventConfiguration : IEntityTypeConfigurati
         builder.Property(providerEvent => providerEvent.ProviderEventId).HasMaxLength(PaymentFieldLimits.ProviderEventId).IsRequired();
         builder.Property(providerEvent => providerEvent.ReceivedAtUtc).HasColumnType("timestamp with time zone");
         builder.Property(providerEvent => providerEvent.PayloadHash).HasMaxLength(BookingFieldLimits.Sha256Hash).IsFixedLength().IsRequired();
+        builder.Property(providerEvent => providerEvent.ProviderReference).HasMaxLength(PaymentFieldLimits.ProviderReference);
         builder.Property(providerEvent => providerEvent.ProcessingStatus).HasConversion<string>().HasMaxLength(16).IsRequired();
 
         builder.HasIndex(providerEvent => new { providerEvent.Provider, providerEvent.ProviderEventId }).IsUnique();
         builder.HasIndex(providerEvent => providerEvent.AttemptId);
+
+        // PR16B: the inbox sweep reads only authenticated rows still Received, in (ReceivedAtUtc, Id) order; a partial index keeps that scan as small as the unprocessed backlog.
+        builder.HasIndex(providerEvent => new { providerEvent.ReceivedAtUtc, providerEvent.Id })
+            .HasDatabaseName("IX_PaymentProviderEvents_ReceivedAtUtc_Id_Received")
+            .HasFilter("\"ProcessingStatus\" = 'Received' AND \"SignatureValid\"");
 
         builder.HasOne<PaymentAttempt>()
             .WithMany()
