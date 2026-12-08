@@ -2074,6 +2074,10 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         .HasMaxLength(128)
                         .HasColumnType("character varying(128)");
 
+                    b.Property<string>("ProviderReference")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
                     b.Property<DateTimeOffset>("ReceivedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -2090,6 +2094,8 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                     b.ToTable("PaymentProviderEvents", null, t =>
                         {
                             t.HasCheckConstraint("CK_PaymentProviderEvents_Ids", "\"Id\" <> '00000000-0000-0000-0000-000000000000'::uuid AND (\"AttemptId\" IS NULL OR \"AttemptId\" <> '00000000-0000-0000-0000-000000000000'::uuid)");
+
+                            t.HasCheckConstraint("CK_PaymentProviderEvents_Reference", "\"ProviderReference\" IS NULL OR (\"ProviderReference\" <> '' AND \"ProviderReference\" = btrim(\"ProviderReference\"))");
 
                             t.HasCheckConstraint("CK_PaymentProviderEvents_Status", "\"ProcessingStatus\" IN ('Received', 'Processed', 'Ignored', 'Rejected') AND (\"SignatureValid\" OR \"ProcessingStatus\" = 'Rejected')");
 

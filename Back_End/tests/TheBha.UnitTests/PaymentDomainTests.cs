@@ -394,5 +394,17 @@ public sealed class PaymentDomainTests
         Assert.Throws<DomainException>(() => bad.MarkProcessed(null));
         Assert.Throws<DomainException>(() => new PaymentProviderEvent(Guid.NewGuid(), "fake", "evt-3", true, "short", Now));
         Assert.Throws<DomainException>(() => new PaymentProviderEvent(Guid.NewGuid(), "fake", " ", true, Hash, Now));
+        Assert.Null(good.ProviderReference);
+    }
+
+    [Fact]
+    public void A_provider_event_keeps_its_merchant_reference_exactly_or_has_none()
+    {
+        Assert.Equal("Ref_Mixed.Case-1", new PaymentProviderEvent(Guid.NewGuid(), "fake", "evt-1", true, Hash, Now, "Ref_Mixed.Case-1").ProviderReference);
+        Assert.Equal(new string('r', 64), new PaymentProviderEvent(Guid.NewGuid(), "fake", "evt-1", true, Hash, Now, new string('r', 64)).ProviderReference);
+        foreach (var refused in new[] { "", "  ", " ref", "ref ", "re\nf", new string('r', 65) })
+        {
+            Assert.Throws<DomainException>(() => new PaymentProviderEvent(Guid.NewGuid(), "fake", "evt-1", true, Hash, Now, refused));
+        }
     }
 }

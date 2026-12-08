@@ -29,7 +29,7 @@ public sealed class PaymentNotificationIntakeStoreTests(PostgreSqlWebApplication
     private Task<string> RowsTextAsync() =>
         ScalarAsync<string>(
             """
-            SELECT coalesce(string_agg("ProviderEventId" || '|' || "PayloadHash" || '|' || to_char("ReceivedAtUtc" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '|' || "ProcessingStatus" || '|' || "SignatureValid"::text || '|' || coalesce("AttemptId"::text, 'NULL'), ';' ORDER BY "ProviderEventId"), '') AS "Value"
+            SELECT coalesce(string_agg("ProviderEventId" || '|' || "PayloadHash" || '|' || to_char("ReceivedAtUtc" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '|' || "ProcessingStatus" || '|' || "SignatureValid"::text || '|' || coalesce("AttemptId"::text, 'NULL') || '|' || coalesce("ProviderReference", 'NULL'), ';' ORDER BY "ProviderEventId"), '') AS "Value"
             FROM "PaymentProviderEvents"
             """);
 
@@ -60,12 +60,12 @@ public sealed class PaymentNotificationIntakeStoreTests(PostgreSqlWebApplication
         var status = await AtAsync(FirstAt, () => ReceiveAsync(gateway, body, headers));
 
         Assert.Equal(PaymentNotificationIntakeStatus.Accepted, status);
-        Assert.Equal($"evt_one|{HashOf(body)}|2026-12-09T03:00:00.000000|Received|true|NULL", await RowsTextAsync());
+        Assert.Equal($"evt_one|{HashOf(body)}|2026-12-09T03:00:00.000000|Received|true|NULL|ref_synthetic", await RowsTextAsync());
         Assert.Equal(written, await WrittenAsync());
         Assert.Equal(0, gateway.Queries);
         var stored = await ScalarAsync<string>("""SELECT to_jsonb(e)::text AS "Value" FROM "PaymentProviderEvents" e""");
         Assert.DoesNotContain(headers[FakeNotificationGateway.SignatureHeader], stored);
-        Assert.DoesNotContain("ref_synthetic", stored);
+        Assert.Contains("ref_synthetic", stored); // the authenticated reference is the one thing of the body that is kept, exactly as received
         Assert.DoesNotContain(System.Text.Encoding.UTF8.GetString(body), stored);
     }
 
@@ -156,7 +156,7 @@ public sealed class PaymentNotificationIntakeStoreTests(PostgreSqlWebApplication
         Assert.Equal(2, barrier.Reached);
         var row = await RowsTextAsync();
         Assert.StartsWith($"evt_one|{HashOf(body)}|", row);
-        Assert.EndsWith("|Received|true|NULL", row);
+        Assert.EndsWith("|Received|true|NULL|ref_synthetic", row);
         Assert.Equal(1L, await RowsAsync());
     }
 
@@ -199,6 +199,68 @@ public sealed class PaymentNotificationIntakeStoreTests(PostgreSqlWebApplication
         Assert.Equal(1L, await RowsAsync());
         Assert.Equal(PaymentNotificationIntakeStatus.Duplicate, await ReceiveAsync(gateway, body, headers));
         Assert.Equal(1L, await RowsAsync());
+    }
+
+    [Fact]
+    public async Task The_reference_is_kept_exactly_and_a_signed_notification_without_a_storable_reference_is_rejected_and_writes_nothing()
+    {
+        await Factory.ResetDatabaseAsync();
+        var gateway = new FakeNotificationGateway();
+        var opens = new CountingConnections();
+
+        foreach (var reference in new string?[] { null, "", "   ", " ref_1", "ref_1 ", "ref\n1", new string('r', 65) })
+        {
+            var (body, headers) = gateway.Signed("evt_bad", reference);
+            Assert.Equal(PaymentNotificationIntakeStatus.Rejected, await ReceiveAsync(gateway, body, headers, opens));
+        }
+
+        Assert.Equal((0L, 0), (await RowsAsync(), opens.Opened));
+        var exact = "MixedCase.Ref_1-" + new string('Z', 48);
+        var (kept, keptHeaders) = gateway.Signed("evt_exact", exact);
+        Assert.Equal(PaymentNotificationIntakeStatus.Accepted, await ReceiveAsync(gateway, kept, keptHeaders));
+        Assert.Equal(exact, await ScalarAsync<string>("""SELECT "ProviderReference" AS "Value" FROM "PaymentProviderEvents" """));
+    }
+
+    [Fact]
+    public async Task A_replay_never_gives_a_row_written_before_the_reference_existed_a_reference()
+    {
+        await Factory.ResetDatabaseAsync();
+        await using (var connection = new NpgsqlConnection(Factory.ConnectionString))
+        {
+            await connection.OpenAsync();
+            await using var insert = new NpgsqlCommand(
+                """
+                INSERT INTO "PaymentProviderEvents" ("Id", "Provider", "ProviderEventId", "ReceivedAtUtc", "SignatureValid", "PayloadHash", "ProcessingStatus")
+                VALUES (gen_random_uuid(), 'fake-test', 'evt_old', '2026-12-01T00:00:00Z', true, repeat('a', 64), 'Received')
+                """, connection);
+            await insert.ExecuteNonQueryAsync();
+        }
+
+        var old = await RowsTextAsync();
+        var gateway = new FakeNotificationGateway();
+        var (body, headers) = gateway.Signed("evt_old", "ref_late");
+
+        Assert.Equal(PaymentNotificationIntakeStatus.Duplicate, await AtAsync(FirstAt, () => ReceiveAsync(gateway, body, headers)));
+
+        Assert.Equal(old, await RowsTextAsync());
+        Assert.EndsWith("|Received|true|NULL|NULL", old);
+    }
+
+    [Fact]
+    public async Task Two_requests_with_one_event_id_and_different_references_at_once_keep_one_row_whole_from_one_of_them()
+    {
+        await Factory.ResetDatabaseAsync();
+        var gateway = new FakeNotificationGateway();
+        var (bodyA, headersA) = gateway.Signed("evt_one", "ref_a");
+        var (bodyB, headersB) = gateway.Signed("evt_one", "ref_b");
+        var barrier = new BeforeInsertBarrier(2);
+
+        var outcomes = await Task.WhenAll(ReceiveAsync(gateway, bodyA, headersA, barrier), ReceiveAsync(gateway, bodyB, headersB, barrier));
+
+        Assert.Equal([PaymentNotificationIntakeStatus.Accepted, PaymentNotificationIntakeStatus.Duplicate], outcomes.Order().ToArray());
+        Assert.Equal(1L, await RowsAsync());
+        var row = (await RowsTextAsync()).Split('|');
+        Assert.Contains((row[1], row[^1]), new[] { (HashOf(bodyA), "ref_a"), (HashOf(bodyB), "ref_b") }); // hash and reference come from the same request
     }
 
     private static PostgresException UniqueViolation(string constraint) =>
