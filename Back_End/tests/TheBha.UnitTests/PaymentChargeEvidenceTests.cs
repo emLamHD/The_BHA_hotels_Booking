@@ -16,7 +16,6 @@ public sealed class PaymentChargeEvidenceTests
     [InlineData(" VND", true)]
     [InlineData("VND ", true)]
     [InlineData("a b", true)]
-    [InlineData("😀", true)] // a paired surrogate: one emoji
     [InlineData("", false)]
     [InlineData("   ", false)]
     [InlineData("\t", false)]
@@ -25,6 +24,16 @@ public sealed class PaymentChargeEvidenceTests
     [InlineData("A\u007FB", false)]
     public void CanStore_accepts_padded_text_and_refuses_empty_white_space_control_characters_and_unpaired_surrogates(string value, bool expected) =>
         Assert.Equal(expected, PaymentChargeEvidence.CanStore(value, 16));
+
+    /// <summary>The value is built here, not passed as test data: an emoji in InlineData reaches the test's display name, which the build lists in one spelling and the run reports in another (escaped surrogates), and the CI name gate counts that as two tests.</summary>
+    [Fact]
+    public void CanStore_accepts_a_valid_surrogate_pair_built_in_code_within_the_limit()
+    {
+        var emoji = "" + (char)0xD83D + (char)0xDE00;
+
+        Assert.Equal("\U0001F600", emoji); // the very value the removed InlineData row carried
+        Assert.True(PaymentChargeEvidence.CanStore(emoji, 16));
+    }
 
     [Fact]
     public void CanStore_refuses_unpaired_surrogates_built_in_code_because_test_data_serialisation_would_repair_them()
