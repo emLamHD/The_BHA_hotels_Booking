@@ -750,10 +750,21 @@ public sealed class BookingHoldConfirmationApiTests(PostgreSqlWebApplicationFact
             request.Headers.Add(csrf.HeaderName, csrf.Token);
             var operation = client.SendAsync(request, cancellation.Token);
 
-            // The request must be the one holding its own transition lock (not
-            // the blocker, which never touches that key), and it must still be
-            // waiting on the inventory lock the blocker holds.
-            await WaitUntilLockIsHeldAsync(transitionLock, TimeSpan.FromSeconds(10));
+            // Cancel only once the request's backend is parked behind the
+            // blocker's inventory lock. A cancel that reaches a backend before
+            // the statement does can be ignored by PostgreSQL; Npgsql may then
+            // give up only on the client side after its 2 s cancellation
+            // timeout, leaving that backend holding its transition lock until
+            // the blocker lets go. This was shown with an artificially delayed
+            // data path; it is not established as the cause of any CI failure.
+            var requestPid = await WaitUntilBackendIsBlockedByAsync(
+                blockerConnection.ProcessID,
+                TimeSpan.FromSeconds(10));
+            // That very backend holds its own transition lock (the blocker never
+            // touches that key) and waits on the inventory lock the blocker holds.
+            await AssertAdvisoryLockAsync(requestPid, transitionLock, granted: true);
+            await AssertAdvisoryLockAsync(requestPid, inventoryLock, granted: false);
+            await AssertAdvisoryLockAsync(blockerConnection.ProcessID, inventoryLock, granted: true);
             Assert.False(await CanAcquireAdvisoryLockAsync(inventoryLock));
 
             cancellation.Cancel();
@@ -986,6 +997,64 @@ public sealed class BookingHoldConfirmationApiTests(PostgreSqlWebApplicationFact
 
         throw new TimeoutException(
             "The confirmation operation did not acquire the expected advisory lock.");
+    }
+
+    private async Task<int> WaitUntilBackendIsBlockedByAsync(int blockerProcessId, TimeSpan timeout)
+    {
+        await using var connection = new NpgsqlConnection(factory.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText =
+            "SELECT pid FROM pg_stat_activity " +
+            "WHERE datname = current_database() AND wait_event_type = 'Lock' " +
+            "AND wait_event = 'advisory' AND @blocker = ANY(pg_blocking_pids(pid))";
+        command.Parameters.AddWithValue("blocker", blockerProcessId);
+        var deadline = DateTimeOffset.UtcNow.Add(timeout);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            var waiting = new List<int>();
+            await using (var reader = await command.ExecuteReaderAsync())
+            {
+                while (await reader.ReadAsync())
+                {
+                    waiting.Add(reader.GetInt32(0));
+                }
+            }
+
+            if (waiting.Count > 0)
+            {
+                return Assert.Single(waiting);
+            }
+
+            await Task.Delay(50);
+        }
+
+        throw new TimeoutException(
+            "The confirmation operation never waited on the blocker's advisory lock.");
+    }
+
+    private async Task AssertAdvisoryLockAsync(int processId, long lockKey, bool granted)
+    {
+        await using var connection = new NpgsqlConnection(factory.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        // An advisory lock key is stored split in two: classid is its high and
+        // objid its low 32 bits.
+        command.CommandText =
+            "SELECT granted FROM pg_locks " +
+            "WHERE locktype = 'advisory' AND pid = @pid AND classid = @classId AND objid = @objectId";
+        command.Parameters.AddWithValue("pid", processId);
+        command.Parameters.Add(new NpgsqlParameter("classId", NpgsqlTypes.NpgsqlDbType.Oid)
+        {
+            Value = (uint)((ulong)lockKey >> 32)
+        });
+        command.Parameters.Add(new NpgsqlParameter("objectId", NpgsqlTypes.NpgsqlDbType.Oid)
+        {
+            Value = (uint)((ulong)lockKey & uint.MaxValue)
+        });
+        var actual = await command.ExecuteScalarAsync();
+        Assert.NotNull(actual);
+        Assert.Equal(granted, (bool)actual);
     }
 
     private async Task WaitUntilLockIsAvailableAsync(long lockKey, TimeSpan timeout)
