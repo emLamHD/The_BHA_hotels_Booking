@@ -56,6 +56,6 @@ public sealed class PaymentNotificationIntake(IPaymentGateway gateway, IPaymentP
     }
 
     /// <summary>Not blank, not padded (the domain trims, so a padded id would be stored as another text and merge with the plain one), no control characters, within the column.</summary>
-    private static bool IsStorable(string? value, int maximumLength) =>
+    internal static bool IsStorable(string? value, int maximumLength) =>
         value is { Length: > 0 } && value.Length <= maximumLength && string.Equals(value, value.Trim(), StringComparison.Ordinal) && !value.Any(char.IsControl);
 }
