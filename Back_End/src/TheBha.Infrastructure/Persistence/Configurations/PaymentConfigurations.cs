@@ -227,6 +227,11 @@ internal sealed class PaymentProviderEventConfiguration : IEntityTypeConfigurati
         builder.HasIndex(providerEvent => new { providerEvent.Provider, providerEvent.ProviderEventId }).IsUnique();
         builder.HasIndex(providerEvent => providerEvent.AttemptId);
 
+        // PR16B: the inbox sweep reads only authenticated rows still Received, in (ReceivedAtUtc, Id) order; a partial index keeps that scan as small as the unprocessed backlog.
+        builder.HasIndex(providerEvent => new { providerEvent.ReceivedAtUtc, providerEvent.Id })
+            .HasDatabaseName("IX_PaymentProviderEvents_ReceivedAtUtc_Id_Received")
+            .HasFilter("\"ProcessingStatus\" = 'Received' AND \"SignatureValid\"");
+
         builder.HasOne<PaymentAttempt>()
             .WithMany()
             .HasForeignKey(providerEvent => providerEvent.AttemptId)

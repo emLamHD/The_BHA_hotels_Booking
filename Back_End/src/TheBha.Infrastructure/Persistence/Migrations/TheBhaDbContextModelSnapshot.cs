@@ -2091,6 +2091,10 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                     b.HasIndex("Provider", "ProviderEventId")
                         .IsUnique();
 
+                    b.HasIndex("ReceivedAtUtc", "Id")
+                        .HasDatabaseName("IX_PaymentProviderEvents_ReceivedAtUtc_Id_Received")
+                        .HasFilter("\"ProcessingStatus\" = 'Received' AND \"SignatureValid\"");
+
                     b.ToTable("PaymentProviderEvents", null, t =>
                         {
                             t.HasCheckConstraint("CK_PaymentProviderEvents_Ids", "\"Id\" <> '00000000-0000-0000-0000-000000000000'::uuid AND (\"AttemptId\" IS NULL OR \"AttemptId\" <> '00000000-0000-0000-0000-000000000000'::uuid)");
