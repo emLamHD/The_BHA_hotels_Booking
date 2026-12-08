@@ -1,7 +1,7 @@
 # ADR 0012: Late online money, refunds, and cancellation of online-paid reservations (S2 D5, D8, D12)
 
-- Status: **Accepted by delegation.** OC decided D5, D8 and D12 on 2026-12-07 under the Owner's delegation (OC directive to the Owner, recorded by work item `BHA-CHECKOUT-001-PR15C2-DOCS-CLOSEOUT`). The Owner keeps the right to reopen any of them. **Nothing below is implemented**: the runtime has no webhook, no Tx D, no refund path and no change to self-cancel. The Owner keeps the pilot OFF. In the source of #207, `Booking:OnlinePayment:PropertyIds` defaults to empty and the application registers no checkout provider. The effective configuration of any deployed environment has not been verified.
-- Date: 2026-12-07
+- Status: **Accepted by delegation.** OC decided D5, D8 and D12 on 2026-12-07 under the Owner's delegation (OC directive to the Owner, recorded by work item `BHA-CHECKOUT-001-PR15C2-DOCS-CLOSEOUT`). The Owner keeps the right to reopen any of them. **Nothing below is implemented**: the runtime has no webhook, no Tx D, no refund path and no change to self-cancel. The Owner keeps the pilot OFF. In the source of #207, `Booking:OnlinePayment:PropertyIds` defaults to empty and the application registers no checkout provider. The effective configuration of any deployed environment has not been verified. **Amendment 1 (2026-12-08)** replaces only the condition under which PR16 may start; see the section below. D5, D8 and D12 are unchanged.
+- Date: 2026-12-07 (Amendment 1: 2026-12-08)
 - Related: `docs/design/BHA-CHECKOUT-001-S2-online-payment-design.md` (§2, §4.4–§4.9, §5), ADR 0005 (commercial commitment vs physical allocation), ADR 0007 (Staff identity and Property memberships), `docs/governance/RULES.md` §2.1. This ADR adds **no permission, role, column or table**; a Manager permission for refunds is PR18 work and will amend ADR 0007 then.
 
 ## Context
@@ -46,7 +46,7 @@ The S2 design listed D5, D8 and D12 as `[OPEN]` with a proposal each, and blocke
 - A provider is chosen (D9) and confirms lookup/reconciliation beyond the window and how refunds work (the gateway may refuse or fail a refund, and an original-method refund may be unsupported).
 - Each Property's published cancellation and no-show terms exist and are stored as the snapshot D8 refers to.
 - The consumer-protection obligations that apply to deposits and refunds are reviewed (`[UNVERIFIED]`, as in S2 §2.2).
-- O4 (the advisory-lock timeout seen once in CI of #199) is understood: PR16 is **not started while O4 is open** (S2 §4.5).
+- ~~O4 (the advisory-lock timeout seen once in CI of #199) is understood: PR16 is **not started while O4 is open** (S2 §4.5).~~ **Superseded on 2026-12-08 by Amendment 1** for development and testing only: O4 stays `OPEN` and is **not** understood, but PR16 may be developed and tested under the conditions of Amendment 1. Anything beyond that (real provider, deployed environment, rollout) is still gated as the other bullets say.
 - Pilot rollout, merchant onboarding and the real adapter remain separate decisions of the Owner.
 
 ## Rationale and sources
@@ -56,5 +56,24 @@ OC's rationale is that the processors' public documentation separates the settle
 ## Consequences
 
 - S2 §2.2 no longer lists D5, D8 and D12; §2.1, §4.6, §4.7, §4.9 and §5 refer here.
-- The PR16 MEP must take the 7-day window, the boundary rule and the D12 contract change from this ADR, and must still wait for O4.
+- The PR16 MEP must take the 7-day window, the boundary rule and the D12 contract change from this ADR. ~~It must still wait for O4.~~ Superseded on 2026-12-08: it must instead meet the activation conditions and stop conditions of Amendment 1.
 - A different rule needs a new ADR (or an amendment) and Owner approval; none of these rules is encoded in code yet.
+
+## Amendment 1 (2026-12-08): conditional development of PR16 while O4 and the payment 500/500 stay open
+
+**Authority.** Decision of OC under the Owner's delegation (work item `BHA-CHECKOUT-001-PR16-CONDITIONAL-DEVELOPMENT-DOCS`). The Owner keeps the right to reopen it, and keeps Ready, merge and branch cleanup (`docs/governance/RULES.md`). This amendment changes **no** rule of D5, D8 or D12 and adds no permission, role, column or table.
+
+**State of the two risks (neither is fixed or closed).**
+
+| Risk | Status | What exists |
+|---|---|---|
+| O4: advisory-lock timeout in `BookingHoldConfirmationApiTests.Cancelling_the_request_releases_its_own_hold_transition_lock`, seen in CI runs `47335796554` (#199) and `47955528714` (push of the #208 merge) | **`OPEN` - `ROOT_CAUSE_UNPROVEN`** | #209 (merge `74d95a60799d4ed82249fb744b044c89dab1eab6`) synchronises the **test**: it cancels only once the request's backend is parked behind the blocker's inventory lock. A local timeline diagnostic on that baseline (PostgreSQL 18.3 isolated, 10 timeline runs, 5 runs of the real method) did **not** reproduce a failure. Green CI and a non-reproduction are test evidence, not an explanation of the two historical timeouts. |
+| Payment `500/500` in `PaymentAttemptHttpTests`, concurrent create with one key, CI run `47976760896` attempt 1 | **`OPEN` - `CI_CAUSE_UNCONFIRMED`** | A local probe once logged an MVC model-validation exception before the action; its raw log was lost, and the CI run has no server exception to link the two. #210 (merge `4e4d6f7ac3e3ed17ffe7bdd578816d5beae532b7`) adds a collector to that test that records, per response, the trace id and the filtered exception the host logged. It has not run on a real failure. There is no ground to change the DTO, warm up metadata or upgrade the runtime on that hypothesis alone. |
+
+**Exception granted.** PR16 may be **developed and tested** with the **fake gateway**, in an **isolated environment**, with **synthetic data only**. The pilot stays **OFF**. A real provider (D9), merchant onboarding, any deployment to a real environment and any rollout still need **their own decision of the Owner**.
+
+**Stop conditions of the PR16 work.** If O4 or the payment `500/500` happens again, or any required gate fails, the PR16 work item stops and OC is informed before it continues. The first attempt of the failing run is kept; nothing is rerun to get a green result, and no gate is skipped or loosened. For O4, keep the cancellation, rollback and lock-release timeline if one exists. For payment, keep the filtered collector output.
+
+**What stays as it was.** D5, D8 and D12, the PR16/PR18 boundary and the acceptance criteria in S2 §5 and §6 are unchanged.
+
+**Activation.** PR16 starts only after this documentation PR is reviewed and merged by the Owner, the push CI on `develop` is green 7/7 on that exact merge SHA, and OC issues a separate PR16 MEP on the verified baseline. This amendment does not start PR16.
