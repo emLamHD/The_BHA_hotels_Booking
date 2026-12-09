@@ -756,6 +756,61 @@ public sealed class PaymentChargeSettlementStoreTests(PostgreSqlWebApplicationFa
         Assert.Equal("commit", log.Events[^1]);
     }
 
+    [Fact]
+    public async Task Settling_exactly_at_the_Hold_expiry_with_stock_takes_the_late_money_path_and_settles()
+    {
+        var attempt = await ReadyAsync();
+
+        var result = await SettleAsync("txn_1", attempt.ExpiresAtUtc);
+
+        Assert.Equal(PaymentChargeSettlementStatus.Settled, result.Status);
+        Assert.Equal(PaymentChargeEligibilityStatus.EligibleLateMoney, result.Eligibility!.Status); // at the instant of expiry the Hold is no longer valid
+    }
+
+    [Fact]
+    public async Task Tx_C1_storing_the_session_after_the_settlement_keeps_the_attempt_Confirmed_and_adds_no_booking()
+    {
+        var attempt = await ReadyAsync(); // money arrived before the session was stored: the attempt is still Initiated
+        var settled = await SettleAsync("txn_1", Observed);
+        Assert.Equal(PaymentChargeSettlementStatus.Settled, settled.Status);
+
+        var c1 = await SessionAsync(attempt.AttemptId, Observed.AddMinutes(3), "fsess_late");
+
+        Assert.Equal(PaymentSessionRecordStatus.Recorded, c1.Status);
+        Assert.Equal(PaymentAttemptStatus.Confirmed, c1.Attempt!.Status);
+        Assert.Equal($"Confirmed|{settled.ReservationId}", await AttemptRowAsync(attempt.AttemptId));
+        Assert.Equal("fsess_late", await ScalarAsync<string>($"""SELECT "ProviderSessionRef" AS "Value" FROM "PaymentAttempts" WHERE "Id" = '{attempt.AttemptId}' """));
+        Assert.Equal(1, await CountAsync("Reservations"));
+        Assert.Equal(2, await CountAsync("FolioEntries"));
+        Assert.Equal(1, await CountAsync("EmailOutboxEvents"));
+        Assert.Equal(PaymentChargeSettlementStatus.AlreadySettled, (await SettleAsync("txn_1", Observed.AddMinutes(4))).Status);
+    }
+
+    [Fact]
+    public async Task Tx_C1_and_Tx_D_racing_for_the_same_attempt_lock_end_with_one_reservation_and_a_Confirmed_attempt_whichever_goes_first()
+    {
+        var attempt = await ReadyAsync();
+        var key = BookingAdvisoryLockKeys.ForPaymentAttempt(attempt.AttemptId);
+        await using var connection = new NpgsqlConnection(Factory.ConnectionString);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        await using (var hold = new NpgsqlCommand($"SELECT pg_advisory_xact_lock({key})", connection, transaction)) await hold.ExecuteNonQueryAsync();
+
+        var settle = SettleAsync("txn_1", Observed.AddMinutes(3));
+        var c1 = SessionAsync(attempt.AttemptId, Observed.AddMinutes(3), "fsess_race");
+        await WaitForWaitersAsync(key, 2); // both parked on the attempt's lock: real contention
+        await transaction.CommitAsync();
+        await Task.WhenAll(settle, c1);
+        var (settled, session) = (await settle, await c1);
+
+        Assert.Equal(PaymentChargeSettlementStatus.Settled, settled.Status);
+        Assert.Equal(PaymentSessionRecordStatus.Recorded, session.Status);
+        Assert.Equal($"Confirmed|{settled.ReservationId}", await AttemptRowAsync(attempt.AttemptId));
+        Assert.Equal("fsess_race", await ScalarAsync<string>($"""SELECT "ProviderSessionRef" AS "Value" FROM "PaymentAttempts" WHERE "Id" = '{attempt.AttemptId}' """));
+        Assert.Equal((1L, 2L, 1L), (await CountAsync("Reservations"), await CountAsync("FolioEntries"), await CountAsync("EmailOutboxEvents")));
+        await AssertQuietAsync();
+    }
+
     private async Task WaitForWaitersAsync(long key, long waiters)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
