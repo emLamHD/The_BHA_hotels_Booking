@@ -347,4 +347,44 @@ public sealed class PaymentChargeCaptureTests
 
         Assert.Equal(expected, Assert.Single(result.Entries).Outcome);
     }
+
+    // ---------- PR16G: the provider's paid-at ----------
+
+    [Fact]
+    public async Task The_observation_carries_the_providers_paid_at_in_UTC_and_the_time_the_capture_observed_stays_its_own()
+    {
+        var paid = DateTimeOffset.Parse("2026-12-09T09:58:00+07:00");
+        var (capture, store, _, _) = Build();
+
+        await capture.CaptureAsync(Looked(Charge() with { ProviderPaidAtUtc = paid }, Charge("tx-2")), CancellationToken.None);
+
+        Assert.Equal(DateTimeOffset.Parse("2026-12-09T02:58:00Z"), store.Seen[0].ProviderPaidAtUtc);
+        Assert.Equal(TimeSpan.Zero, store.Seen[0].ProviderPaidAtUtc!.Value.Offset);
+        Assert.Null(store.Seen[1].ProviderPaidAtUtc);
+        Assert.All(store.Seen, seen => Assert.Equal(T0, seen.ObservedAtUtc));
+    }
+
+    [Fact]
+    public async Task Two_different_paid_ats_for_one_id_reach_the_store_as_a_conflict_that_keeps_the_first()
+    {
+        var first = DateTimeOffset.Parse("2026-12-09T02:58:00Z");
+        var (capture, store, _, _) = Build();
+
+        await capture.CaptureAsync(Looked(Charge() with { ProviderPaidAtUtc = first }, Charge() with { ProviderPaidAtUtc = first.AddSeconds(5) }), CancellationToken.None);
+
+        var seen = Assert.Single(store.Seen);
+        Assert.True(seen.Conflicting);
+        Assert.False(seen.ChargeGrounded);
+        Assert.Equal(first, seen.ProviderPaidAtUtc);
+    }
+
+    [Fact]
+    public async Task A_paid_at_recorded_by_the_store_is_reported_as_its_own_outcome()
+    {
+        var (capture, _, _, _) = Build(script: [PaymentChargeRecordStatus.ProviderPaidAtRecorded]);
+
+        var result = await capture.CaptureAsync(Looked(Charge() with { ProviderPaidAtUtc = DateTimeOffset.Parse("2026-12-09T02:58:00Z") }), CancellationToken.None);
+
+        Assert.Equal(PaymentChargeCaptureOutcome.ProviderPaidAtRecorded, Assert.Single(result.Entries).Outcome);
+    }
 }

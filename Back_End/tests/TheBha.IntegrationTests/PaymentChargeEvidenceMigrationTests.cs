@@ -176,4 +176,88 @@ public sealed partial class ReservationCheckInMigrationTests
         await Migrator(context).MigrateAsync(UnrecordableMigration); // and the chain goes forward again
         Assert.Equal(kept, await EvidenceRowsAsync());
     }
+
+    // ---------- BHA-CHECKOUT-001-PR16G: AddPaymentChargeEvidenceProviderPaidAt ----------
+
+    private const string PaidAtMigration = "20261209052245_AddPaymentChargeEvidenceProviderPaidAt";
+
+    /// <summary>The evidence rows as they were before PR16G: the same text with the new column taken out (removing a key that is not there changes nothing).</summary>
+    private Task<string> EvidenceCoreRowsAsync() =>
+        ScalarAsync<string>("""SELECT count(*) || ':' || coalesce(md5(string_agg((to_jsonb(e) - 'ProviderPaidAtUtc')::text, '|' ORDER BY "ProviderTransactionId")), '') FROM "PaymentChargeEvidence" e""");
+
+    private static string PaidAtRowSql(string transactionId, string paidAtSql) =>
+        $"""
+        INSERT INTO "PaymentChargeEvidence" ("Id", "Provider", "ProviderTransactionId", "ProviderReference", "ReportedAmount", "ReportedCurrency", "ReportedMerchant", "ReviewReasons", "FirstObservedAtUtc", "ConflictObservedAtUtc", "ProviderPaidAtUtc")
+        VALUES (gen_random_uuid(), 'fake-test', '{transactionId}', 'ref-1', 1000000, 'VND', 'merchant-synthetic', 0, '2026-12-09T03:00:00Z', NULL, {paidAtSql})
+        """;
+
+    [Fact]
+    public async Task PaidAt_Up_adds_exactly_one_nullable_column_keeps_every_old_row_and_invents_no_mark()
+    {
+        await using var context = CreateContext();
+        await Migrator(context).MigrateAsync(UnrecordableMigration);
+        Assert.Null(await RawAsync(_connectionString, EvidenceRow("old-1")));
+        Assert.Null(await RawAsync(_connectionString, EvidenceRowSql("old-dropped", "NULL", "'m'", "16")));
+        Assert.Null(await RawAsync(_connectionString, EvidenceRow("old-conflict", review: "1", conflict: "'2026-12-09T03:00:00Z'")));
+        var before = await CatalogItemsAsync();
+        var rows = await EvidenceCoreRowsAsync();
+
+        await Migrator(context).MigrateAsync(PaidAtMigration);
+
+        var after = await CatalogItemsAsync();
+        Assert.Empty(before.Except(after)); // nothing was removed or changed
+        Assert.Equal("col|PaymentChargeEvidence|ProviderPaidAtUtc|timestamp with time zone|YES", Assert.Single(after.Except(before))); // and exactly one nullable column was added: no constraint, index or other table
+        Assert.Equal(rows, await EvidenceCoreRowsAsync());
+        Assert.Equal(3L, await ScalarAsync<long>("""SELECT count(*) FROM "PaymentChargeEvidence" WHERE "ProviderPaidAtUtc" IS NULL""")); // no backfill, and no default
+        Assert.Equal("none", await ScalarAsync<string>("""SELECT coalesce(column_default, 'none') FROM information_schema.columns WHERE table_name = 'PaymentChargeEvidence' AND column_name = 'ProviderPaidAtUtc'"""));
+        Assert.False(context.Database.HasPendingModelChanges()); // the migration and the model agree
+
+        Assert.Null(await RawAsync(_connectionString, PaidAtRowSql("new-marked", "'2026-12-09T02:57:13.123456Z'")));
+        Assert.Null(await RawAsync(_connectionString, PaidAtRowSql("new-unmarked", "NULL")));
+        Assert.Equal("2026-12-09T02:57:13.123456", await ScalarAsync<string>("""SELECT to_char("ProviderPaidAtUtc" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'new-marked'"""));
+    }
+
+    [Fact]
+    public async Task PaidAt_Down_is_refused_while_a_mark_is_stored_cannot_pass_an_open_writer_and_otherwise_drops_the_column_and_keeps_the_earlier_migrations()
+    {
+        await using var context = CreateContext();
+        await Migrator(context).MigrateAsync(UnrecordableMigration);
+        var earlierSchema = await CatalogAsync();
+        Assert.Null(await RawAsync(_connectionString, EvidenceRow("old-1")));
+        await Migrator(context).MigrateAsync(PaidAtMigration);
+        Assert.Null(await RawAsync(_connectionString, PaidAtRowSql("marked", "'2026-12-09T02:57:13Z'")));
+        Assert.Null(await RawAsync(_connectionString, PaidAtRowSql("unmarked", "NULL")));
+        var withMark = (Catalog: await CatalogAsync(), Rows: await EvidenceRowsAsync());
+
+        var refused = await Assert.ThrowsAsync<PostgresException>(() => Migrator(context).MigrateAsync(UnrecordableMigration));
+
+        Assert.Contains("Cannot downgrade AddPaymentChargeEvidenceProviderPaidAt", refused.MessageText);
+        Assert.Equal(withMark, (await CatalogAsync(), await EvidenceRowsAsync())); // schema and data untouched: the stored mark is not lost
+        Assert.Contains(PaidAtMigration, await context.Database.GetAppliedMigrationsAsync());
+
+        Assert.Null(await RawAsync(_connectionString, """DELETE FROM "PaymentChargeEvidence" WHERE "ProviderTransactionId" = 'marked' """)); // the test's own marked row goes
+        await using (var writer = new NpgsqlConnection(_connectionString))
+        {
+            await writer.OpenAsync();
+            await using var transaction = await writer.BeginTransactionAsync();
+            await using (var command = new NpgsqlCommand(PaidAtRowSql("racing", "NULL"), writer, transaction)) await command.ExecuteNonQueryAsync();
+            var schema = await CatalogAsync();
+            var blocked = await Assert.ThrowsAsync<PostgresException>(() => Migrator(context).MigrateAsync(UnrecordableMigration));
+            Assert.Equal(PostgresErrorCodes.LockNotAvailable, blocked.SqlState);
+            Assert.Equal(schema, await CatalogAsync());
+            await transaction.RollbackAsync();
+        }
+
+        var kept = await EvidenceCoreRowsAsync();
+        await Migrator(context).MigrateAsync(UnrecordableMigration);
+
+        Assert.DoesNotContain(PaidAtMigration, await context.Database.GetAppliedMigrationsAsync());
+        Assert.Contains(UnrecordableMigration, await context.Database.GetAppliedMigrationsAsync());
+        Assert.Equal(earlierSchema, await CatalogAsync()); // the schema after Down is the schema before Up
+        Assert.Equal(kept, await EvidenceCoreRowsAsync());
+        Assert.Equal(0L, await ScalarAsync<long>("""SELECT count(*) FROM information_schema.columns WHERE table_name = 'PaymentChargeEvidence' AND column_name = 'ProviderPaidAtUtc'"""));
+
+        await Migrator(context).MigrateAsync(PaidAtMigration); // and the chain goes forward again, still with no mark
+        Assert.Equal(kept, await EvidenceCoreRowsAsync());
+    }
 }
