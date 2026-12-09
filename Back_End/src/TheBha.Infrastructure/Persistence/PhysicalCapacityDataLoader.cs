@@ -87,6 +87,8 @@ internal static class PhysicalCapacityDataLoader
     /// and PMS-BE-001.2-C1 added it to mutation final-capacity validation
     /// (<see cref="RoomOccupancySegmentMutationSupport.ValidateFinalCapacityAsync"/>),
     /// which previously omitted Hold demand entirely.
+    /// <paramref name="excludeHoldId"/> (BHA-CHECKOUT-001-PR16F) leaves one Hold out by id, never by subtracting its nights: a payment attempt asks what stock its own stay needs without counting the Hold that
+    /// holds it. Null (every other caller) runs the query as it always did.
     /// </summary>
     public static async Task<IReadOnlyDictionary<(Guid RoomTypeId, DateOnly StayDate), int>> LoadActiveHoldDemandAsync(
         TheBhaDbContext dbContext,
@@ -94,14 +96,21 @@ internal static class PhysicalCapacityDataLoader
         DateOnly checkIn,
         DateOnly checkOut,
         DateTimeOffset utcNow,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? excludeHoldId = null)
     {
-        var rows = await dbContext.InventoryHolds
+        var holds = dbContext.InventoryHolds
             .AsNoTracking()
             .Where(hold =>
                 hold.PropertyId == propertyId &&
                 hold.Status == BookingHoldStatus.Active &&
-                hold.ExpiresAtUtc > utcNow)
+                hold.ExpiresAtUtc > utcNow);
+        if (excludeHoldId is { } own)
+        {
+            holds = holds.Where(hold => hold.Id != own);
+        }
+
+        var rows = await holds
             .SelectMany(hold => hold.Items)
             .SelectMany(item => item.Nights, (item, night) => new { item.RoomTypeId, night.StayDate })
             .Where(row => row.StayDate >= checkIn && row.StayDate < checkOut)
