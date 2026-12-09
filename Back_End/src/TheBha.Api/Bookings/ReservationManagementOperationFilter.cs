@@ -40,12 +40,12 @@ public sealed class ReservationManagementOperationFilter : IOperationFilter
                 operation.Summary = "Cancel a Direct reservation the caller manages";
                 operation.Description =
                     "No request body. Access is the exact signed-in owner (the account acts alone: a management cookie in the same request is ignored), or a valid management session cookie of this very reservation; the booking access " +
-                    "token header, the link secret and anything in a body or query are never read. Only for a Direct pay-at-property reservation at a Property listed in Booking:ReservationManagement:SelfCancel:PropertyIds " +
+                    "token header, the link secret and anything in a body or query are never read. Only for a Direct reservation that was not paid online, at a Property listed in Booking:ReservationManagement:SelfCancel:PropertyIds " +
                     "(default empty = off) and still active: otherwise 404, as for an account that does not own it. A guest without a valid session: 401 reservation.manage-session-invalid. " +
                     "204 when this request cancelled it and when it was already cancelled (a replay: the first cancellation's time, reason and audit are kept, even past the cut-off). " +
                     "409 reservation.not-cancellable: checked in, ended as a no-show, or the cancellation cut-off has passed (the stored cut-off if the booking has one, otherwise the Property-local check-in date; an approved " +
                     "arrival extension or the guest's estimate never moves it). The fixed reason is \"The booking was cancelled by the customer.\". One transaction releases the stock and assignments and records the Public Calendar " +
-                    "activity; no fee, refund, folio entry or e-mail. Read the state back with GET. Antiforgery token required. Cache-Control: no-store.";
+                    "activity; no fee, refund, folio entry or e-mail. A reservation paid online is never cancelled here: once access is proven (before any replay, and after a guest's expired session is refused as 401) the answer is 409 reservation.online-self-cancel-unavailable with a fixed message to contact the property, and nothing is written; GET reports canSelfCancel=false for it. Read the state back with GET. Antiforgery token required. Cache-Control: no-store.";
                 break;
             case nameof(ReservationManagementController.RequestArrival):
                 operation.Summary = "Request an early check-in or an after-hours arrival (received, not approved)";

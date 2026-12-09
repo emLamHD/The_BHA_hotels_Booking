@@ -49,7 +49,10 @@ public sealed class ReservationLifecycleOperationFilter : IOperationFilter
                 "succeeds only while the server-derived Property-local date is strictly earlier " +
                 "than check-in; at or after that local date the request returns 409. A Cancelled " +
                 "Reservation replay returns the original cancellation timestamp and reason " +
-                "unchanged, even after the cutoff.",
+                "unchanged, even after the cutoff. A Reservation paid online is never cancelled here: " +
+                "once ownership is proven (before any replay) the request returns 409 " +
+                "reservation.online-self-cancel-unavailable with a fixed message to contact the property, " +
+                "and nothing is written.",
             _ =>
                 "Ownership is proved by the existing customer cookie session or by the opaque " +
                 "booking access token originally returned once on Hold creation. Neither the " +

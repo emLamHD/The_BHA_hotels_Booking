@@ -185,6 +185,10 @@ public sealed class ReservationsController(
                 statusCode: StatusCodes.Status409Conflict,
                 title: "Reservation cannot be cancelled",
                 detail: result.Error),
+            ReservationCancellationStatus.OnlineSelfCancelUnavailable => Problem(
+                statusCode: StatusCodes.Status409Conflict,
+                title: "Online self-cancel unavailable",
+                detail: result.Error),
             ReservationCancellationStatus.NotFound => Problem(
                 statusCode: StatusCodes.Status404NotFound,
                 title: "Reservation not found",

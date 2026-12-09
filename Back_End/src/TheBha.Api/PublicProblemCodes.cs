@@ -70,6 +70,8 @@ public static class PublicProblemCodes
         ("Booking Hold cannot be confirmed", null, "hold.not-confirmable"),
         ("Booking Hold cannot be cancelled", null, "hold.not-cancellable"),
         ("Reservation cannot be cancelled", null, "reservation.not-cancellable"),
+        // BHA-CHECKOUT-001-PR16I (ADR 0012 D12): a reservation paid online is not cancelled by its guest or owner; one fixed detail, the title is chosen from a status.
+        ("Online self-cancel unavailable", null, "reservation.online-self-cancel-unavailable"),
 
         // BHA-CHECKOUT-001-PR05: intake switches (a new Hold or a new Direct Reservation)
         ("Booking closed", null, "booking.closed"),
