@@ -23,7 +23,8 @@ public static class PaymentAttemptStatusRules
 {
     private static readonly Dictionary<PaymentAttemptStatus, PaymentAttemptStatus[]> Edges = new()
     {
-        [PaymentAttemptStatus.Initiated] = [PaymentAttemptStatus.AwaitingPayment, PaymentAttemptStatus.Confirmed, PaymentAttemptStatus.Failed, PaymentAttemptStatus.Expired],
+        // Initiated → NeedsReview (PR16E): money of the wrong amount can arrive before the session is stored; the attempt is held for review then, and Tx C1 keeps whatever status it finds.
+        [PaymentAttemptStatus.Initiated] = [PaymentAttemptStatus.AwaitingPayment, PaymentAttemptStatus.Confirmed, PaymentAttemptStatus.Failed, PaymentAttemptStatus.Expired, PaymentAttemptStatus.NeedsReview],
         [PaymentAttemptStatus.AwaitingPayment] = [PaymentAttemptStatus.Confirmed, PaymentAttemptStatus.Expired, PaymentAttemptStatus.Cancelled, PaymentAttemptStatus.Failed, PaymentAttemptStatus.NeedsReview],
         [PaymentAttemptStatus.Expired] = [PaymentAttemptStatus.Confirmed, PaymentAttemptStatus.NeedsReview],
         [PaymentAttemptStatus.NeedsReview] = [PaymentAttemptStatus.Confirmed, PaymentAttemptStatus.Cancelled]
