@@ -2044,6 +2044,66 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("TheBha.Domain.Payments.PaymentChargeEvidence", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset?>("ConflictObservedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset>("FirstObservedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("ProviderReference")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("ProviderTransactionId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<long>("ReportedAmount")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("ReportedCurrency")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("ReportedMerchant")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<int>("ReviewReasons")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Provider", "ProviderTransactionId")
+                        .IsUnique();
+
+                    b.ToTable("PaymentChargeEvidence", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_PaymentChargeEvidence_Ids", "\"Id\" <> '00000000-0000-0000-0000-000000000000'::uuid");
+
+                            t.HasCheckConstraint("CK_PaymentChargeEvidence_Review", "\"ReviewReasons\" >= 0 AND \"ReviewReasons\" <= 63");
+
+                            t.HasCheckConstraint("CK_PaymentChargeEvidence_Text", "btrim(\"Provider\") <> '' AND btrim(\"ProviderTransactionId\") <> '' AND btrim(\"ProviderReference\") <> '' AND (\"ReportedCurrency\" IS NULL OR char_length(\"ReportedCurrency\") >= 1) AND (\"ReportedMerchant\" IS NULL OR char_length(\"ReportedMerchant\") >= 1)");
+
+                            t.HasCheckConstraint("CK_PaymentChargeEvidence_Times", "\"ConflictObservedAtUtc\" IS NULL OR \"ConflictObservedAtUtc\" >= \"FirstObservedAtUtc\"");
+
+                            t.HasCheckConstraint("CK_PaymentChargeEvidence_Unrecordable", "(\"ReportedCurrency\" IS NULL) = ((\"ReviewReasons\" & 16) <> 0) AND (\"ReportedMerchant\" IS NULL) = ((\"ReviewReasons\" & 32) <> 0)");
+                        });
+                });
+
             modelBuilder.Entity("TheBha.Domain.Payments.PaymentProviderEvent", b =>
                 {
                     b.Property<Guid>("Id")

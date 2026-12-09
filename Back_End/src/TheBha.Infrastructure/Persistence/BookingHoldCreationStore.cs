@@ -305,6 +305,7 @@ public static class BookingAdvisoryLockKeys
     private const string PaymentIdempotencyNamespace = "thebha:payment:attempt-idempotency:v1:";
     private const string PaymentEmailQuotaNamespace = "thebha:payment:attempt-email-quota:v1:";
     private const string PaymentAttemptNamespace = "thebha:payment:attempt:v1:";
+    private const string PaymentTransactionNamespace = "thebha:payment:transaction:v1:";
     private const string HoldTransitionNamespace = "thebha:booking:hold-transition:v1:";
     private const string ReservationTransitionNamespace = "thebha:booking:reservation-transition:v1:";
     private const string ReservationFolioNamespace = "thebha:booking:reservation-folio:v1:";
@@ -343,6 +344,13 @@ public static class BookingAdvisoryLockKeys
     /// </summary>
     public static long ForPaymentAttempt(Guid attemptId) =>
         HashToInt64(PaymentAttemptNamespace + attemptId.ToString("D"));
+
+    /// <summary>
+    /// BHA-CHECKOUT-001-PR16D: THE lock of one collected amount (S2 §4.5), taken for the provider's own <c>(Provider, ProviderTransactionId)</c> so it exists before any row does. The durable capture takes it, and Tx D, the refund paths and the link path must take this very key for the
+    /// same charge, after <see cref="ForPaymentAttempt"/> when they take both and never before it. The provider name is length-prefixed so that no provider and transaction id can spell the same string as another pair (":" is legal in both).
+    /// </summary>
+    public static long ForPaymentTransaction(string provider, string providerTransactionId) =>
+        HashToInt64(PaymentTransactionNamespace + provider.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + ":" + provider + ":" + providerTransactionId);
 
     public static long ForHoldTransition(Guid holdId) =>
         HashToInt64(HoldTransitionNamespace + holdId.ToString("D"));
