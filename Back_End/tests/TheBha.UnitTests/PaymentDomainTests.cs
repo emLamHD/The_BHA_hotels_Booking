@@ -126,7 +126,7 @@ public sealed class PaymentDomainTests
     {
         var allowed = new HashSet<(PaymentAttemptStatus, PaymentAttemptStatus)>
         {
-            (PaymentAttemptStatus.Initiated, PaymentAttemptStatus.AwaitingPayment), (PaymentAttemptStatus.Initiated, PaymentAttemptStatus.Confirmed), (PaymentAttemptStatus.Initiated, PaymentAttemptStatus.Failed), (PaymentAttemptStatus.Initiated, PaymentAttemptStatus.Expired),
+            (PaymentAttemptStatus.Initiated, PaymentAttemptStatus.AwaitingPayment), (PaymentAttemptStatus.Initiated, PaymentAttemptStatus.Confirmed), (PaymentAttemptStatus.Initiated, PaymentAttemptStatus.Failed), (PaymentAttemptStatus.Initiated, PaymentAttemptStatus.Expired), (PaymentAttemptStatus.Initiated, PaymentAttemptStatus.NeedsReview),
             (PaymentAttemptStatus.AwaitingPayment, PaymentAttemptStatus.Confirmed), (PaymentAttemptStatus.AwaitingPayment, PaymentAttemptStatus.Expired), (PaymentAttemptStatus.AwaitingPayment, PaymentAttemptStatus.Cancelled),
             (PaymentAttemptStatus.AwaitingPayment, PaymentAttemptStatus.Failed), (PaymentAttemptStatus.AwaitingPayment, PaymentAttemptStatus.NeedsReview),
             (PaymentAttemptStatus.Expired, PaymentAttemptStatus.Confirmed), (PaymentAttemptStatus.Expired, PaymentAttemptStatus.NeedsReview),
