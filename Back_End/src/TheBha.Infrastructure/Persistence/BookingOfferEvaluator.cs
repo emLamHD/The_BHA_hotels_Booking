@@ -34,6 +34,12 @@ internal enum BookingOfferConflict
     PricingOutOfRange
 }
 
+/// <summary>The nights of a stay that cannot take the rooms asked for: those under stop-sell, and those that are plain short. Both empty means the stay is available.</summary>
+internal sealed record InventoryAvailability(IReadOnlyList<DateOnly> StopSellNights, IReadOnlyList<DateOnly> ShortNights)
+{
+    public bool IsAvailable => StopSellNights.Count == 0 && ShortNights.Count == 0;
+}
+
 /// <summary>What the guest would pay now: the priced stay, the rate plan's currency, and the per-night snapshot the commitment stores.</summary>
 internal sealed record BookingOffer(PricedStay Priced, string CurrencyCode, NightlyCommitmentSnapshot[] NightPlan, string TimeZoneId)
 {
@@ -174,62 +180,22 @@ internal static class BookingOfferEvaluator
                 BookingOfferConflict.PricingUnavailable);
         }
 
-        var activeRooms = await dbContext.PhysicalRooms
-            .AsNoTracking()
-            .CountAsync(
-                room =>
-                    room.PropertyId == request.PropertyId &&
-                    room.RoomTypeId == request.RoomTypeId &&
-                    room.OperationalStatus == OperationalStatus.Active,
-                cancellationToken);
-        var controls = await dbContext.DailyInventoryControls
-            .AsNoTracking()
-            .Where(control =>
-                control.PropertyId == request.PropertyId &&
-                control.RoomTypeId == request.RoomTypeId &&
-                control.StayDate >= request.CheckIn &&
-                control.StayDate < request.CheckOut)
-            .Select(control => new
-            {
-                control.StayDate,
-                control.SellableLimit,
-                control.IsStopSell
-            })
-            .ToDictionaryAsync(control => control.StayDate, cancellationToken);
-        var blockedRoomCounts = await PhysicalCapacityDataLoader.LoadBlockedRoomCountsAsync(
-            dbContext,
-            request.PropertyId,
-            request.CheckIn,
-            request.CheckOut,
-            cancellationToken);
-        var committedDemand = await LoadCommittedDemandAsync(
+        var inventory = await CheckInventoryAsync(
             dbContext,
             request.PropertyId,
             request.RoomTypeId,
             request.CheckIn,
             request.CheckOut,
+            request.Rooms,
             utcNow,
+            excludeHoldId: null,
             cancellationToken);
-
-        foreach (var stayDate in stayDates)
+        if (!inventory.IsAvailable)
         {
-            controls.TryGetValue(stayDate, out var control);
-            var usablePhysicalCapacity = PhysicalCapacityFormula.UsablePhysicalCapacity(
-                activeRooms,
-                blockedRoomCounts.GetValueOrDefault((request.RoomTypeId, stayDate)));
-            var controlledInventory = PhysicalCapacityFormula.ControlledCapacity(
-                usablePhysicalCapacity,
-                control?.SellableLimit,
-                control?.IsStopSell == true);
-            var remainingRooms = controlledInventory -
-                committedDemand.GetValueOrDefault(stayDate);
-            if (remainingRooms < request.Rooms)
-            {
-                return BookingOfferResult.Fail(
-                    BookingOfferFailure.Conflict,
-                    "The selected rooms are no longer available for the complete stay.",
-                    BookingOfferConflict.RoomsUnavailable);
-            }
+            return BookingOfferResult.Fail(
+                BookingOfferFailure.Conflict,
+                "The selected rooms are no longer available for the complete stay.",
+                BookingOfferConflict.RoomsUnavailable);
         }
 
         // The one pricing function the quote also uses: the list rate, then the best Active promotion, if any.
@@ -263,6 +229,84 @@ internal static class BookingOfferEvaluator
         }
     }
 
+    /// <summary>
+    /// The per-night stock check both the offer and a payment attempt's late-money check use: usable physical capacity (blocks taken off), the controlled capacity (sellable limit, stop-sell), the Active Hold demand and the
+    /// attributed Reservation demand, for every night of the stay. A night fails when what is left is less than <paramref name="rooms"/>; a failing night under stop-sell is told apart from a plain shortage.
+    /// <paramref name="excludeHoldId"/> leaves one Hold out of the demand (the Hold of the attempt being checked). The caller holds the <see cref="BuildLockPlan"/> locks.
+    /// </summary>
+    public static async Task<InventoryAvailability> CheckInventoryAsync(
+        TheBhaDbContext dbContext,
+        Guid propertyId,
+        Guid roomTypeId,
+        DateOnly checkIn,
+        DateOnly checkOut,
+        int rooms,
+        DateTimeOffset utcNow,
+        Guid? excludeHoldId,
+        CancellationToken cancellationToken)
+    {
+        var stayDates = StayDates(checkIn, checkOut);
+        var activeRooms = await dbContext.PhysicalRooms
+            .AsNoTracking()
+            .CountAsync(
+                room =>
+                    room.PropertyId == propertyId &&
+                    room.RoomTypeId == roomTypeId &&
+                    room.OperationalStatus == OperationalStatus.Active,
+                cancellationToken);
+        var controls = await dbContext.DailyInventoryControls
+            .AsNoTracking()
+            .Where(control =>
+                control.PropertyId == propertyId &&
+                control.RoomTypeId == roomTypeId &&
+                control.StayDate >= checkIn &&
+                control.StayDate < checkOut)
+            .Select(control => new
+            {
+                control.StayDate,
+                control.SellableLimit,
+                control.IsStopSell
+            })
+            .ToDictionaryAsync(control => control.StayDate, cancellationToken);
+        var blockedRoomCounts = await PhysicalCapacityDataLoader.LoadBlockedRoomCountsAsync(
+            dbContext,
+            propertyId,
+            checkIn,
+            checkOut,
+            cancellationToken);
+        var committedDemand = await LoadCommittedDemandAsync(
+            dbContext,
+            propertyId,
+            roomTypeId,
+            checkIn,
+            checkOut,
+            utcNow,
+            excludeHoldId,
+            cancellationToken);
+
+        List<DateOnly> stopSellNights = [];
+        List<DateOnly> shortNights = [];
+        foreach (var stayDate in stayDates)
+        {
+            controls.TryGetValue(stayDate, out var control);
+            var usablePhysicalCapacity = PhysicalCapacityFormula.UsablePhysicalCapacity(
+                activeRooms,
+                blockedRoomCounts.GetValueOrDefault((roomTypeId, stayDate)));
+            var controlledInventory = PhysicalCapacityFormula.ControlledCapacity(
+                usablePhysicalCapacity,
+                control?.SellableLimit,
+                control?.IsStopSell == true);
+            var remainingRooms = controlledInventory -
+                committedDemand.GetValueOrDefault(stayDate);
+            if (remainingRooms < rooms)
+            {
+                (control?.IsStopSell == true ? stopSellNights : shortNights).Add(stayDate);
+            }
+        }
+
+        return new InventoryAvailability(stopSellNights, shortNights);
+    }
+
     private static async Task<Dictionary<DateOnly, int>> LoadCommittedDemandAsync(
         TheBhaDbContext dbContext,
         Guid propertyId,
@@ -270,6 +314,7 @@ internal static class BookingOfferEvaluator
         DateOnly checkIn,
         DateOnly checkOut,
         DateTimeOffset utcNow,
+        Guid? excludeHoldId,
         CancellationToken cancellationToken)
     {
         // Active, unexpired Hold demand, via the one shared query design also used by
@@ -281,7 +326,8 @@ internal static class BookingOfferEvaluator
             checkIn,
             checkOut,
             utcNow,
-            cancellationToken);
+            cancellationToken,
+            excludeHoldId);
         var holdDemand = activeHoldDemand
             .Where(entry => entry.Key.RoomTypeId == roomTypeId)
             .Select(entry => new { StayDate = entry.Key.StayDate, Rooms = entry.Value });
