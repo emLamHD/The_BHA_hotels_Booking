@@ -218,11 +218,16 @@ public sealed partial class ReservationCheckInTests
         using var anonymous = Https(rig.Host);
         var inventory = BookingAdvisoryLockKeys.ForInventory(PropertyId, DeluxeId, CheckIn);
 
+        var attempt = BookingAdvisoryLockKeys.ForPaymentAttempt(await ScalarAsync<Guid>($"""SELECT "Id" AS "Value" FROM "PaymentAttempts" WHERE "ReservationId" = '{online}'"""));
+        var charge = BookingAdvisoryLockKeys.ForPaymentTransaction(OnlineProvider, "txn_online");
+
         await using var blocker = await HoldAdvisoryAsync(inventory);
+        await using var attemptBlocker = await HoldAdvisoryAsync(attempt);
+        await using var chargeBlocker = await HoldAdvisoryAsync(charge);
         try
         {
-            await AssertOnlineRefusedAsync(await SelfCancelAsync(anonymous, online, onlineCookie).WaitAsync(Limit)); // answered while the key is held: it never asked for it
-            Assert.Equal(0, await AdvisoryAsync(inventory, granted: false));
+            await AssertOnlineRefusedAsync(await SelfCancelAsync(anonymous, online, onlineCookie).WaitAsync(Limit)); // answered while the keys are held: it never asked for them
+            Assert.Equal((0, 0, 0), (await AdvisoryAsync(inventory, granted: false), await AdvisoryAsync(attempt, granted: false), await AdvisoryAsync(charge, granted: false))); // the payment's attempt and charge locks included
 
             var waiting = SelfCancelAsync(anonymous, ordinary, ordinaryCookie);
             await WaitForWaitersAsync(inventory, 1); // control: an ordinary cancel does wait on that very key
@@ -233,6 +238,8 @@ public sealed partial class ReservationCheckInTests
         finally
         {
             await ReleaseAsync(blocker, inventory);
+            await ReleaseAsync(attemptBlocker, attempt);
+            await ReleaseAsync(chargeBlocker, charge);
         }
     }
 

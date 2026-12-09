@@ -233,4 +233,42 @@ public sealed partial class ReservationCheckInTests
         Assert.Equal(await ScalarAsync<DateTimeOffset>($"""SELECT "CancelledAtUtc" AS "Value" FROM "Reservations" WHERE "Id" = '{online}'"""), await MarkAsync(online));
         Assert.Equal(1, await MarkedCountAsync());
     }
+
+    [Theory]
+    [InlineData(true)] // the no-show takes the reservation lock first
+    [InlineData(false)] // the check-in takes it first
+    public async Task A_no_show_and_a_check_in_racing_for_an_online_order_leave_one_winner_and_a_mark_only_if_the_no_show_won(bool noShowFirst)
+    {
+        using var rig = await StartAsync();
+        var online = await OnlineOrderAsync(null, PaymentOption.Full);
+        await AssignEveryUnitAsync(rig, online, 1);
+        Factory.Clock.UtcNow = Local(CheckIn, "22:30"); // one clock: both the check-in window and the no-show deadline are open
+        var (manager, desk) = (await Login(rig, Manager), await Login(rig, Desk));
+        var version = await VersionAsync(rig, online, desk);
+        var key = BookingAdvisoryLockKeys.ForReservationTransition(online);
+
+        await using var blocker = await HoldAdvisoryAsync(key);
+        Task<HttpResponseMessage> NoShowTask() => NoShowAsync(rig.Staff, online, version, manager);
+        Task<HttpResponseMessage> CheckInTask() => CheckInAsync(rig, online, version, desk);
+        var first = noShowFirst ? NoShowTask() : CheckInTask();
+        await WaitForWaitersAsync(key, 1);
+        var second = noShowFirst ? CheckInTask() : NoShowTask();
+        await WaitForWaitersAsync(key, 2);
+        await ReleaseAsync(blocker, key);
+        var responses = await Task.WhenAll(first, second);
+        var (noShow, checkIn) = noShowFirst ? (responses[0], responses[1]) : (responses[1], responses[0]);
+
+        if (noShowFirst)
+        {
+            Assert.Equal((HttpStatusCode.OK, HttpStatusCode.Conflict), (noShow.StatusCode, checkIn.StatusCode));
+            Assert.Equal(await ScalarAsync<DateTimeOffset>($"""SELECT "CancelledAtUtc" AS "Value" FROM "Reservations" WHERE "Id" = '{online}'"""), await MarkAsync(online));
+            Assert.Equal((1, 1, 0), (await MarkedCountAsync(), await NoShowCountAsync(), await CheckedInCountAsync()));
+        }
+        else
+        {
+            Assert.Equal((HttpStatusCode.OK, HttpStatusCode.Conflict), (checkIn.StatusCode, noShow.StatusCode));
+            Assert.Null(await MarkAsync(online)); // a guest who arrived is not owed anything
+            Assert.Equal((0, 0, 1), (await MarkedCountAsync(), await NoShowCountAsync(), await CheckedInCountAsync()));
+        }
+    }
 }
