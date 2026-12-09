@@ -36,7 +36,8 @@ public sealed class PropertyInventoryPersistenceTests(PostgreSqlWebApplicationFa
         Assert.Contains(applied, migration => migration.EndsWith("_AddAdminCatalogCreateOperations"));
         Assert.Contains(applied, migration => migration.EndsWith("_AddBookingPromotions"));
         Assert.Contains(applied, migration => migration.EndsWith("_AddBlogFoundation"));
-        Assert.Equal(44, applied.Count());
+        Assert.Contains(applied, migration => migration.EndsWith("_AddPaymentChargeEvidenceProviderPaidAt"));
+        Assert.Equal(45, applied.Count());
         Assert.Empty(pending);
         var major = await PostgresVersionSupport.ServerMajorAsync(factory.ConnectionString);
         Assert.True(

@@ -24,7 +24,8 @@ public sealed record PaymentChargeObservation(
     bool ChargeGrounded,
     PaymentChargeReview Review,
     bool Conflicting,
-    DateTimeOffset ObservedAtUtc);
+    DateTimeOffset ObservedAtUtc,
+    DateTimeOffset? ProviderPaidAtUtc = null);
 
 public enum PaymentChargeRecordStatus
 {
@@ -39,6 +40,9 @@ public enum PaymentChargeRecordStatus
 
     /// <summary>Seen before and nothing changed (identical data, or the conflict was already marked). The stored time and rows are as they were.</summary>
     Replayed,
+
+    /// <summary>PR16G: seen before, the observation provably reports this very row, the row has no conflict mark and no provider paid-at: the provider's paid-at was stored, once. Nothing else changed, and no Charge was made.</summary>
+    ProviderPaidAtRecorded,
 
     /// <summary>Under its locks the store found another owner of the reference than the observation assumed. Nothing was written and every lock is released; the caller observes again.</summary>
     AttemptChanged
@@ -56,6 +60,9 @@ public enum PaymentChargeCaptureOutcome
     EvidenceRecorded,
     ConflictMarked,
     Replayed,
+
+    /// <summary>PR16G: the provider's paid-at was added to evidence that had none. Nothing else changed.</summary>
+    ProviderPaidAtRecorded,
 
     /// <summary>The owner of the reference kept changing under the locks; nothing was written for this transaction. Capture again later.</summary>
     Retry
@@ -123,6 +130,7 @@ public sealed class PaymentChargeCapture(PaymentChargeVerifier verifier, IPaymen
                     PaymentChargeRecordStatus.ChargeRecorded => PaymentChargeCaptureOutcome.ChargeRecorded,
                     PaymentChargeRecordStatus.EvidenceRecorded => PaymentChargeCaptureOutcome.EvidenceRecorded,
                     PaymentChargeRecordStatus.ConflictMarked => PaymentChargeCaptureOutcome.ConflictMarked,
+                    PaymentChargeRecordStatus.ProviderPaidAtRecorded => PaymentChargeCaptureOutcome.ProviderPaidAtRecorded,
                     _ => PaymentChargeCaptureOutcome.Replayed
                 };
             }
@@ -184,6 +192,6 @@ public sealed class PaymentChargeCapture(PaymentChargeVerifier verifier, IPaymen
 
         return new PaymentChargeObservation(
             provider, verification.Lookup.Entry.ProviderReference!, charge.ProviderTransactionId, charge.AmountVnd, currency, merchant,
-            verification.AttemptId, review == PaymentChargeReview.None && !observed.Conflicting, review, observed.Conflicting, observedAtUtc);
+            verification.AttemptId, review == PaymentChargeReview.None && !observed.Conflicting, review, observed.Conflicting, observedAtUtc, charge.ProviderPaidAtUtc);
     }
 }

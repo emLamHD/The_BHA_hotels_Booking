@@ -267,6 +267,7 @@ internal sealed class PaymentChargeEvidenceConfiguration : IEntityTypeConfigurat
         builder.Property(evidence => evidence.ReviewReasons).HasConversion<int>();
         builder.Property(evidence => evidence.FirstObservedAtUtc).HasColumnType("timestamp with time zone");
         builder.Property(evidence => evidence.ConflictObservedAtUtc).HasColumnType("timestamp with time zone");
+        builder.Property(evidence => evidence.ProviderPaidAtUtc).HasColumnType("timestamp with time zone");
 
         // One provider transaction, one piece of evidence: the provider's own transaction id is the identity, as for the Charge row it may become.
         builder.HasIndex(evidence => new { evidence.Provider, evidence.ProviderTransactionId }).IsUnique();

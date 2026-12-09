@@ -72,8 +72,11 @@ public enum GatewayChargeState
     Cancelled
 }
 
-/// <summary>One collected (or attempted) amount as the provider reports it.</summary>
-public sealed record GatewayCharge(string ProviderTransactionId, GatewayChargeState State, long AmountVnd, string CurrencyCode, string MerchantId);
+/// <summary>
+/// One collected (or attempted) amount as the provider reports it. <see cref="ProviderPaidAtUtc"/> (BHA-CHECKOUT-001-PR16G) is the moment the provider's own server-to-server lookup says it collected a Paid transaction: null when the provider does not say. It is
+/// never the time of a notification, of the lookup or of a retry, and an adapter must not fill it with any of them. Any offset is accepted; it is normalised to UTC before it is compared or stored.
+/// </summary>
+public sealed record GatewayCharge(string ProviderTransactionId, GatewayChargeState State, long AmountVnd, string CurrencyCode, string MerchantId, DateTimeOffset? ProviderPaidAtUtc = null);
 
 /// <summary>
 /// The provider's view of a merchant reference. <see cref="Charges"/> lists the transactions when the provider can; a provider that can only report a total gives <see cref="PaidTotalVnd"/> alone,

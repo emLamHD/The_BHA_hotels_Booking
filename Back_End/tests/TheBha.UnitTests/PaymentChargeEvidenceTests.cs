@@ -91,4 +91,59 @@ public sealed class PaymentChargeEvidenceTests
         Assert.False(row.MarkConflict(T1.AddMinutes(9)));
         Assert.Equal(T1, row.ConflictObservedAtUtc);
     }
+
+    // ---------- PR16G: the provider's paid-at ----------
+
+    private static readonly DateTimeOffset Paid = DateTimeOffset.Parse("2026-12-09T02:59:00Z");
+
+    [Fact]
+    public void NormalizeInstant_gives_UTC_and_cuts_below_a_microsecond_without_ever_rounding_up()
+    {
+        var plus7 = new DateTimeOffset(Paid.UtcTicks + 7, TimeSpan.Zero).ToOffset(TimeSpan.FromHours(7));
+        var nearlyNext = new DateTimeOffset(Paid.UtcTicks + 19, TimeSpan.Zero);
+
+        Assert.Equal(new DateTimeOffset(Paid.UtcTicks, TimeSpan.Zero), PaymentChargeEvidence.NormalizeInstant(plus7));
+        Assert.Equal(TimeSpan.Zero, PaymentChargeEvidence.NormalizeInstant(plus7).Offset);
+        Assert.Equal(Paid.UtcTicks + 10, PaymentChargeEvidence.NormalizeInstant(nearlyNext).UtcTicks);
+        Assert.Equal(Paid.UtcTicks, PaymentChargeEvidence.NormalizeInstant(Paid.ToOffset(TimeSpan.FromHours(-5))).UtcTicks);
+    }
+
+    [Fact]
+    public void Record_stores_the_paid_at_normalised_or_NULL_when_the_provider_gave_none()
+    {
+        var with = PaymentChargeEvidence.Record(Guid.NewGuid(), "p", "t1", "r1", 1000, "VND", "m", PaymentChargeReview.None, false, T1, new DateTimeOffset(Paid.UtcTicks + 3, TimeSpan.Zero).ToOffset(TimeSpan.FromHours(9)));
+
+        Assert.Equal(Paid, with.ProviderPaidAtUtc);
+        Assert.Null(Record().ProviderPaidAtUtc);
+        Assert.Equal(T1, with.FirstObservedAtUtc);
+    }
+
+    [Fact]
+    public void FillProviderPaidAt_sets_a_missing_one_once_and_never_changes_a_stored_one()
+    {
+        var row = Record();
+
+        Assert.True(row.FillProviderPaidAt(Paid.ToOffset(TimeSpan.FromHours(7))));
+        Assert.Equal(Paid, row.ProviderPaidAtUtc);
+        Assert.False(row.FillProviderPaidAt(Paid.AddHours(1)));
+        Assert.False(row.FillProviderPaidAt(Paid));
+        Assert.Equal(Paid, row.ProviderPaidAtUtc);
+        Assert.Equal(T1, row.FirstObservedAtUtc);
+        Assert.Null(row.ConflictObservedAtUtc);
+    }
+
+    [Fact]
+    public void PaidAtDiffersFrom_needs_both_sides_to_know_it_and_ignores_offset_and_sub_microsecond_noise()
+    {
+        var known = PaymentChargeEvidence.Record(Guid.NewGuid(), "p", "t1", "r1", 1000, "VND", "m", PaymentChargeReview.None, false, T1, Paid);
+        var unknown = Record();
+
+        Assert.False(known.PaidAtDiffersFrom(null));
+        Assert.False(unknown.PaidAtDiffersFrom(null));
+        Assert.False(unknown.PaidAtDiffersFrom(Paid));
+        Assert.False(known.PaidAtDiffersFrom(Paid.ToOffset(TimeSpan.FromHours(7))));
+        Assert.False(known.PaidAtDiffersFrom(new DateTimeOffset(Paid.UtcTicks + 9, TimeSpan.Zero)));
+        Assert.True(known.PaidAtDiffersFrom(new DateTimeOffset(Paid.UtcTicks + 10, TimeSpan.Zero)));
+        Assert.True(known.PaidAtDiffersFrom(Paid.AddSeconds(-1)));
+    }
 }

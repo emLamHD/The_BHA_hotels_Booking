@@ -115,8 +115,12 @@ public sealed class PaymentChargeVerifier(IPaymentAttemptSnapshotReader attempts
                 continue; // Pending, Failed or Cancelled: not a collected charge
             }
 
-            // GatewayCharge is a record: equality is over all five fields, so any difference between copies of one id is a conflict.
-            observed.Add(new PaymentObservedCharge(copies[0], copies.Any(charge => charge != copies[0])));
+            // GatewayCharge is a record: equality over the other five fields, so any difference between copies of one id is a conflict. The provider's paid-at (PR16G) is judged on its own, only from the Paid copies and as the instant it names (UTC, to the
+            // microsecond PostgreSQL keeps): the same instant is the same, a copy that gives none adds nothing, and two different known instants contradict each other. The first one listed is what is kept.
+            var paidAts = copies.Where(charge => charge.State == GatewayChargeState.Paid && charge.ProviderPaidAtUtc is not null)
+                .Select(charge => PaymentChargeEvidence.NormalizeInstant(charge.ProviderPaidAtUtc!.Value)).Distinct().ToList();
+            var conflicting = copies.Any(charge => WithoutPaidAt(charge) != WithoutPaidAt(copies[0])) || paidAts.Count > 1;
+            observed.Add(new PaymentObservedCharge(copies[0] with { ProviderPaidAtUtc = paidAts.Count > 0 ? paidAts[0] : null }, conflicting));
         }
 
         if (await attempts.FindAsync(lookup.Entry.Provider, reference, cancellationToken) is not { } attempt)
@@ -149,4 +153,6 @@ public sealed class PaymentChargeVerifier(IPaymentAttemptSnapshotReader attempts
 
         return new PaymentChargeVerification(lookup, PaymentChargeVerificationOutcome.Compared, attempt.AttemptId, attempt.PropertyId, verdicts, unidentified, observed);
     }
+
+    private static GatewayCharge WithoutPaidAt(GatewayCharge charge) => charge with { ProviderPaidAtUtc = null };
 }

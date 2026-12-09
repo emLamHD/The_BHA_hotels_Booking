@@ -57,7 +57,7 @@ public sealed partial class ReservationCheckInMigrationTests
         Assert.Contains("Cancelled:false:true", shape); // Hold-sourced and cancelled
         Assert.Contains("Confirmed:true:false", shape); // Direct and checked in
         Assert.Equal(await ScalarAsync<long>("""SELECT count(*) FROM "Reservations" """), await ScalarAsync<long>("""SELECT count(*) FROM "Reservations" WHERE "NoShowAtUtc" IS NULL AND "NoShowByStaffId" IS NULL AND "NoShowReason" IS NULL AND "NoShowDeadlineUtc" IS NULL AND "ArrivalDeadlineExtendedUntilUtc" IS NULL"""));
-        Assert.Equal([CancellationMigration, DigestMigration, ArrivalRequestsMigration, DecisionsMigration, PaymentMigration, ReferenceMigration, SweepIndexMigration, EvidenceMigration, UnrecordableMigration], await context.Database.GetPendingMigrationsAsync()); // only the later PR10C migration is left; the whole chain and today's model are checked in its own test
+        Assert.Equal([CancellationMigration, DigestMigration, ArrivalRequestsMigration, DecisionsMigration, PaymentMigration, ReferenceMigration, SweepIndexMigration, EvidenceMigration, UnrecordableMigration, PaidAtMigration], await context.Database.GetPendingMigrationsAsync()); // only the later PR10C migration is left; the whole chain and today's model are checked in its own test
     }
 
     [Fact]

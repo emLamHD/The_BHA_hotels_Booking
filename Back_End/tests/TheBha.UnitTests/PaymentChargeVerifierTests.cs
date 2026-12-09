@@ -258,4 +258,67 @@ public sealed class PaymentChargeVerifierTests
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Build().Verifier.VerifyAsync(Looked([Charge()]), cancelled.Token));
     }
+
+    // ---------- PR16G: the provider's paid-at ----------
+
+    private static readonly DateTimeOffset PaidAt = DateTimeOffset.Parse("2026-12-09T02:59:00Z");
+
+    private static GatewayCharge PaidAtOf(DateTimeOffset? at, string id = "tx-1", GatewayChargeState state = GatewayChargeState.Paid) => Charge(id, state) with { ProviderPaidAtUtc = at };
+
+    [Fact]
+    public async Task A_paid_at_is_carried_as_the_UTC_microsecond_instant_and_a_charge_without_one_carries_none()
+    {
+        var result = await VerifyAsync(Looked([PaidAtOf(new DateTimeOffset(PaidAt.UtcTicks + 7, TimeSpan.Zero).ToOffset(TimeSpan.FromHours(7))), PaidAtOf(null, "tx-2")]));
+
+        Assert.Equal(PaidAt, result.Observed[0].Charge.ProviderPaidAtUtc);
+        Assert.Equal(TimeSpan.Zero, result.Observed[0].Charge.ProviderPaidAtUtc!.Value.Offset);
+        Assert.Null(result.Observed[1].Charge.ProviderPaidAtUtc);
+        Assert.All(result.Observed, observed => Assert.False(observed.Conflicting));
+        Assert.All(result.Verdicts, verdict => Assert.Equal(PaymentChargeVerdictKind.Matched, verdict.Kind));
+    }
+
+    [Fact]
+    public async Task Copies_of_one_id_that_name_the_same_instant_in_other_offsets_or_differ_below_a_microsecond_do_not_conflict()
+    {
+        var result = await VerifyAsync(Looked([PaidAtOf(PaidAt), PaidAtOf(PaidAt.ToOffset(TimeSpan.FromHours(7))), PaidAtOf(new DateTimeOffset(PaidAt.UtcTicks + 9, TimeSpan.Zero))]));
+
+        var only = Assert.Single(result.Observed);
+        Assert.False(only.Conflicting);
+        Assert.Equal(PaidAt, only.Charge.ProviderPaidAtUtc);
+        Assert.Equal(PaymentChargeVerdictKind.Matched, Assert.Single(result.Verdicts).Kind);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_copy_that_gives_no_paid_at_adds_nothing_and_never_hides_the_one_another_copy_gives(bool missingFirst)
+    {
+        var copies = missingFirst ? new[] { PaidAtOf(null), PaidAtOf(PaidAt) } : [PaidAtOf(PaidAt), PaidAtOf(null)];
+
+        var result = await VerifyAsync(Looked(copies));
+
+        var only = Assert.Single(result.Observed);
+        Assert.False(only.Conflicting);
+        Assert.Equal(PaidAt, only.Charge.ProviderPaidAtUtc);
+    }
+
+    [Fact]
+    public async Task Two_different_known_paid_ats_for_one_id_conflict_and_the_first_listed_is_the_one_kept()
+    {
+        var result = await VerifyAsync(Looked([PaidAtOf(null), PaidAtOf(PaidAt), PaidAtOf(PaidAt.AddSeconds(1))]));
+
+        var only = Assert.Single(result.Observed);
+        Assert.True(only.Conflicting);
+        Assert.Equal(PaidAt, only.Charge.ProviderPaidAtUtc);
+        Assert.Equal(new PaymentChargeVerdict("tx-1", PaymentChargeVerdictKind.Conflicting, PaymentChargeDivergence.None), Assert.Single(result.Verdicts));
+    }
+
+    [Fact]
+    public async Task A_paid_at_on_a_transaction_that_is_never_Paid_is_not_a_charge_at_all()
+    {
+        var result = await VerifyAsync(Looked([PaidAtOf(PaidAt, "tx-p", GatewayChargeState.Pending)]));
+
+        Assert.Empty(result.Observed);
+        Assert.Empty(result.Verdicts);
+    }
 }

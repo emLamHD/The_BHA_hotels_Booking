@@ -30,7 +30,7 @@ public enum PaymentChargeReview
 
 /// <summary>
 /// BHA-CHECKOUT-001-PR16D: what the provider's server-to-server lookup reported about ONE Paid transaction, kept as it came (reference, amount, currency, merchant) together with the first time the server observed it, whether or not a <see cref="PaymentTransaction"/> could be
-/// made from it. One row per <c>(Provider, ProviderTransactionId)</c>, written once; the only later change is <see cref="MarkConflict"/>. Not the raw payload, signature or headers, and never a conversion of a foreign currency.
+/// made from it. One row per <c>(Provider, ProviderTransactionId)</c>, written once; the only later changes are <see cref="MarkConflict"/> and, once, <see cref="FillProviderPaidAt"/> (PR16G). Not the raw payload, signature or headers, and never a conversion of a foreign currency.
 /// <para>
 /// Rule for the slices that apply money: while <see cref="ConflictObservedAtUtc"/> is set for a transaction, nothing may be applied to a booking or ledger automatically. The mark means the provider's data for this transaction contradicted itself (inside one answer, where the
 /// first listed copy is what is kept here, or across observations, where the first-stored data is kept).
@@ -55,7 +55,8 @@ public sealed class PaymentChargeEvidence
         string? reportedMerchant,
         PaymentChargeReview review,
         bool conflicting,
-        DateTimeOffset observedAtUtc)
+        DateTimeOffset observedAtUtc,
+        DateTimeOffset? providerPaidAtUtc = null)
     {
         const PaymentChargeReview all = PaymentChargeReview.CurrencyNotVnd | PaymentChargeReview.AmountNotRepresentable | PaymentChargeReview.MerchantMismatch | PaymentChargeReview.NoMerchantBasis
             | PaymentChargeReview.CurrencyUnrecordable | PaymentChargeReview.MerchantUnrecordable;
@@ -82,8 +83,19 @@ public sealed class PaymentChargeEvidence
             ReportedMerchant = reportedMerchant is null ? null : ExactText(reportedMerchant, nameof(reportedMerchant), MaxMerchantLength),
             ReviewReasons = review,
             FirstObservedAtUtc = observed,
-            ConflictObservedAtUtc = conflicting ? observed : null
+            ConflictObservedAtUtc = conflicting ? observed : null,
+            ProviderPaidAtUtc = providerPaidAtUtc is { } paid ? NormalizeInstant(paid) : null
         };
+    }
+
+    /// <summary>
+    /// The one way an instant the provider reported is compared and stored: UTC, cut down to the microsecond PostgreSQL keeps (never rounded up), so the value read back is exactly the value written, and the same instant in another offset, or one that
+    /// differs only below a microsecond, is the same instant.
+    /// </summary>
+    public static DateTimeOffset NormalizeInstant(DateTimeOffset value)
+    {
+        var utc = value.ToUniversalTime();
+        return new DateTimeOffset(utc.Ticks - utc.Ticks % (TimeSpan.TicksPerMillisecond / 1000), TimeSpan.Zero);
     }
 
     public Guid Id { get; private set; }
@@ -112,6 +124,12 @@ public sealed class PaymentChargeEvidence
     public DateTimeOffset? ConflictObservedAtUtc { get; private set; }
 
     /// <summary>
+    /// BHA-CHECKOUT-001-PR16G: the moment the PROVIDER says it collected the money, as its own server-to-server lookup of this Paid transaction reported it (S2 §4.8: the later <c>Payment.OccurredAtUtc</c>); NULL while no lookup has reported one. Never the
+    /// webhook's time, the lookup's time or a retry's, and never invented. It is independent of <see cref="FirstObservedAtUtc"/>, which alone decides the D5 window. Stored as <see cref="NormalizeInstant"/> gives it; set once, then never changed or moved.
+    /// </summary>
+    public DateTimeOffset? ProviderPaidAtUtc { get; private set; }
+
+    /// <summary>
     /// True only when an observation PROVES it reports the very data this row holds. A NULL on either side proves nothing: a dropped value says nothing about what the provider sent, so two NULLs are not "the same", and a NULL against a value is a difference. The caller then marks the row
     /// for review instead of treating the observation as a replay.
     /// </summary>
@@ -119,6 +137,22 @@ public sealed class PaymentChargeEvidence
         string.Equals(ProviderReference, providerReference, StringComparison.Ordinal) && ReportedAmount == amount
         && ReportedCurrency is not null && string.Equals(ReportedCurrency, currency, StringComparison.Ordinal)
         && ReportedMerchant is not null && string.Equals(ReportedMerchant, merchant, StringComparison.Ordinal);
+
+    /// <summary>Sets the provider's paid-at ONLY when none is stored yet, and returns whether it did. The caller has already proven the observation reports this very row and that the row carries no conflict mark.</summary>
+    public bool FillProviderPaidAt(DateTimeOffset providerPaidAtUtc)
+    {
+        if (ProviderPaidAtUtc is not null)
+        {
+            return false;
+        }
+
+        ProviderPaidAtUtc = NormalizeInstant(providerPaidAtUtc);
+        return true;
+    }
+
+    /// <summary>True only when BOTH this row and the observation know a paid-at and they are different instants. A missing one on either side is no difference: it proves nothing.</summary>
+    public bool PaidAtDiffersFrom(DateTimeOffset? providerPaidAtUtc) =>
+        ProviderPaidAtUtc is { } stored && providerPaidAtUtc is { } reported && stored != NormalizeInstant(reported);
 
     /// <summary>Keeps the first mark: a later contradiction does not move it. Returns whether this call set it.</summary>
     public bool MarkConflict(DateTimeOffset observedAtUtc)
