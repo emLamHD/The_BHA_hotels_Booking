@@ -612,6 +612,7 @@ describe("C1 F1: a 403 whose `me` check fails closes access", () => {
     await screen.findByTestId("website-form");
     meFails();
     getCount.mockResolvedValue({ kind: "denied" } as never);
+    await waitFor(() => expect(openOf("activity")).toHaveLength(1));                      // the activity Hub is registered before `ready()` is played on it (as in the live-connection case)
     await ready();
     await flush();
     getCount.mockResolvedValue(answer(entry(3, "0", "3")));
