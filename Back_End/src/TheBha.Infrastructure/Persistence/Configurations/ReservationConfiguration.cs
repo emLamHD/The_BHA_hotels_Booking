@@ -82,6 +82,11 @@ internal sealed class ReservationConfiguration : IEntityTypeConfiguration<Reserv
                 "(\"CancelledByStaffId\" IS NOT NULL AND \"CancelledByStaffId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND " +
                 "\"StaffCancellationReason\" IS NOT NULL AND btrim(\"StaffCancellationReason\") <> '' AND \"Status\" = 'Cancelled' AND \"CancelledAtUtc\" IS NOT NULL AND " +
                 "\"NoShowAtUtc\" IS NULL AND \"CheckedInAtUtc\" IS NULL)");
+            // PR16I (ADR 0012 D12): the "online payment needs handling" mark exists only on a Cancelled row and is exactly the instant it was cancelled.
+            table.HasCheckConstraint(
+                "CK_Reservations_OnlinePaymentReview",
+                "\"OnlinePaymentReviewRequiredAtUtc\" IS NULL OR " +
+                "(\"Status\" = 'Cancelled' AND \"CancelledAtUtc\" IS NOT NULL AND \"OnlinePaymentReviewRequiredAtUtc\" = \"CancelledAtUtc\")");
         });
 
         builder.HasKey(reservation => reservation.Id);
@@ -128,6 +133,7 @@ internal sealed class ReservationConfiguration : IEntityTypeConfiguration<Reserv
         builder.Property(reservation => reservation.NoShowReason).HasMaxLength(BookingFieldLimits.NoShowReason);
         builder.Property(reservation => reservation.CancellationCutoffUtc).HasColumnType("timestamp with time zone");
         builder.Property(reservation => reservation.StaffCancellationReason).HasMaxLength(BookingFieldLimits.CancellationReason);
+        builder.Property(reservation => reservation.OnlinePaymentReviewRequiredAtUtc).HasColumnType("timestamp with time zone");
         builder.Property(reservation => reservation.GuestAccessTokenHash)
             .HasMaxLength(BookingFieldLimits.Sha256Hash)
             .IsFixedLength();

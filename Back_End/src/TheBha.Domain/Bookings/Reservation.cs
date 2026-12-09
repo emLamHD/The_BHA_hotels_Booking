@@ -206,6 +206,13 @@ public sealed class Reservation
 
     /// <summary>Why Staff cancelled it. Internal audit data: never published to a guest-facing contract.</summary>
     public string? StaffCancellationReason { get; private set; }
+
+    /// <summary>
+    /// BHA-CHECKOUT-001-PR16I (ADR 0012 D12): the instant a Staff cancellation or no-show ended a reservation that was paid online, i.e. that a refund decision is now owed by the Manager of the Property. It equals
+    /// <see cref="CancelledAtUtc"/> and is never changed once set; <c>null</c> for every other reservation. It records only that the payment needs handling: no amount, no refund, no penalty is implied by it.
+    /// </summary>
+    public DateTimeOffset? OnlinePaymentReviewRequiredAtUtc { get; private set; }
+
     public IReadOnlyList<ReservationUnit> Units => _units.AsReadOnly();
 
     /// <summary>The promotion snapshot: copied from the source Hold, or (Direct) saved with the Reservation's own prices; <c>null</c> when no promotion applied.</summary>
@@ -338,6 +345,17 @@ public sealed class Reservation
         NoShowByStaffId = actor;
         NoShowReason = normalized;
         NoShowDeadlineUtc = deadline;
+    }
+
+    /// <summary>Records that this ended, online-paid reservation owes a payment decision (D12), at the instant it ended. Only a Cancelled reservation; a second call keeps the first instant.</summary>
+    public void RequireOnlinePaymentReview()
+    {
+        if (Status != ReservationStatus.Cancelled || CancelledAtUtc is null)
+        {
+            throw new DomainException("Only a cancelled Reservation can need an online payment review.");
+        }
+
+        OnlinePaymentReviewRequiredAtUtc ??= CancelledAtUtc;
     }
 
     internal void AttachPromotionApplication(BookingPromotionApplication application)

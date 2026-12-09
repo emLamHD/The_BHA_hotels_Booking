@@ -180,6 +180,7 @@ public sealed partial class ReservationCheckInMigrationTests
     // ---------- BHA-CHECKOUT-001-PR16G: AddPaymentChargeEvidenceProviderPaidAt ----------
 
     private const string PaidAtMigration = "20261209052245_AddPaymentChargeEvidenceProviderPaidAt";
+    private const string OnlineReviewMigration = "20261209092055_AddReservationOnlinePaymentReview";
 
     /// <summary>The evidence rows as they were before PR16G: the same text with the new column taken out (removing a key that is not there changes nothing).</summary>
     private Task<string> EvidenceCoreRowsAsync() =>

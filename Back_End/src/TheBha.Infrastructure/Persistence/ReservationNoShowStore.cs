@@ -89,6 +89,9 @@ internal sealed class ReservationNoShowStore(
             .SingleAsync(item => item.Id == reservationId && item.PropertyId == propertyId, cancellationToken);
         var segments = await ReservationCommitmentRelease.LockAndLoadAssignmentsAsync(dbContext, reservation, cancellationToken);
 
+        // D12 (PR16I): read inside this transaction under the transition lock; no attempt or charge lock (the order is the no-show's own). It only decides the mark, never the transition.
+        var onlinePaid = await OnlinePaidReservation.IsAsync(dbContext, propertyId, reservationId, cancellationToken);
+
         // The units the board shows: only a Committed unit leaves it with this no-show.
         var removedUnits = reservation.Units.Where(unit => unit.CommitmentStatus == CommitmentStatus.Committed).OrderBy(unit => unit.Id).ToList();
         try
@@ -99,6 +102,11 @@ internal sealed class ReservationNoShowStore(
         {
             await transaction.RollbackAsync(cancellationToken);
             return ReservationNoShowResult.Conflict($"The Reservation cannot be marked as a no-show: {exception.Message}");
+        }
+
+        if (onlinePaid)
+        {
+            reservation.RequireOnlinePaymentReview(); // the same instant as the no-show, saved by the same SaveChanges and committed with it
         }
 
         ReservationCommitmentRelease.CancelAssignments(dbContext, reservation, segments, $"staff:{staffId:D}", "No-show", now);

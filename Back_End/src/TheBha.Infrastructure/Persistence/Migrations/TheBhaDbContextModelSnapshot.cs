@@ -1160,6 +1160,9 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         .HasMaxLength(500)
                         .HasColumnType("character varying(500)");
 
+                    b.Property<DateTimeOffset?>("OnlinePaymentReviewRequiredAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<string>("Phone")
                         .IsRequired()
                         .HasMaxLength(32)
@@ -1225,6 +1228,8 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                             t.HasCheckConstraint("CK_Reservations_NoShow", "(\"NoShowAtUtc\" IS NULL AND \"NoShowByStaffId\" IS NULL AND \"NoShowReason\" IS NULL AND \"NoShowDeadlineUtc\" IS NULL) OR (\"NoShowAtUtc\" IS NOT NULL AND \"NoShowByStaffId\" IS NOT NULL AND \"NoShowByStaffId\" <> '00000000-0000-0000-0000-000000000000'::uuid AND \"NoShowReason\" IS NOT NULL AND btrim(\"NoShowReason\") <> '' AND \"NoShowDeadlineUtc\" IS NOT NULL AND \"NoShowAtUtc\" >= \"NoShowDeadlineUtc\" AND \"Status\" = 'Cancelled' AND \"CancelledAtUtc\" = \"NoShowAtUtc\" AND \"CheckedInAtUtc\" IS NULL)");
 
                             t.HasCheckConstraint("CK_Reservations_Occupancy", "\"Adults\" >= 1 AND \"Children\" >= 0");
+
+                            t.HasCheckConstraint("CK_Reservations_OnlinePaymentReview", "\"OnlinePaymentReviewRequiredAtUtc\" IS NULL OR (\"Status\" = 'Cancelled' AND \"CancelledAtUtc\" IS NOT NULL AND \"OnlinePaymentReviewRequiredAtUtc\" = \"CancelledAtUtc\")");
 
                             t.HasCheckConstraint("CK_Reservations_Ownership", "(\"CustomerAccountId\" IS NOT NULL AND \"GuestAccessTokenHash\" IS NULL) OR (\"CustomerAccountId\" IS NULL AND \"GuestAccessTokenHash\" IS NOT NULL)");
 
