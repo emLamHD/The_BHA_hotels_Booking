@@ -29,40 +29,67 @@ public enum PaymentChargeSettlementStatus
     /// <summary>Late money inside the window and not enough rooms: this call wrote <c>UnderReview(NoStockLate)</c> on the Charge and moved the attempt to NeedsReview, in one transaction.</summary>
     NoStockLate,
 
-    /// <summary>Nothing was written and nothing may be applied automatically; <see cref="PaymentChargeSettlementResult.Review"/> says why. The Charge stays as it was.</summary>
+    /// <summary>
+    /// A guard stopped the call and nothing was written; <see cref="PaymentChargeSettlementResult.Review"/> says which: the clock is behind a row this call would update (<see cref="PaymentSettlementReview.ClockBehindStoredRow"/>, retry later)
+    /// or an Applied Charge's links do not prove one settlement (<see cref="PaymentSettlementReview.ReplayInconsistent"/>, never repaired). The Charge stays as it was.
+    /// </summary>
     ReviewRequired,
+
+    /// <summary>
+    /// BHA-CHECKOUT-001-PR16J: this call wrote <c>UnderReview</c> on the Charge for the reason in <see cref="PaymentChargeSettlementResult.Review"/> and, when the existing edge allows it, moved the attempt to NeedsReview, in one transaction.
+    /// No reservation, folio entry, refund, outbox event or Calendar event exists or was made; what happens to the money is for Staff (refunds are PR18's).
+    /// </summary>
+    ReviewRecorded,
+
+    /// <summary>
+    /// BHA-CHECKOUT-001-PR16J: the Charge is still Pending and waits for something that can come true (<see cref="PaymentChargeSettlementResult.Wait"/>) until <see cref="PaymentChargeSettlementResult.WaitDeadlineUtc"/>. This call stored the
+    /// reason only when it changed; the deadline comes from stored facts and no call moves it. Nothing else was written.
+    /// </summary>
+    Waiting,
 
     /// <summary>The Charge was linked to an attempt while this call was waiting, on every round: nothing was written, call again.</summary>
     LinkChanged
 }
 
-/// <summary>Why a Charge that was Pending and matched to its attempt was left Pending with nothing written. Durable recording of these reasons belongs to a later slice, before any automatic caller.</summary>
+/// <summary>
+/// Why Tx D did not settle a Charge that was Pending and matched to its attempt (BHA-CHECKOUT-001-PR16J). The immediate reasons (<see cref="InconsistentHold"/> to <see cref="PaidAtOutOfRange"/>) and <see cref="WaitExpired"/> were written as
+/// <c>UnderReview</c>; the wait reasons (<see cref="GatewayTimeMissing"/> to <see cref="RoomTypeInactive"/>) leave the Charge Pending; the last two are guards that write nothing.
+/// </summary>
 public enum PaymentSettlementReview
 {
     None,
 
-    /// <summary>The Hold is not a usable stay snapshot (see <see cref="PaymentChargeEligibilityResult.HoldIssue"/>).</summary>
+    /// <summary>The Hold is not a usable stay snapshot (see <see cref="PaymentChargeEligibilityResult.HoldIssue"/>). Written at once.</summary>
     InconsistentHold,
 
-    /// <summary>The Hold, the attempt and the Charge disagree on the money, or the Hold cannot be turned into a Direct reservation of exactly that price.</summary>
+    /// <summary>The Hold, the attempt and the Charge disagree on the money, or the Hold cannot be turned into a Direct reservation of exactly that price. Written at once.</summary>
     SnapshotMismatch,
 
-    /// <summary>At least one night is under stop-sell (even for late money: that is never "no stock").</summary>
+    /// <summary>At least one night is under stop-sell (even for late money: that is never "no stock"). Written at once; lifting the stop-sell later does not reopen the Charge.</summary>
     StopSell,
 
-    /// <summary>The Hold is still valid but the stock does not hold: a case for review, never "no stock".</summary>
-    HoldValidStockShort,
+    /// <summary>The check-in date is before the Property's local date (known only with the Property's own time zone), whatever else is inactive. Written at once.</summary>
+    CheckInPassed,
 
-    /// <summary>The stay no longer qualifies for a reason that is not stock (see <see cref="PaymentChargeEligibilityResult.StayIssue"/>).</summary>
-    StayNotQualifying,
+    /// <summary>The provider's paid-at moment is before the attempt was created or after the first Paid observation: both facts are stored for good. Written at once.</summary>
+    PaidAtOutOfRange,
 
-    /// <summary>The provider's paid-at moment was never recorded: server time is never substituted.</summary>
+    /// <summary>A wait reached its deadline: <c>UnderReview(WaitExpired)</c>, with the cause kept in the Charge's wait reason.</summary>
+    WaitExpired,
+
+    /// <summary>The provider's paid-at moment was never recorded: waits for the evidence to bring it (PR16G); server time is never substituted.</summary>
     GatewayTimeMissing,
 
-    /// <summary>The provider's paid-at moment is before the attempt was created, after the first Paid observation, or after this call's clock.</summary>
-    GatewayTimeOutOfRange,
+    /// <summary>The Hold is still valid but the stock does not hold: waits until the Hold ends, then the stay and the stock are read again.</summary>
+    HoldValidStockShort,
 
-    /// <summary>The clock read under the locks is earlier than a row this call would update.</summary>
+    /// <summary>The Property is inactive: waits until it is active again, within the deadline.</summary>
+    PropertyInactive,
+
+    /// <summary>The RoomType is inactive: waits until it is active again, within the deadline.</summary>
+    RoomTypeInactive,
+
+    /// <summary>The clock read under the locks is earlier than a row this call would update. Nothing is written and nothing moves the deadline.</summary>
     ClockBehindStoredRow,
 
     /// <summary>The Charge is Applied but its stored links (folio entry, attempt, reservation) do not prove one coherent settlement.</summary>
@@ -74,7 +101,9 @@ public sealed record PaymentChargeSettlementResult(
     Guid? ReservationId = null,
     Guid? FolioEntryId = null,
     PaymentSettlementReview Review = PaymentSettlementReview.None,
-    PaymentChargeEligibilityResult? Eligibility = null);
+    PaymentChargeEligibilityResult? Eligibility = null,
+    PaymentWaitReason? Wait = null,
+    DateTimeOffset? WaitDeadlineUtc = null);
 
 /// <summary>
 /// BHA-CHECKOUT-001-PR16H, Tx D (S2 §4.5 row D, ADR 0012 D5): settles ONE Pending Charge into exactly one Direct reservation, its folio entries, one outbox event and one Calendar event per unit, in ONE READ COMMITTED
@@ -103,11 +132,28 @@ public static class PaymentSettlementRules
         return PostingKeyPrefix + Convert.ToHexString(SHA256.HashData(encoded)).ToLowerInvariant();
     }
 
+    /// <summary>The longest a Charge that is verified but cannot be settled yet waits, counted from the first Paid observation (PR16J D1).</summary>
+    public static readonly TimeSpan WaitLimit = TimeSpan.FromMinutes(30);
+
     /// <summary>
-    /// The provider's paid-at moment must exist and fit the lifecycle: not before the attempt was created, not after the first Paid observation, not after this call's clock. Everything is compared at the stored
-    /// microsecond precision. Missing or out of range is a reason to leave the Charge Pending; server time never takes its place.
+    /// When a wait ends: the earlier of the first Paid observation + <see cref="WaitLimit"/> and the attempt's expiry + the 168-hour window (D5), at the microsecond PostgreSQL keeps. Both inputs are stored facts that never change, so no retry, replay or
+    /// change of reason can move it.
     /// </summary>
-    public static PaymentSettlementReview GatewayTime(DateTimeOffset? providerPaidAtUtc, DateTimeOffset attemptCreatedAtUtc, DateTimeOffset firstObservedAtUtc, DateTimeOffset now)
+    public static DateTimeOffset WaitDeadline(DateTimeOffset firstObservedAtUtc, DateTimeOffset attemptExpiresAtUtc)
+    {
+        var byObservation = PaymentChargeEvidence.NormalizeInstant(firstObservedAtUtc) + WaitLimit;
+        var byWindow = PaymentChargeEvidence.NormalizeInstant(attemptExpiresAtUtc) + PaymentChargeTriageRules.Window;
+        return byObservation < byWindow ? byObservation : byWindow;
+    }
+
+    /// <summary>A wait is over at the deadline itself (<c>now &gt;= deadline</c>), like the 168-hour window.</summary>
+    public static bool WaitReached(DateTimeOffset deadline, DateTimeOffset now) => PaymentChargeEvidence.NormalizeInstant(now) >= deadline;
+
+    /// <summary>
+    /// The provider's paid-at moment must exist and fit the lifecycle: not before the attempt was created and not after the first Paid observation, compared at the stored microsecond precision. Missing is a reason to wait; out of range is final
+    /// (both bounds are stored facts). Server time never takes its place. A paid-at ahead of this call's clock cannot pass the clock guard, which runs after this and before any settlement.
+    /// </summary>
+    public static PaymentSettlementReview GatewayTime(DateTimeOffset? providerPaidAtUtc, DateTimeOffset attemptCreatedAtUtc, DateTimeOffset firstObservedAtUtc)
     {
         if (providerPaidAtUtc is not { } reported)
         {
@@ -115,10 +161,8 @@ public static class PaymentSettlementRules
         }
 
         var paid = PaymentChargeEvidence.NormalizeInstant(reported);
-        return paid < PaymentChargeEvidence.NormalizeInstant(attemptCreatedAtUtc)
-            || paid > PaymentChargeEvidence.NormalizeInstant(firstObservedAtUtc)
-            || paid > PaymentChargeEvidence.NormalizeInstant(now)
-            ? PaymentSettlementReview.GatewayTimeOutOfRange
+        return paid < PaymentChargeEvidence.NormalizeInstant(attemptCreatedAtUtc) || paid > PaymentChargeEvidence.NormalizeInstant(firstObservedAtUtc)
+            ? PaymentSettlementReview.PaidAtOutOfRange
             : PaymentSettlementReview.None;
     }
 
@@ -157,17 +201,47 @@ public static class PaymentSettlementRules
         }
     }
 
-    /// <summary>The review reason of an eligibility answer that is not "settle", not "write" and not a gate stop.</summary>
-    public static PaymentSettlementReview ReviewOf(PaymentChargeEligibilityResult eligibility)
+    /// <summary>
+    /// The reason of an eligibility answer that is not "settle", not "write" and not a gate stop. <paramref name="checkInPassed"/> is the locked read's own fact (check-in before the Property's local date, known only with its time zone):
+    /// it wins over an inactive Property or RoomType, which PR16F's answer cannot tell.
+    /// </summary>
+    public static PaymentSettlementReview ReviewOf(PaymentChargeEligibilityResult eligibility, bool checkInPassed)
     {
         ArgumentNullException.ThrowIfNull(eligibility);
         return eligibility.Status switch
         {
             PaymentChargeEligibilityStatus.StopSell => PaymentSettlementReview.StopSell,
             PaymentChargeEligibilityStatus.HoldValidStockShort => PaymentSettlementReview.HoldValidStockShort,
-            PaymentChargeEligibilityStatus.StayNotQualifying => PaymentSettlementReview.StayNotQualifying,
             PaymentChargeEligibilityStatus.InconsistentData => PaymentSettlementReview.InconsistentHold,
+            PaymentChargeEligibilityStatus.StayNotQualifying => (checkInPassed || eligibility.StayIssue == PaymentStayIssue.CheckInPassed, eligibility.StayIssue) switch
+            {
+                (true, _) => PaymentSettlementReview.CheckInPassed,
+                (_, PaymentStayIssue.PropertyInactive) => PaymentSettlementReview.PropertyInactive,
+                (_, PaymentStayIssue.RoomTypeInactive) => PaymentSettlementReview.RoomTypeInactive,
+                _ => PaymentSettlementReview.None
+            },
             _ => PaymentSettlementReview.None
         };
     }
+
+    /// <summary>What a Pending Charge waits for, when this reason is one it waits for.</summary>
+    public static PaymentWaitReason? WaitOf(PaymentSettlementReview review) => review switch
+    {
+        PaymentSettlementReview.GatewayTimeMissing => PaymentWaitReason.GatewayTimeMissing,
+        PaymentSettlementReview.HoldValidStockShort => PaymentWaitReason.HoldValidStockShort,
+        PaymentSettlementReview.PropertyInactive => PaymentWaitReason.PropertyInactive,
+        PaymentSettlementReview.RoomTypeInactive => PaymentWaitReason.RoomTypeInactive,
+        _ => null
+    };
+
+    /// <summary>The review reason stored on the Charge, when this reason is one that is written at once.</summary>
+    public static PaymentReviewReason? ReasonOf(PaymentSettlementReview review) => review switch
+    {
+        PaymentSettlementReview.InconsistentHold => PaymentReviewReason.InconsistentHold,
+        PaymentSettlementReview.SnapshotMismatch => PaymentReviewReason.SnapshotMismatch,
+        PaymentSettlementReview.StopSell => PaymentReviewReason.StopSell,
+        PaymentSettlementReview.CheckInPassed => PaymentReviewReason.CheckInPassed,
+        PaymentSettlementReview.PaidAtOutOfRange => PaymentReviewReason.PaidAtOutOfRange,
+        _ => null
+    };
 }

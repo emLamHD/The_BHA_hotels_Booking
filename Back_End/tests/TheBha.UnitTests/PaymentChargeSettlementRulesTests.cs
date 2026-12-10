@@ -68,7 +68,6 @@ public sealed class PaymentChargeSettlementRulesTests
     [InlineData(300, true)] // exactly the first Paid observation
     [InlineData(-1, false)] // a microsecond before the attempt existed
     [InlineData(301, false)] // after the first Paid observation
-    [InlineData(361, false)] // after the clock of the call
     public void The_provider_paid_moment_must_fit_the_lifecycle_at_the_stored_precision(int secondsAfterCreated, bool fits)
     {
         var paid = PaymentChargeEvidence.NormalizeInstant(AttemptCreated).AddSeconds(secondsAfterCreated);
@@ -77,15 +76,15 @@ public sealed class PaymentChargeSettlementRulesTests
             paid = PaymentChargeEvidence.NormalizeInstant(AttemptCreated).AddTicks(-10);
         }
 
-        Assert.Equal(fits ? PaymentSettlementReview.None : PaymentSettlementReview.GatewayTimeOutOfRange, PaymentSettlementRules.GatewayTime(paid, AttemptCreated, FirstObserved, Now));
+        Assert.Equal(fits ? PaymentSettlementReview.None : PaymentSettlementReview.PaidAtOutOfRange, PaymentSettlementRules.GatewayTime(paid, AttemptCreated, FirstObserved));
     }
 
     [Fact]
     public void Sub_microsecond_noise_and_another_offset_are_the_same_instant_and_a_missing_moment_is_never_replaced()
     {
         var created = PaymentChargeEvidence.NormalizeInstant(AttemptCreated);
-        Assert.Equal(PaymentSettlementReview.None, PaymentSettlementRules.GatewayTime(created.AddTicks(9).ToOffset(TimeSpan.FromHours(7)).AddTicks(-9), AttemptCreated, FirstObserved, Now));
-        Assert.Equal(PaymentSettlementReview.GatewayTimeMissing, PaymentSettlementRules.GatewayTime(null, AttemptCreated, FirstObserved, Now));
+        Assert.Equal(PaymentSettlementReview.None, PaymentSettlementRules.GatewayTime(created.AddTicks(9).ToOffset(TimeSpan.FromHours(7)).AddTicks(-9), AttemptCreated, FirstObserved));
+        Assert.Equal(PaymentSettlementReview.GatewayTimeMissing, PaymentSettlementRules.GatewayTime(null, AttemptCreated, FirstObserved));
     }
 
     // ---------- one price ----------
@@ -133,12 +132,63 @@ public sealed class PaymentChargeSettlementRulesTests
     }
 
     [Fact]
-    public void The_review_reason_of_an_eligibility_answer_follows_the_answer()
+    public void The_review_reason_of_an_eligibility_answer_follows_the_answer_and_a_passed_check_in_wins_over_an_inactive_property()
     {
-        Assert.Equal(PaymentSettlementReview.StopSell, PaymentSettlementRules.ReviewOf(new PaymentChargeEligibilityResult(PaymentChargeEligibilityStatus.StopSell)));
-        Assert.Equal(PaymentSettlementReview.HoldValidStockShort, PaymentSettlementRules.ReviewOf(new PaymentChargeEligibilityResult(PaymentChargeEligibilityStatus.HoldValidStockShort)));
-        Assert.Equal(PaymentSettlementReview.StayNotQualifying, PaymentSettlementRules.ReviewOf(new PaymentChargeEligibilityResult(PaymentChargeEligibilityStatus.StayNotQualifying)));
-        Assert.Equal(PaymentSettlementReview.InconsistentHold, PaymentSettlementRules.ReviewOf(new PaymentChargeEligibilityResult(PaymentChargeEligibilityStatus.InconsistentData)));
-        Assert.Equal(PaymentSettlementReview.None, PaymentSettlementRules.ReviewOf(new PaymentChargeEligibilityResult(PaymentChargeEligibilityStatus.EligibleHoldValid)));
+        Assert.Equal(PaymentSettlementReview.StopSell, PaymentSettlementRules.ReviewOf(new PaymentChargeEligibilityResult(PaymentChargeEligibilityStatus.StopSell), false));
+        Assert.Equal(PaymentSettlementReview.HoldValidStockShort, PaymentSettlementRules.ReviewOf(new PaymentChargeEligibilityResult(PaymentChargeEligibilityStatus.HoldValidStockShort), false));
+        Assert.Equal(PaymentSettlementReview.InconsistentHold, PaymentSettlementRules.ReviewOf(new PaymentChargeEligibilityResult(PaymentChargeEligibilityStatus.InconsistentData), false));
+        Assert.Equal(PaymentSettlementReview.None, PaymentSettlementRules.ReviewOf(new PaymentChargeEligibilityResult(PaymentChargeEligibilityStatus.EligibleHoldValid), false));
+
+        PaymentChargeEligibilityResult Stay(PaymentStayIssue issue) => new(PaymentChargeEligibilityStatus.StayNotQualifying, StayIssue: issue);
+        Assert.Equal(PaymentSettlementReview.PropertyInactive, PaymentSettlementRules.ReviewOf(Stay(PaymentStayIssue.PropertyInactive), false));
+        Assert.Equal(PaymentSettlementReview.RoomTypeInactive, PaymentSettlementRules.ReviewOf(Stay(PaymentStayIssue.RoomTypeInactive), false));
+        Assert.Equal(PaymentSettlementReview.CheckInPassed, PaymentSettlementRules.ReviewOf(Stay(PaymentStayIssue.CheckInPassed), false));
+        Assert.Equal(PaymentSettlementReview.CheckInPassed, PaymentSettlementRules.ReviewOf(Stay(PaymentStayIssue.PropertyInactive), true)); // known from the Property's own time zone
+        Assert.Equal(PaymentSettlementReview.CheckInPassed, PaymentSettlementRules.ReviewOf(Stay(PaymentStayIssue.RoomTypeInactive), true));
+    }
+
+    [Fact]
+    public void Each_reason_is_either_written_at_once_or_waited_for_and_never_both()
+    {
+        var written = new[] { PaymentSettlementReview.InconsistentHold, PaymentSettlementReview.SnapshotMismatch, PaymentSettlementReview.StopSell, PaymentSettlementReview.CheckInPassed, PaymentSettlementReview.PaidAtOutOfRange };
+        var waited = new[] { PaymentSettlementReview.GatewayTimeMissing, PaymentSettlementReview.HoldValidStockShort, PaymentSettlementReview.PropertyInactive, PaymentSettlementReview.RoomTypeInactive };
+        Assert.All(written, review => Assert.True(PaymentSettlementRules.ReasonOf(review) is not null && PaymentSettlementRules.WaitOf(review) is null));
+        Assert.All(waited, review => Assert.True(PaymentSettlementRules.WaitOf(review) is not null && PaymentSettlementRules.ReasonOf(review) is null));
+        foreach (var other in new[] { PaymentSettlementReview.None, PaymentSettlementReview.WaitExpired, PaymentSettlementReview.ClockBehindStoredRow, PaymentSettlementReview.ReplayInconsistent })
+        {
+            Assert.Null(PaymentSettlementRules.ReasonOf(other));
+            Assert.Null(PaymentSettlementRules.WaitOf(other));
+        }
+    }
+
+    // ---------- the wait deadline (PR16J D1) ----------
+
+    [Fact]
+    public void The_wait_deadline_is_thirty_minutes_after_the_first_observation_unless_the_window_ends_sooner_and_is_reached_at_the_deadline_itself()
+    {
+        var expires = AttemptCreated.AddMinutes(15);
+        var observed = expires.AddMinutes(-2);
+        var deadline = PaymentSettlementRules.WaitDeadline(observed, expires);
+        Assert.Equal(PaymentChargeEvidence.NormalizeInstant(observed).AddMinutes(30), deadline);
+        Assert.False(PaymentSettlementRules.WaitReached(deadline, deadline.AddTicks(-10))); // one microsecond before
+        Assert.True(PaymentSettlementRules.WaitReached(deadline, deadline)); // exactly at it
+        Assert.True(PaymentSettlementRules.WaitReached(deadline, deadline.AddTicks(10)));
+        Assert.True(PaymentSettlementRules.WaitReached(deadline, deadline.AddTicks(9))); // below the stored precision it is the same microsecond
+        Assert.False(PaymentSettlementRules.WaitReached(deadline, deadline.AddTicks(-1))); // and a tick before the deadline is the microsecond before it
+
+        // Seen in the last 10 minutes of the 168 hours: the window ends first (D5), 10 minutes after the observation.
+        var late = PaymentChargeEvidence.NormalizeInstant(expires) + TimeSpan.FromHours(168) - TimeSpan.FromMinutes(10);
+        Assert.Equal(PaymentChargeEvidence.NormalizeInstant(expires) + TimeSpan.FromHours(168), PaymentSettlementRules.WaitDeadline(late, expires));
+        // Exactly 30 minutes before the window ends both rules agree.
+        var edge = PaymentChargeEvidence.NormalizeInstant(expires) + TimeSpan.FromHours(168) - TimeSpan.FromMinutes(30);
+        Assert.Equal(PaymentChargeEvidence.NormalizeInstant(expires) + TimeSpan.FromHours(168), PaymentSettlementRules.WaitDeadline(edge, expires));
+    }
+
+    [Fact]
+    public void The_wait_deadline_depends_only_on_the_stored_facts_and_the_stored_precision()
+    {
+        var noisy = FirstObserved.AddTicks(2); // sub-microsecond noise (the fixture already sits 7 ticks into its microsecond) on the stored instant
+        Assert.Equal(PaymentSettlementRules.WaitDeadline(FirstObserved, AttemptCreated.AddMinutes(15)), PaymentSettlementRules.WaitDeadline(noisy.ToOffset(TimeSpan.FromHours(7)), AttemptCreated.AddMinutes(15)));
+        Assert.Equal(PaymentSettlementRules.WaitDeadline(FirstObserved, AttemptCreated.AddMinutes(15)), PaymentSettlementRules.WaitDeadline(FirstObserved, AttemptCreated.AddMinutes(15))); // a retry computes the same
     }
 }

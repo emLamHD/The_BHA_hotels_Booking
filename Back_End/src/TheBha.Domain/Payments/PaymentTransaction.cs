@@ -30,7 +30,11 @@ public enum PaymentDisposition
     Failed
 }
 
-/// <summary>Why verified money was not applied automatically. <see cref="RefundMismatch"/> belongs to a <c>Refund</c> row (S2 §4.4 item 6: a refund the gateway confirmed for another amount); the rest to a <c>Charge</c>.</summary>
+/// <summary>
+/// Why verified money was not applied automatically. <see cref="RefundMismatch"/> belongs to a <c>Refund</c> row (S2 §4.4 item 6: a refund the gateway confirmed for another amount); the rest to a <c>Charge</c>.
+/// BHA-CHECKOUT-001-PR16J adds what Tx D decides when it is called: <see cref="StopSell"/>, <see cref="CheckInPassed"/>, <see cref="InconsistentHold"/>, <see cref="SnapshotMismatch"/> and <see cref="PaidAtOutOfRange"/> are written at once and are for
+/// Staff to handle (only <see cref="NoStockLate"/> can still be applied from review); <see cref="WaitExpired"/> is a wait that reached its deadline and always comes with the <see cref="PaymentWaitReason"/> that was being waited for.
+/// </summary>
 public enum PaymentReviewReason
 {
     AttemptTerminal,
@@ -39,7 +43,22 @@ public enum PaymentReviewReason
     UnknownReference,
     NoStockLate,
     OutsideWindow,
-    RefundMismatch
+    RefundMismatch,
+    StopSell,
+    CheckInPassed,
+    InconsistentHold,
+    SnapshotMismatch,
+    PaidAtOutOfRange,
+    WaitExpired
+}
+
+/// <summary>What a still-<see cref="PaymentDisposition.Pending"/> charge is waiting for (BHA-CHECKOUT-001-PR16J, D1): a condition that can come true, until the wait deadline. Stored on the charge; never a decision.</summary>
+public enum PaymentWaitReason
+{
+    GatewayTimeMissing,
+    HoldValidStockShort,
+    PropertyInactive,
+    RoomTypeInactive
 }
 
 /// <summary>The life of one refund request. <see cref="Succeeded"/>, <see cref="Failed"/> and <see cref="Cancelled"/> end that row only; the charge it belongs to may be refunded again for what is left.</summary>
@@ -139,6 +158,12 @@ public sealed class PaymentTransaction
     /// <summary>Charge only.</summary>
     public PaymentDisposition? Disposition { get; private set; }
 
+    /// <summary>
+    /// Charge only (BHA-CHECKOUT-001-PR16J): what a <see cref="PaymentDisposition.Pending"/> charge waits for, or, kept as the cause, on a charge held for <see cref="PaymentReviewReason.WaitExpired"/>. It is cleared when the charge leaves
+    /// <see cref="PaymentDisposition.Pending"/> any other way. It never moves the wait deadline, which comes from stored facts (the first-observed moment and the attempt's expiry).
+    /// </summary>
+    public PaymentWaitReason? WaitReason { get; private set; }
+
     /// <summary>Charge only: the folio <c>Payment</c> entry, present exactly when <see cref="Disposition"/> is <see cref="PaymentDisposition.Applied"/>.</summary>
     public Guid? FolioEntryId { get; private set; }
 
@@ -206,13 +231,59 @@ public sealed class PaymentTransaction
     /// <summary>Verified money that is not applied automatically. From <see cref="PaymentDisposition.Pending"/> or <see cref="PaymentDisposition.Applicable"/>.</summary>
     public void MarkUnderReview(PaymentReviewReason reason, DateTimeOffset utcNow)
     {
-        if (!Enum.IsDefined(reason) || reason == PaymentReviewReason.RefundMismatch)
+        if (!Enum.IsDefined(reason) || reason is PaymentReviewReason.RefundMismatch or PaymentReviewReason.WaitExpired)
         {
             throw new DomainException("reason is not a reason for a charge to be reviewed.");
         }
 
         MoveCharge(PaymentDisposition.UnderReview, utcNow, [PaymentDisposition.Pending, PaymentDisposition.Applicable]);
         ReviewReason = reason;
+    }
+
+    /// <summary>
+    /// A wait that reached its deadline (PR16J D1): from <see cref="PaymentDisposition.Pending"/> only. The wait reason already stored is kept as the cause; <paramref name="observed"/> is used only when the charge never stored one (it met a wait
+    /// reason for the first time at or after the deadline).
+    /// </summary>
+    public void MarkWaitExpired(PaymentWaitReason observed, DateTimeOffset utcNow)
+    {
+        if (!Enum.IsDefined(observed))
+        {
+            throw new DomainException("observed is not a wait reason.");
+        }
+
+        if (Disposition != PaymentDisposition.Pending)
+        {
+            throw new DomainException("Only a pending charge can have its wait expire.");
+        }
+
+        var cause = WaitReason ?? observed;
+        MoveCharge(PaymentDisposition.UnderReview, utcNow, [PaymentDisposition.Pending]);
+        ReviewReason = PaymentReviewReason.WaitExpired;
+        WaitReason = cause;
+    }
+
+    /// <summary>Stores what a pending charge waits for. Returns false and changes nothing (no version, no timestamp) when that is already stored: a replay is not a write.</summary>
+    public bool RecordWait(PaymentWaitReason reason, DateTimeOffset utcNow)
+    {
+        RequireKind(PaymentTransactionKind.Charge);
+        if (!Enum.IsDefined(reason))
+        {
+            throw new DomainException("reason is not a wait reason.");
+        }
+
+        if (Disposition != PaymentDisposition.Pending)
+        {
+            throw new DomainException("Only a pending charge can wait.");
+        }
+
+        if (WaitReason == reason)
+        {
+            return false;
+        }
+
+        Touch(utcNow);
+        WaitReason = reason;
+        return true;
     }
 
     public void MarkFailed(DateTimeOffset utcNow) => MoveCharge(PaymentDisposition.Failed, utcNow, [PaymentDisposition.Pending]);
@@ -359,6 +430,9 @@ public sealed class PaymentTransaction
         {
             VerifiedAtUtc ??= utcNow;
         }
+
+        // What the charge waited for goes with the wait; only a wait that expired (MarkWaitExpired sets the reason after this) keeps it as the cause.
+        WaitReason = null;
     }
 
     private void MoveRefund(PaymentRefundStatus next, DateTimeOffset utcNow, PaymentRefundStatus[] from)

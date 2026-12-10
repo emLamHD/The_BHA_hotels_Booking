@@ -259,6 +259,11 @@ public sealed class PaymentDomainTests
     [InlineData(PaymentReviewReason.Mismatch)]
     [InlineData(PaymentReviewReason.UnknownReference)]
     [InlineData(PaymentReviewReason.OutsideWindow)]
+    [InlineData(PaymentReviewReason.StopSell)]
+    [InlineData(PaymentReviewReason.CheckInPassed)]
+    [InlineData(PaymentReviewReason.InconsistentHold)]
+    [InlineData(PaymentReviewReason.SnapshotMismatch)]
+    [InlineData(PaymentReviewReason.PaidAtOutOfRange)]
     public void Money_under_review_for_any_reason_but_no_stock_late_can_only_be_refunded(PaymentReviewReason reason)
     {
         var charge = Charge(attempt: Guid.NewGuid());
@@ -285,6 +290,84 @@ public sealed class PaymentDomainTests
         refund.Cancel(reserved, Now.AddSeconds(4)); // the reservation is released: the booking can be confirmed after all
         reserved.Apply(Guid.NewGuid(), Now.AddSeconds(5));
         Assert.Equal(PaymentDisposition.Applied, reserved.Disposition);
+    }
+
+    // ---- PR16J: what a pending charge waits for ----
+
+    [Fact]
+    public void A_pending_charge_stores_what_it_waits_for_once_and_a_replay_changes_neither_version_nor_time()
+    {
+        var charge = Charge(attempt: Guid.NewGuid());
+        Assert.Null(charge.WaitReason);
+
+        Assert.True(charge.RecordWait(PaymentWaitReason.GatewayTimeMissing, Now.AddSeconds(1)));
+        var (version, updated) = (charge.Version, charge.UpdatedAtUtc);
+        Assert.False(charge.RecordWait(PaymentWaitReason.GatewayTimeMissing, Now.AddSeconds(5))); // the same reason again is not a write
+        Assert.Equal((PaymentWaitReason.GatewayTimeMissing, version, updated), (charge.WaitReason, charge.Version, charge.UpdatedAtUtc));
+
+        Assert.True(charge.RecordWait(PaymentWaitReason.PropertyInactive, Now.AddSeconds(6))); // another cause replaces it
+        Assert.Equal((PaymentWaitReason.PropertyInactive, PaymentDisposition.Pending), (charge.WaitReason, charge.Disposition));
+        Assert.Throws<DomainException>(() => charge.RecordWait(PaymentWaitReason.RoomTypeInactive, Now)); // the clock never goes back
+        Assert.Throws<DomainException>(() => charge.RecordWait((PaymentWaitReason)99, Now.AddSeconds(7)));
+    }
+
+    [Fact]
+    public void Only_a_pending_charge_can_wait_and_a_wait_is_forgotten_when_the_charge_leaves_pending_any_way_but_an_expired_wait()
+    {
+        var applicable = Charge(attempt: Guid.NewGuid());
+        applicable.RecordWait(PaymentWaitReason.HoldValidStockShort, Now.AddSeconds(1));
+        applicable.MarkApplicable(Now.AddSeconds(2));
+        Assert.Null(applicable.WaitReason);
+        var entry = Guid.NewGuid();
+        applicable.Apply(entry, Now.AddSeconds(3));
+        Assert.Null(applicable.WaitReason);
+        Assert.Throws<DomainException>(() => applicable.RecordWait(PaymentWaitReason.PropertyInactive, Now.AddSeconds(4))); // Applied: no wait
+
+        foreach (var reason in new[] { PaymentReviewReason.NoStockLate, PaymentReviewReason.OutsideWindow, PaymentReviewReason.StopSell, PaymentReviewReason.CheckInPassed })
+        {
+            var reviewed = Charge(attempt: Guid.NewGuid(), txn: $"txn-{reason}");
+            reviewed.RecordWait(PaymentWaitReason.RoomTypeInactive, Now.AddSeconds(1));
+            reviewed.MarkUnderReview(reason, Now.AddSeconds(2));
+            Assert.Equal((reason, null), (reviewed.ReviewReason, reviewed.WaitReason));
+            Assert.Throws<DomainException>(() => reviewed.RecordWait(PaymentWaitReason.PropertyInactive, Now.AddSeconds(3)));
+        }
+
+        var failed = Charge(attempt: Guid.NewGuid(), txn: "txn-failed");
+        failed.RecordWait(PaymentWaitReason.PropertyInactive, Now.AddSeconds(1));
+        failed.MarkFailed(Now.AddSeconds(2));
+        Assert.Null(failed.WaitReason);
+    }
+
+    [Fact]
+    public void An_expired_wait_keeps_the_stored_cause_or_takes_the_one_just_seen_and_is_refund_only()
+    {
+        var stored = Charge(attempt: Guid.NewGuid());
+        stored.RecordWait(PaymentWaitReason.GatewayTimeMissing, Now.AddSeconds(1));
+        stored.MarkWaitExpired(PaymentWaitReason.PropertyInactive, Now.AddSeconds(2)); // the cause that was waited for, not the latest sight
+        Assert.Equal((PaymentDisposition.UnderReview, PaymentReviewReason.WaitExpired, PaymentWaitReason.GatewayTimeMissing, Now.AddSeconds(2)), (stored.Disposition, stored.ReviewReason, stored.WaitReason, stored.VerifiedAtUtc));
+        Assert.Throws<DomainException>(() => stored.Apply(Guid.NewGuid(), Now.AddSeconds(3)));
+        Assert.Throws<DomainException>(() => stored.MarkWaitExpired(PaymentWaitReason.PropertyInactive, Now.AddSeconds(4))); // not pending any more
+        stored.RequestRefund(Guid.NewGuid(), "key-1", Hash, 1_000, Now.AddSeconds(5));
+
+        var first = Charge(attempt: Guid.NewGuid(), txn: "txn-2"); // met a wait reason for the first time at or after the deadline
+        first.MarkWaitExpired(PaymentWaitReason.RoomTypeInactive, Now.AddSeconds(1));
+        Assert.Equal((PaymentReviewReason.WaitExpired, PaymentWaitReason.RoomTypeInactive), (first.ReviewReason, first.WaitReason));
+
+        Assert.Throws<DomainException>(() => Charge(txn: "txn-3").MarkUnderReview(PaymentReviewReason.WaitExpired, Now.AddSeconds(1))); // never without its cause
+        Assert.Throws<DomainException>(() => Charge(txn: "txn-4").MarkWaitExpired((PaymentWaitReason)99, Now.AddSeconds(1)));
+        var applicable = Charge(attempt: Guid.NewGuid(), txn: "txn-5");
+        applicable.MarkApplicable(Now.AddSeconds(1));
+        Assert.Throws<DomainException>(() => applicable.MarkWaitExpired(PaymentWaitReason.PropertyInactive, Now.AddSeconds(2)));
+    }
+
+    [Fact]
+    public void A_refund_never_waits_and_the_wait_reasons_fit_their_column()
+    {
+        var charge = Charge(attempt: Guid.NewGuid());
+        charge.MarkUnderReview(PaymentReviewReason.StopSell, Now.AddSeconds(1));
+        Assert.Null(charge.RequestRefund(Guid.NewGuid(), "key-1", Hash, 100, Now.AddSeconds(2)).WaitReason);
+        Assert.Throws<DomainException>(() => charge.RequestRefund(Guid.NewGuid(), "key-2", Hash, 100, Now.AddSeconds(3)).RecordWait(PaymentWaitReason.PropertyInactive, Now.AddSeconds(4)));
+        Assert.All(Enum.GetNames<PaymentWaitReason>().Concat(Enum.GetNames<PaymentReviewReason>()), name => Assert.InRange(name.Length, 1, 20)); // varchar(20)
     }
 
     [Fact]
