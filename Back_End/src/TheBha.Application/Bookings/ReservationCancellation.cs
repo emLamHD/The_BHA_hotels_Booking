@@ -12,7 +12,10 @@ public enum ReservationCancellationStatus
     Invalid,
     Unauthorized,
     NotFound,
-    Conflict
+    Conflict,
+
+    /// <summary>BHA-CHECKOUT-001-PR16I (ADR 0012 D12): the booking was paid online, so the guest or owner cannot cancel it here; the property handles it. Nothing was written.</summary>
+    OnlineSelfCancelUnavailable
 }
 
 public sealed record ReservationCancellationResult(
@@ -37,6 +40,12 @@ public sealed record ReservationCancellationResult(
 
     public static ReservationCancellationResult Conflict(string error) =>
         new(ReservationCancellationStatus.Conflict, null, error);
+
+    /// <summary>The one fixed answer of D12: never request data, and it names nothing about the payment.</summary>
+    public const string OnlineSelfCancelMessage = "This booking cannot be cancelled online. Please contact the property.";
+
+    public static ReservationCancellationResult OnlineSelfCancelUnavailable() =>
+        new(ReservationCancellationStatus.OnlineSelfCancelUnavailable, null, OnlineSelfCancelMessage);
 }
 
 public interface IReservationCancellationStore

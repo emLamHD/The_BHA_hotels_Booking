@@ -191,7 +191,10 @@ public enum ReservationManagementStatus
     Conflict,
 
     /// <summary>PR12A: the guest's own cancellation took effect, or it had already been cancelled (a replay). Carries no body.</summary>
-    Cancelled
+    Cancelled,
+
+    /// <summary>BHA-CHECKOUT-001-PR16I (ADR 0012 D12): the booking was paid online, so the guest or owner cannot cancel it here; the property handles it. Nothing was written.</summary>
+    OnlineSelfCancelUnavailable
 }
 
 public sealed record ReservationManagementResult(ReservationManagementStatus Status, ReservationManagementDto? Reservation, string? Error)
@@ -209,6 +212,9 @@ public sealed record ReservationManagementResult(ReservationManagementStatus Sta
     public static ReservationManagementResult Conflict(string error) => new(ReservationManagementStatus.Conflict, null, error);
 
     public static ReservationManagementResult Cancelled() => new(ReservationManagementStatus.Cancelled, null, null);
+
+    public static ReservationManagementResult OnlineSelfCancelUnavailable() =>
+        new(ReservationManagementStatus.OnlineSelfCancelUnavailable, null, ReservationCancellationResult.OnlineSelfCancelMessage);
 }
 
 public interface IReservationManagementStore

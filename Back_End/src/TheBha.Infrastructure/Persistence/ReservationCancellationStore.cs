@@ -75,6 +75,13 @@ internal sealed class ReservationCancellationStore(
                 "The requested Reservation does not exist.");
         }
 
+        // D12 (PR16I): owner proven and the transition lock held, before the replay and before any unit, assignment or inventory lock. There is no session here, so nothing to judge before refusing.
+        if (await OnlinePaidReservation.IsAsync(dbContext, reservation.PropertyId, reservation.Id, cancellationToken))
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return ReservationCancellationResult.OnlineSelfCancelUnavailable();
+        }
+
         if (reservation.Status == ReservationStatus.Cancelled)
         {
             await transaction.RollbackAsync(cancellationToken);

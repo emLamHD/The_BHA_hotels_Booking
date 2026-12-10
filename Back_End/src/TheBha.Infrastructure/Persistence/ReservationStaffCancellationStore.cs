@@ -88,6 +88,9 @@ internal sealed class ReservationStaffCancellationStore(
         var now = ReservationManagementRules.TruncateToMicroseconds(timeProvider.GetUtcNow());
         var propertyLocalDate = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(now, timeZone).DateTime);
 
+        // D12 (PR16I): read inside this transaction under the transition lock; no attempt or charge lock (the order is the cancellation's own). It only decides the mark, never the transition.
+        var onlinePaid = await OnlinePaidReservation.IsAsync(dbContext, propertyId, reservationId, cancellationToken);
+
         // The units the board shows: only a Committed unit leaves it with this cancellation.
         var removedUnits = reservation.Units.Where(unit => unit.CommitmentStatus == CommitmentStatus.Committed).OrderBy(unit => unit.Id).ToList();
         try
@@ -98,6 +101,11 @@ internal sealed class ReservationStaffCancellationStore(
         {
             await transaction.RollbackAsync(cancellationToken);
             return ReservationStaffCancellationResult.Conflict($"The Reservation cannot be cancelled: {exception.Message}");
+        }
+
+        if (onlinePaid)
+        {
+            reservation.RequireOnlinePaymentReview(); // the same instant as the cancellation, saved by the same SaveChanges and committed with it
         }
 
         ReservationCommitmentRelease.CancelAssignments(dbContext, reservation, segments, $"staff:{staffId:D}", "Staff cancellation", now);

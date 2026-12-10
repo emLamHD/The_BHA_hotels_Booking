@@ -265,6 +265,17 @@ internal sealed class ReservationManagementStore(
             return ReservationManagementResult.NotFound(NotFound);
         }
 
+        // D12 (PR16I): access proven and the lock held, before the replay and before any unit, assignment or inventory lock. A guest whose session has ended is refused as unauthorized first (a separate read of the clock; the
+        // one the window uses is still read after every wait), so the payment type is never named to someone who is not a valid caller.
+        if (await OnlinePaidReservation.IsAsync(dbContext, reservation.PropertyId, reservation.Id, cancellationToken))
+        {
+            var checkedAt = timeProvider.GetUtcNow();
+            await transaction.RollbackAsync(cancellationToken);
+            return sessionExpiresAt is { } ends && checkedAt >= ends
+                ? ReservationManagementResult.Unauthorized("A valid reservation management session is required.")
+                : ReservationManagementResult.OnlineSelfCancelUnavailable();
+        }
+
         // A no-show is stored as Status Cancelled too: it is never answered as a replay and never overwritten.
         if (reservation.Status == ReservationStatus.Cancelled)
         {
@@ -521,6 +532,12 @@ internal sealed class ReservationManagementStore(
         if (!propertyActive || !selfCancelPilot.Allows(reservation.PropertyId) ||
             reservation.Status != ReservationStatus.Confirmed || reservation.CheckedInAtUtc is not null ||
             !TimeZoneInfo.TryFindSystemTimeZoneById(timeZoneId, out var timeZone))
+        {
+            return false;
+        }
+
+        // D12 (PR16I): an order paid online is handled by the property, whatever the cutoff or the pilot would allow.
+        if (await OnlinePaidReservation.IsAsync(dbContext, reservation.PropertyId, reservation.Id, cancellationToken))
         {
             return false;
         }
