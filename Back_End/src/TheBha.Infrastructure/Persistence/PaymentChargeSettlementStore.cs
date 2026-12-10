@@ -151,7 +151,7 @@ public sealed class PaymentChargeSettlementStore(
             case PaymentChargeEligibilityStatus.StopSell:
                 return await WriteReviewAsync(read, PaymentSettlementReview.StopSell, cancellationToken);
             case PaymentChargeEligibilityStatus.HoldValidStockShort:
-                return await WaitAsync(read, PaymentWaitReason.HoldValidStockShort, cancellationToken);
+                return await WaitUnlessFixedFactAsync(read, PaymentWaitReason.HoldValidStockShort, cancellationToken);
             case PaymentChargeEligibilityStatus.StayNotQualifying:
                 var review = PaymentSettlementRules.ReviewOf(eligibility, read.CheckInPassed);
                 if (review == PaymentSettlementReview.CheckInPassed)
@@ -159,10 +159,10 @@ public sealed class PaymentChargeSettlementStore(
                     return await WriteReviewAsync(read, review, cancellationToken);
                 }
 
-                return await WaitAsync(read, holdWait ? PaymentWaitReason.HoldValidStockShort : PaymentSettlementRules.WaitOf(review)!.Value, cancellationToken);
+                return await WaitUnlessFixedFactAsync(read, holdWait ? PaymentWaitReason.HoldValidStockShort : PaymentSettlementRules.WaitOf(review)!.Value, cancellationToken);
             default:
                 return holdWait
-                    ? await WaitAsync(read, PaymentWaitReason.HoldValidStockShort, cancellationToken)
+                    ? await WaitUnlessFixedFactAsync(read, PaymentWaitReason.HoldValidStockShort, cancellationToken)
                     : await SettleLockedAsync(read, provider, providerTransactionId, cancellationToken);
         }
     }
@@ -222,6 +222,22 @@ public sealed class PaymentChargeSettlementStore(
     }
 
     /// <summary>A Pending Charge that can still be settled: at or after the deadline it is held for WaitExpired (the Charge never stored a wait before); before it, the reason is stored only when it is new, and a replay writes nothing.</summary>
+    /// <summary>PR16J-C2: before any branch that would write a wait or keep waiting, the facts that can never recover (the price snapshot, then a paid-at outside the attempt's life) are checked with the rules the settle path uses, under the same locks. A defect is written at once with its own reason, over a wait and over a wait that would expire on this very call. A missing paid-at is not one: it stays a wait (D9). A stored wait that already reached its deadline never gets here (V1).</summary>
+    private async Task<Outcome> WaitUnlessFixedFactAsync(PaymentChargeLockedRead read, PaymentWaitReason wait, CancellationToken cancellationToken)
+    {
+        // The promotion row belongs to the Hold and is not part of the locked read; it is read here, under the same locks.
+        await dbContext.Entry(read.Hold!).Reference(item => item.PromotionApplication).LoadAsync(cancellationToken);
+        var fixedFact = PaymentSettlementRules.Snapshot(read.Attempt!, read.Charge!, read.Hold!);
+        if (fixedFact == PaymentSettlementReview.None)
+        {
+            fixedFact = PaymentSettlementRules.GatewayTime(read.Evidence!.ProviderPaidAtUtc, read.Attempt!.CreatedAtUtc, read.Evidence.FirstObservedAtUtc);
+        }
+
+        return fixedFact is PaymentSettlementReview.None or PaymentSettlementReview.GatewayTimeMissing
+            ? await WaitAsync(read, wait, cancellationToken)
+            : await WriteReviewAsync(read, fixedFact, cancellationToken);
+    }
+
     private async Task<Outcome> WaitAsync(PaymentChargeLockedRead read, PaymentWaitReason wait, CancellationToken cancellationToken)
     {
         var deadline = Deadline(read);

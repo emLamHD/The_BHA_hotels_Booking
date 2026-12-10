@@ -630,6 +630,156 @@ public sealed class PaymentChargeSettlementStoreTests(PostgreSqlWebApplicationFa
         Assert.Equal(PaymentChargeSettlementStatus.NotEligible, (await SettleQuietlyAsync("txn_1", Deadline.AddHours(1))).Status); // replay: the gate stops it and nothing is written again
     }
 
+    // ---------- PR16J-C2: what can never recover is written before any wait ----------
+
+    private static DateTimeOffset? PaidFor(string defect) => defect switch
+    {
+        "paid_before_attempt" => Base.AddSeconds(-1),
+        "paid_after_first_observed" => Observed.AddSeconds(1),
+        _ => null // the default paid moment, which is in range
+    };
+
+    private Task InjectSnapshotDefectAsync(string defect, Guid holdId) =>
+        defect == "snapshot" ? ExecuteAsync($"""UPDATE "InventoryHolds" SET "TotalAmount" = "TotalAmount" + 1000 WHERE "Id" = '{holdId}' """) : Task.CompletedTask;
+
+    private Task CauseWaitAsync(string setup) => setup switch
+    {
+        "Property" or "RoomType" => SetActiveAsync(setup, false),
+        _ => ControlAsync(0, limit: 0) // a valid Hold with no stock
+    };
+
+    private static PaymentWaitReason WaitFor(string setup) => setup switch
+    {
+        "Property" => PaymentWaitReason.PropertyInactive,
+        "RoomType" => PaymentWaitReason.RoomTypeInactive,
+        _ => PaymentWaitReason.HoldValidStockShort
+    };
+
+    private static (PaymentSettlementReview Review, string Reason) FixedFor(string defect) =>
+        defect == "snapshot" ? (PaymentSettlementReview.SnapshotMismatch, "SnapshotMismatch") : (PaymentSettlementReview.PaidAtOutOfRange, "PaidAtOutOfRange");
+
+    [Theory]
+    [InlineData("Property", "snapshot")]
+    [InlineData("Property", "paid_before_attempt")]
+    [InlineData("Property", "paid_after_first_observed")]
+    [InlineData("RoomType", "snapshot")]
+    [InlineData("RoomType", "paid_before_attempt")]
+    [InlineData("RoomType", "paid_after_first_observed")]
+    [InlineData("Hold", "snapshot")]
+    [InlineData("Hold", "paid_before_attempt")]
+    [InlineData("Hold", "paid_after_first_observed")]
+    public async Task A_fixed_defect_is_written_at_once_instead_of_a_first_wait(string setup, string defect)
+    {
+        var attempt = await ReadyAsync(paidAt: PaidFor(defect));
+        var holdId = await HoldIdAsync(attempt.AttemptId);
+        await InjectSnapshotDefectAsync(defect, holdId);
+        await CauseWaitAsync(setup);
+        var holdBefore = await HoldStatusAsync(holdId);
+
+        var result = await SettleAsync("txn_1", Observed.AddMinutes(1));
+
+        var (review, reason) = FixedFor(defect);
+        Assert.Equal((PaymentChargeSettlementStatus.ReviewRecorded, review), (result.Status, result.Review));
+        Assert.Equal($"UnderReview|{reason}|-", await WaitChargeAsync("txn_1")); // no wait is stored with it
+        Assert.Equal("NeedsReview|-", await AttemptRowAsync(attempt.AttemptId));
+        Assert.Equal(holdBefore, await HoldStatusAsync(holdId));
+        await AssertNoMoneyEffectsAsync();
+        await AssertQuietAsync();
+        Assert.Equal(PaymentChargeSettlementStatus.NotEligible, (await SettleQuietlyAsync("txn_1", Observed.AddMinutes(2))).Status); // replay writes nothing
+    }
+
+    [Fact]
+    public async Task A_fixed_defect_snapshot_wins_over_a_paid_moment_out_of_range_when_both_are_wrong_before_a_wait()
+    {
+        var attempt = await ReadyAsync(paidAt: PaidFor("paid_before_attempt"));
+        await InjectSnapshotDefectAsync("snapshot", await HoldIdAsync(attempt.AttemptId));
+        await CauseWaitAsync("Property");
+
+        var result = await SettleAsync("txn_1", Observed.AddMinutes(1));
+
+        Assert.Equal((PaymentChargeSettlementStatus.ReviewRecorded, PaymentSettlementReview.SnapshotMismatch), (result.Status, result.Review)); // the order the settle path uses
+        Assert.Equal("UnderReview|SnapshotMismatch|-", await WaitChargeAsync("txn_1"));
+    }
+
+    [Fact]
+    public async Task A_fixed_defect_that_shows_up_on_a_Charge_that_already_waits_ends_the_wait_with_its_own_reason_and_clears_the_wait()
+    {
+        // A wait for the Hold to end, kept even though the stock came back, until a defect of the price snapshot shows.
+        var attempt = await ReadyAsync();
+        await ControlAsync(0, limit: 0);
+        Assert.Equal(PaymentWaitReason.HoldValidStockShort, (await SettleAsync("txn_1", Observed.AddMinutes(1))).Wait);
+        await ControlAsync(0, limit: null);
+        Assert.Equal(PaymentChargeSettlementStatus.Waiting, (await SettleQuietlyAsync("txn_1", Observed.AddMinutes(2))).Status); // control: no defect, the wait for the Hold stays
+        await InjectSnapshotDefectAsync("snapshot", await HoldIdAsync(attempt.AttemptId));
+
+        var snapshot = await SettleAsync("txn_1", Observed.AddMinutes(3));
+
+        Assert.Equal((PaymentChargeSettlementStatus.ReviewRecorded, PaymentSettlementReview.SnapshotMismatch), (snapshot.Status, snapshot.Review));
+        Assert.Equal("UnderReview|SnapshotMismatch|-", await WaitChargeAsync("txn_1"));
+        Assert.Equal("NeedsReview|-", await AttemptRowAsync(attempt.AttemptId));
+        await AssertNoMoneyEffectsAsync();
+
+        // A wait for a missing paid moment while the Property is inactive: the evidence then brings a paid moment outside the attempt's life.
+        var second = await ReadyAsync("txn_2", noPaidAt: true);
+        await SetActiveAsync("Property", false);
+        var waiting = await SettleAsync("txn_2", Observed.AddMinutes(1));
+        Assert.Equal((PaymentChargeSettlementStatus.Waiting, PaymentWaitReason.PropertyInactive), (waiting.Status, waiting.Wait)); // control: a missing paid moment is no defect, the operational reason is kept
+        await RecordAsync(second.ProviderReference, "txn_2", second.PayableAmount, second.AttemptId, Observed.AddMinutes(2), PaidFor("paid_before_attempt"));
+        var paid = await SettleAsync("txn_2", Observed.AddMinutes(3));
+        Assert.Equal((PaymentChargeSettlementStatus.ReviewRecorded, PaymentSettlementReview.PaidAtOutOfRange), (paid.Status, paid.Review));
+        Assert.Equal("UnderReview|PaidAtOutOfRange|-", await WaitChargeAsync("txn_2"));
+        Assert.Equal("NeedsReview|-", await AttemptRowAsync(second.AttemptId));
+        await AssertNoMoneyEffectsAsync();
+    }
+
+    [Theory]
+    [InlineData("snapshot", 0)]
+    [InlineData("snapshot", 10)]
+    [InlineData("paid_before_attempt", 0)]
+    [InlineData("paid_after_first_observed", 10)]
+    public async Task A_fixed_defect_beats_a_first_wait_that_would_end_at_or_after_the_deadline(string defect, int ticks)
+    {
+        var attempt = await ReadyAsync(paidAt: PaidFor(defect));
+        await InjectSnapshotDefectAsync(defect, await HoldIdAsync(attempt.AttemptId));
+        await SetActiveAsync("Property", false);
+
+        var result = await SettleAsync("txn_1", Deadline.AddTicks(ticks));
+
+        var (review, reason) = FixedFor(defect);
+        Assert.Equal((PaymentChargeSettlementStatus.ReviewRecorded, review), (result.Status, result.Review)); // not WaitExpired
+        Assert.Equal($"UnderReview|{reason}|-", await WaitChargeAsync("txn_1"));
+        Assert.Equal("NeedsReview|-", await AttemptRowAsync(attempt.AttemptId));
+        await AssertNoMoneyEffectsAsync();
+        await AssertQuietAsync();
+    }
+
+    [Fact]
+    public async Task A_fixed_defect_seen_after_a_stored_wait_reached_its_deadline_does_not_change_WaitExpired_and_the_clock_guard_stands_before_every_write()
+    {
+        var attempt = await ReadyAsync();
+        await SetActiveAsync("Property", false);
+        Assert.Equal(PaymentChargeSettlementStatus.Waiting, (await SettleAsync("txn_1", Observed.AddMinutes(1))).Status);
+        await InjectSnapshotDefectAsync("snapshot", await HoldIdAsync(attempt.AttemptId));
+
+        var expired = await SettleAsync("txn_1", Deadline);
+
+        Assert.Equal((PaymentChargeSettlementStatus.ReviewRecorded, PaymentSettlementReview.WaitExpired), (expired.Status, expired.Review)); // V1: the stored wait is not reclassified
+        Assert.Equal("UnderReview|WaitExpired|PropertyInactive", await WaitChargeAsync("txn_1"));
+        Assert.Equal("NeedsReview|-", await AttemptRowAsync(attempt.AttemptId));
+        await AssertNoMoneyEffectsAsync();
+        Assert.Equal(PaymentChargeSettlementStatus.NotEligible, (await SettleQuietlyAsync("txn_1", Deadline.AddHours(1))).Status);
+
+        // The guard: a defect that would move an attempt whose row is ahead of the clock writes nothing.
+        var behind = await ReadyAsync("txn_2");
+        await InjectSnapshotDefectAsync("snapshot", await HoldIdAsync(behind.AttemptId));
+        await SetActiveAsync("Property", false);
+        await ExecuteAsync($"""UPDATE "PaymentAttempts" SET "UpdatedAtUtc" = '{Sql(Observed.AddHours(1))}', "Version" = "Version" + 1 WHERE "Id" = '{behind.AttemptId}' """);
+        var before = await RowsAsync();
+        var guarded = await SettleAsync("txn_2", Observed.AddMinutes(1));
+        Assert.Equal((PaymentChargeSettlementStatus.ReviewRequired, PaymentSettlementReview.ClockBehindStoredRow), (guarded.Status, guarded.Review));
+        Assert.Equal(before, await RowsAsync());
+    }
+
     [Fact]
     public async Task The_168_hour_window_caps_the_wait_and_a_first_observation_at_the_window_is_still_OutsideWindow()
     {
