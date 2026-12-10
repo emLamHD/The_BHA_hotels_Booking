@@ -127,7 +127,14 @@ internal sealed class PaymentTransactionConfiguration : IEntityTypeConfiguration
                 "\"RefundStatus\" IN ('Requested', 'Submitted', 'Succeeded', 'Failed', 'Cancelled')");
             table.HasCheckConstraint(
                 "CK_PaymentTransactions_ReviewReasonSet",
-                "\"ReviewReason\" IN ('AttemptTerminal', 'SecondCharge', 'Mismatch', 'UnknownReference', 'NoStockLate', 'OutsideWindow', 'RefundMismatch')");
+                "\"ReviewReason\" IN ('AttemptTerminal', 'SecondCharge', 'Mismatch', 'UnknownReference', 'NoStockLate', 'OutsideWindow', 'RefundMismatch', 'StopSell', 'CheckInPassed', 'InconsistentHold', 'SnapshotMismatch', 'PaidAtOutOfRange', 'WaitExpired')");
+            // PR16J: what a pending charge waits for. Only a charge carries one, only while Pending or held for WaitExpired (which cannot exist without it).
+            table.HasCheckConstraint(
+                "CK_PaymentTransactions_WaitReasonSet",
+                "\"WaitReason\" IN ('GatewayTimeMissing', 'HoldValidStockShort', 'PropertyInactive', 'RoomTypeInactive')");
+            table.HasCheckConstraint(
+                "CK_PaymentTransactions_Wait",
+                "(\"WaitReason\" IS NULL OR (\"Kind\" = 'Charge' AND (\"Disposition\" = 'Pending' OR (\"Disposition\" = 'UnderReview' AND \"ReviewReason\" = 'WaitExpired')))) AND (\"ReviewReason\" IS DISTINCT FROM 'WaitExpired' OR \"WaitReason\" IS NOT NULL)");
             // A charge has the gateway's transaction id, a disposition and both totals, and nothing of a refund; a refund is the reverse and always points at a charge (OriginalKind, tested explicitly as NOT NULL and Charge, makes the composite foreign key refuse a refund as its target and cannot be skipped by a NULL).
             table.HasCheckConstraint(
                 "CK_PaymentTransactions_ChargeShape",
@@ -163,6 +170,7 @@ internal sealed class PaymentTransactionConfiguration : IEntityTypeConfiguration
         builder.Property(transaction => transaction.ReviewReason).HasConversion<string>().HasMaxLength(20);
         builder.Property(transaction => transaction.VerifiedAtUtc).HasColumnType("timestamp with time zone");
         builder.Property(transaction => transaction.Disposition).HasConversion<string>().HasMaxLength(20);
+        builder.Property(transaction => transaction.WaitReason).HasConversion<string>().HasMaxLength(20);
         builder.Property(transaction => transaction.RefundReservedTotal).HasColumnType("bigint");
         builder.Property(transaction => transaction.RefundedTotal).HasColumnType("bigint");
         builder.Property(transaction => transaction.RefundStatus).HasConversion<string>().HasMaxLength(20);

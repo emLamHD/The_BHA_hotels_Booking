@@ -2262,6 +2262,10 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         .IsConcurrencyToken()
                         .HasColumnType("integer");
 
+                    b.Property<string>("WaitReason")
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)");
+
                     b.HasKey("Id");
 
                     b.HasIndex("AttemptId");
@@ -2306,11 +2310,15 @@ namespace TheBha.Infrastructure.Persistence.Migrations
 
                             t.HasCheckConstraint("CK_PaymentTransactions_Review", "(\"Kind\" <> 'Charge' OR ((\"Disposition\" = 'UnderReview') = (\"ReviewReason\" IS NOT NULL) AND \"ReviewReason\" IS DISTINCT FROM 'RefundMismatch')) AND (\"Kind\" <> 'Refund' OR \"ReviewReason\" IS NULL OR (\"ReviewReason\" = 'RefundMismatch' AND \"RefundStatus\" = 'Submitted'))");
 
-                            t.HasCheckConstraint("CK_PaymentTransactions_ReviewReasonSet", "\"ReviewReason\" IN ('AttemptTerminal', 'SecondCharge', 'Mismatch', 'UnknownReference', 'NoStockLate', 'OutsideWindow', 'RefundMismatch')");
+                            t.HasCheckConstraint("CK_PaymentTransactions_ReviewReasonSet", "\"ReviewReason\" IN ('AttemptTerminal', 'SecondCharge', 'Mismatch', 'UnknownReference', 'NoStockLate', 'OutsideWindow', 'RefundMismatch', 'StopSell', 'CheckInPassed', 'InconsistentHold', 'SnapshotMismatch', 'PaidAtOutOfRange', 'WaitExpired')");
 
                             t.HasCheckConstraint("CK_PaymentTransactions_Times", "\"UpdatedAtUtc\" >= \"CreatedAtUtc\" AND \"Version\" >= 0");
 
                             t.HasCheckConstraint("CK_PaymentTransactions_Verified", "(\"Disposition\" IS NULL OR \"Disposition\" NOT IN ('Applicable', 'Applied', 'UnderReview') OR \"VerifiedAtUtc\" IS NOT NULL) AND (\"RefundStatus\" IS DISTINCT FROM 'Succeeded' OR \"VerifiedAtUtc\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_PaymentTransactions_Wait", "(\"WaitReason\" IS NULL OR (\"Kind\" = 'Charge' AND (\"Disposition\" = 'Pending' OR (\"Disposition\" = 'UnderReview' AND \"ReviewReason\" = 'WaitExpired')))) AND (\"ReviewReason\" IS DISTINCT FROM 'WaitExpired' OR \"WaitReason\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_PaymentTransactions_WaitReasonSet", "\"WaitReason\" IN ('GatewayTimeMissing', 'HoldValidStockShort', 'PropertyInactive', 'RoomTypeInactive')");
                         });
                 });
 
