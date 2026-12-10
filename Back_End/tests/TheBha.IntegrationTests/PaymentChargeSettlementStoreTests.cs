@@ -604,6 +604,32 @@ public sealed class PaymentChargeSettlementStoreTests(PostgreSqlWebApplicationFa
         Assert.Equal(PaymentChargeSettlementStatus.Settled, (await SettleAsync("txn_never", Deadline.AddHours(1))).Status);
     }
 
+    [Theory]
+    [InlineData(-10, false)]
+    [InlineData(0, true)]
+    [InlineData(10, true)]
+    public async Task A_stored_wait_that_has_reached_its_deadline_is_expired_with_its_cause_even_when_the_Hold_has_become_inconsistent(int ticks, bool expired)
+    {
+        var attempt = await ReadyAsync(noPaidAt: true);
+        var holdId = await HoldIdAsync(attempt.AttemptId);
+        Assert.Equal(PaymentChargeSettlementStatus.Waiting, (await SettleAsync("txn_1", Observed.AddMinutes(1))).Status); // the wait is stored by a valid Tx D call
+        Assert.Equal("Pending|-|GatewayTimeMissing", await WaitChargeAsync("txn_1"));
+        await ExecuteAsync($"""UPDATE "InventoryHolds" SET "CurrencyCode" = 'USD' WHERE "Id" = '{holdId}' """); // the evidence stays clean and linked; only the Hold is damaged
+        var holdBefore = await HoldStatusAsync(holdId);
+
+        var result = await SettleAsync("txn_1", Deadline.AddTicks(ticks));
+
+        var review = expired ? PaymentSettlementReview.WaitExpired : PaymentSettlementReview.InconsistentHold;
+        Assert.Equal((PaymentChargeSettlementStatus.ReviewRecorded, review), (result.Status, result.Review));
+        Assert.Equal(expired ? "UnderReview|WaitExpired|GatewayTimeMissing" : "UnderReview|InconsistentHold|-", await WaitChargeAsync("txn_1")); // before the deadline the wait is forgotten as in V6; at it, the stored cause stays
+        Assert.Equal("NeedsReview|-", await AttemptRowAsync(attempt.AttemptId));
+        Assert.Equal(holdBefore, await HoldStatusAsync(holdId));
+        await AssertNoMoneyEffectsAsync();
+        await AssertQuietAsync();
+
+        Assert.Equal(PaymentChargeSettlementStatus.NotEligible, (await SettleQuietlyAsync("txn_1", Deadline.AddHours(1))).Status); // replay: the gate stops it and nothing is written again
+    }
+
     [Fact]
     public async Task The_168_hour_window_caps_the_wait_and_a_first_observation_at_the_window_is_still_OutsideWindow()
     {

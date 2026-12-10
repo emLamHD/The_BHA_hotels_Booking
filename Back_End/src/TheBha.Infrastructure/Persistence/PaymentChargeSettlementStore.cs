@@ -116,7 +116,11 @@ public sealed class PaymentChargeSettlementStore(
             case PaymentChargeEligibilityStatus.OutsideWindow:
                 return await WriteOutsideWindowAsync(read, cancellationToken);
             case PaymentChargeEligibilityStatus.InconsistentData:
-                return await WriteReviewAsync(read, PaymentSettlementReview.InconsistentHold, cancellationToken);
+                // PR16J-C1: the read stops before the clock here, so take it once now (after the Attempt, Charge and Hold locks): the same value decides the deadline and is written. A stored wait that has reached its deadline keeps its cause as WaitExpired instead of being replaced by InconsistentHold.
+                var damaged = read with { Now = NowOf(read) };
+                return charge.WaitReason is { } stored && PaymentSettlementRules.WaitReached(Deadline(damaged), damaged.Now!.Value)
+                    ? await WriteWaitExpiredAsync(damaged, stored, cancellationToken)
+                    : await WriteReviewAsync(damaged, PaymentSettlementReview.InconsistentHold, cancellationToken);
             case PaymentChargeEligibilityStatus.NoStockLate or PaymentChargeEligibilityStatus.StopSell or PaymentChargeEligibilityStatus.HoldValidStockShort or PaymentChargeEligibilityStatus.StayNotQualifying
                 or PaymentChargeEligibilityStatus.EligibleHoldValid or PaymentChargeEligibilityStatus.EligibleLateMoney:
                 return await DecideStayAsync(read, provider, providerTransactionId, cancellationToken);
