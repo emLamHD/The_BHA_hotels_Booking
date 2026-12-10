@@ -753,6 +753,28 @@ public sealed class PaymentChargeSettlementStoreTests(PostgreSqlWebApplicationFa
         await AssertQuietAsync();
     }
 
+    [Theory]
+    [InlineData("paid_before_attempt")]
+    [InlineData("paid_after_first_observed")]
+    public async Task A_fixed_defect_in_a_paid_moment_that_arrives_after_a_stored_Hold_wait_ends_it_with_its_own_reason(string defect)
+    {
+        var attempt = await ReadyAsync(noPaidAt: true);
+        await ControlAsync(0, limit: 0);
+        var waiting = await SettleAsync("txn_1", Observed.AddMinutes(1));
+        Assert.Equal((PaymentChargeSettlementStatus.Waiting, PaymentWaitReason.HoldValidStockShort), (waiting.Status, waiting.Wait)); // a missing paid moment is no defect: the wait for the Hold is stored
+        await ControlAsync(0, limit: null); // the stock is back: the Hold wait is kept while the Hold is valid
+        await RecordAsync(attempt.ProviderReference, "txn_1", attempt.PayableAmount, attempt.AttemptId, Observed.AddMinutes(2), PaidFor(defect));
+
+        var result = await SettleAsync("txn_1", Observed.AddMinutes(3));
+
+        var (review, reason) = FixedFor(defect);
+        Assert.Equal((PaymentChargeSettlementStatus.ReviewRecorded, review), (result.Status, result.Review));
+        Assert.Equal($"UnderReview|{reason}|-", await WaitChargeAsync("txn_1")); // the stored wait is cleared
+        Assert.Equal("NeedsReview|-", await AttemptRowAsync(attempt.AttemptId));
+        await AssertNoMoneyEffectsAsync();
+        await AssertQuietAsync();
+    }
+
     [Fact]
     public async Task A_fixed_defect_seen_after_a_stored_wait_reached_its_deadline_does_not_change_WaitExpired_and_the_clock_guard_stands_before_every_write()
     {
