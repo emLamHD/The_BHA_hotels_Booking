@@ -8,6 +8,8 @@ namespace TheBha.Infrastructure.Persistence;
 /// <summary>What one locked read of a Charge found: the answer and the rows it was made from (tracked only when the caller asked for it).</summary>
 /// <param name="LinkChanged">The Charge was linked to an attempt this read did not lock: the caller ends its transaction and starts again; nothing in this record is an answer.</param>
 /// <param name="Now">The clock, read once after the last lock; <c>null</c> when the read stopped before the Hold's locks.</param>
+/// <param name="HoldIsValid">Tx D only (PR16J): whether the Hold was valid at <paramref name="Now"/>. Not part of any PR16F answer.</param>
+/// <param name="CheckInPassed">Tx D only (PR16J): the check-in is before the Property's local date, known only when the Property row and its time zone were read; it is told apart from an inactive Property or RoomType, which PR16F's answer cannot do. Not part of any PR16F answer.</param>
 internal sealed record PaymentChargeLockedRead(
     PaymentChargeEligibilityResult Result,
     bool LinkChanged = false,
@@ -17,7 +19,9 @@ internal sealed record PaymentChargeLockedRead(
     InventoryHold? Hold = null,
     Guid? RoomTypeId = null,
     string? TimeZoneId = null,
-    DateTimeOffset? Now = null);
+    DateTimeOffset? Now = null,
+    bool HoldIsValid = false,
+    bool CheckInPassed = false);
 
 /// <summary>
 /// The locked read both the read-only check (PR16F) and Tx D (PR16H) are built on, so the two can never decide from different rules. It runs INSIDE the transaction the caller has open and never ends it: in this order and never
@@ -98,8 +102,8 @@ internal static class PaymentChargeLockedReader
         var now = timeProvider.GetUtcNow().ToUniversalTime();
         var holdIsValid = PaymentChargeEligibilityRules.HoldIsValid(stay, now);
         var outsideWindow = PaymentChargeEligibilityRules.Window(holdIsValid, linkedAttempt, linkedEvidence);
-        PaymentChargeLockedRead Answer(PaymentChargeEligibilityResult result, string? timeZoneId = null) =>
-            new(result, Charge: charge, Evidence: evidence, Attempt: attempt, Hold: stay, RoomTypeId: roomTypeId, TimeZoneId: timeZoneId, Now: now);
+        PaymentChargeLockedRead Answer(PaymentChargeEligibilityResult result, string? timeZoneId = null, bool checkInPassed = false) =>
+            new(result, Charge: charge, Evidence: evidence, Attempt: attempt, Hold: stay, RoomTypeId: roomTypeId, TimeZoneId: timeZoneId, Now: now, HoldIsValid: holdIsValid, CheckInPassed: checkInPassed);
         if (outsideWindow is not null)
         {
             return Answer(outsideWindow);
@@ -113,13 +117,14 @@ internal static class PaymentChargeLockedReader
             .AnyAsync(item => item.Id == roomTypeId && item.PropertyId == stay.PropertyId && item.IsActive, cancellationToken);
         var localToday = property is null ? default : DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(now, TimeZoneInfo.FindSystemTimeZoneById(property.TimeZone)).DateTime);
         var notQualifying = PaymentChargeEligibilityRules.Stay(property?.IsActive == true, roomTypeActive, stay.CheckIn, localToday);
+        var checkInPassed = property is not null && stay.CheckIn < localToday; // never guessed without the Property's own time zone
         if (notQualifying is not null)
         {
-            return Answer(notQualifying, property?.TimeZone);
+            return Answer(notQualifying, property?.TimeZone, checkInPassed);
         }
 
         var inventory = await BookingOfferEvaluator.CheckInventoryAsync(
             dbContext, stay.PropertyId, roomTypeId, stay.CheckIn, stay.CheckOut, stay.Items.Count, now, stay.Id, cancellationToken);
-        return Answer(PaymentChargeEligibilityRules.Stock(holdIsValid, inventory.StopSellNights, inventory.ShortNights), property?.TimeZone);
+        return Answer(PaymentChargeEligibilityRules.Stock(holdIsValid, inventory.StopSellNights, inventory.ShortNights), property?.TimeZone, checkInPassed);
     }
 }

@@ -21,7 +21,10 @@ namespace TheBha.Infrastructure.Persistence;
 /// <item>A Charge that is already Applied is a replay: its stored links are checked and the same reservation is returned without a write; links that do not prove one settlement are reported, never repaired.</item>
 /// <item>Late money first seen at or after <c>ExpiresAtUtc</c> + 168 h writes <c>UnderReview(OutsideWindow)</c> on the Charge only; late money inside the window with no stock writes <c>UnderReview(NoStockLate)</c> and moves the attempt to
 /// NeedsReview, both or neither.</item>
-/// <item>Stop-sell, a short Hold that is still valid, a stay that no longer qualifies, an inconsistent Hold or snapshot, a missing or out-of-range provider paid-at moment and a clock behind a stored row write NOTHING and are returned with their own reason.</item>
+/// <item>BHA-CHECKOUT-001-PR16J: what is not settled is written down, in the same transaction and under the same locks, so a caller never has to guess. Written at once as <c>UnderReview</c> (and the attempt to NeedsReview when the existing edge allows
+/// it): an inconsistent Hold or snapshot, stop-sell, a check-in that has passed, a paid-at moment outside the attempt's life. A Pending Charge that can still be settled stores what it waits for (<see cref="PaymentWaitReason"/>: no paid-at yet, a valid Hold
+/// with no stock, an inactive Property or RoomType) until <see cref="PaymentSettlementRules.WaitDeadline"/>; at that moment (<c>now &gt;= deadline</c>) it becomes <c>UnderReview(WaitExpired)</c>, and a Charge that already stored a wait gets that before anything
+/// is decided again. A clock behind a stored row, and a replay over a damaged chain, write NOTHING. No review branch makes a reservation, folio entry, refund, outbox event or Calendar event.</item>
 /// <item>Otherwise: the Hold is cancelled when still Active (a Hold needs no valid expiry for that), one Direct reservation is built from the Hold's snapshot (owner account from the attempt, a fresh internal hash for a guest), the folio
 /// gets <c>charge:initial</c> and exactly one gateway Payment (<see cref="PaymentSettlementRules.PostingKey"/>, occurred at the provider's paid-at moment), the Charge goes Pending → Applicable → Applied with that folio entry, the attempt is
 /// Confirmed with the reservation, one <c>ReservationConfirmed</c> event is queued and one Calendar event per unit is recorded as the last statement before COMMIT. Only after COMMIT is the Calendar hint sent.</item>
@@ -112,16 +115,132 @@ public sealed class PaymentChargeSettlementStore(
         {
             case PaymentChargeEligibilityStatus.OutsideWindow:
                 return await WriteOutsideWindowAsync(read, cancellationToken);
-            case PaymentChargeEligibilityStatus.NoStockLate:
-                return await WriteNoStockLateAsync(read, cancellationToken);
-            case PaymentChargeEligibilityStatus.EligibleHoldValid or PaymentChargeEligibilityStatus.EligibleLateMoney:
-                return await SettleLockedAsync(read, provider, providerTransactionId, cancellationToken);
-            case PaymentChargeEligibilityStatus.InconsistentData or PaymentChargeEligibilityStatus.StopSell or PaymentChargeEligibilityStatus.HoldValidStockShort or PaymentChargeEligibilityStatus.StayNotQualifying:
-                return Review(PaymentSettlementRules.ReviewOf(eligibility), eligibility);
+            case PaymentChargeEligibilityStatus.InconsistentData:
+                return await WriteReviewAsync(read, PaymentSettlementReview.InconsistentHold, cancellationToken);
+            case PaymentChargeEligibilityStatus.NoStockLate or PaymentChargeEligibilityStatus.StopSell or PaymentChargeEligibilityStatus.HoldValidStockShort or PaymentChargeEligibilityStatus.StayNotQualifying
+                or PaymentChargeEligibilityStatus.EligibleHoldValid or PaymentChargeEligibilityStatus.EligibleLateMoney:
+                return await DecideStayAsync(read, provider, providerTransactionId, cancellationToken);
             default:
                 // The PR16E gate did not say "wait for Tx D": classifying, linking and the other decisions are not Tx D's, and nothing is written here.
                 return new Outcome(new PaymentChargeSettlementResult(PaymentChargeSettlementStatus.NotEligible, Eligibility: eligibility));
         }
+    }
+
+    /// <summary>What is decided once the Hold, the 168-hour window and the stay's rows are read (PR16J, V1 to V5): the stored wait first, then each answer of the check in its own way.</summary>
+    private async Task<Outcome> DecideStayAsync(PaymentChargeLockedRead read, string provider, string providerTransactionId, CancellationToken cancellationToken)
+    {
+        var charge = read.Charge!;
+        var eligibility = read.Result;
+
+        // V1: a Charge that already waits and has reached its deadline is held for WaitExpired before anything is decided again, whatever has recovered since. The deadline is a function of stored facts: a retry cannot move it.
+        if (charge.WaitReason is { } stored && PaymentSettlementRules.WaitReached(Deadline(read), read.Now!.Value))
+        {
+            return await WriteWaitExpiredAsync(read, stored, cancellationToken);
+        }
+
+        // D3: a Charge that waited for its Hold to run out keeps waiting for exactly that while the Hold is valid, even when the stock is back or another waiting reason shows up.
+        var holdWait = charge.WaitReason == PaymentWaitReason.HoldValidStockShort && read.HoldIsValid;
+        switch (eligibility.Status)
+        {
+            case PaymentChargeEligibilityStatus.NoStockLate:
+                return await WriteNoStockLateAsync(read, cancellationToken);
+            case PaymentChargeEligibilityStatus.StopSell:
+                return await WriteReviewAsync(read, PaymentSettlementReview.StopSell, cancellationToken);
+            case PaymentChargeEligibilityStatus.HoldValidStockShort:
+                return await WaitAsync(read, PaymentWaitReason.HoldValidStockShort, cancellationToken);
+            case PaymentChargeEligibilityStatus.StayNotQualifying:
+                var review = PaymentSettlementRules.ReviewOf(eligibility, read.CheckInPassed);
+                if (review == PaymentSettlementReview.CheckInPassed)
+                {
+                    return await WriteReviewAsync(read, review, cancellationToken);
+                }
+
+                return await WaitAsync(read, holdWait ? PaymentWaitReason.HoldValidStockShort : PaymentSettlementRules.WaitOf(review)!.Value, cancellationToken);
+            default:
+                return holdWait
+                    ? await WaitAsync(read, PaymentWaitReason.HoldValidStockShort, cancellationToken)
+                    : await SettleLockedAsync(read, provider, providerTransactionId, cancellationToken);
+        }
+    }
+
+    private static DateTimeOffset Deadline(PaymentChargeLockedRead read) => PaymentSettlementRules.WaitDeadline(read.Evidence!.FirstObservedAtUtc, read.Attempt!.ExpiresAtUtc);
+
+    /// <summary>The clock after the locks (read once with them, or here when the read stopped before the stay's rows), never behind a row this call would update. Both rows are the ones the locks protect.</summary>
+    private DateTimeOffset NowOf(PaymentChargeLockedRead read) => read.Now ?? timeProvider.GetUtcNow().ToUniversalTime();
+
+    private static bool AttemptCanReview(PaymentAttempt attempt) => PaymentAttemptStatusRules.CanTransition(attempt.Status, PaymentAttemptStatus.NeedsReview);
+
+    private static bool ClockBehind(DateTimeOffset now, PaymentTransaction charge, PaymentAttempt attempt, bool movesAttempt) =>
+        now < charge.UpdatedAtUtc || (movesAttempt && now < attempt.UpdatedAtUtc);
+
+    /// <summary>A reason written at once: the Charge goes UnderReview and the linked attempt NeedsReview when the existing edge allows it (an attempt that has ended is left as it is), in one SaveChanges.</summary>
+    private async Task<Outcome> WriteReviewAsync(PaymentChargeLockedRead read, PaymentSettlementReview review, CancellationToken cancellationToken)
+    {
+        var charge = read.Charge!;
+        var attempt = read.Attempt!;
+        var now = NowOf(read);
+        var moves = AttemptCanReview(attempt);
+        if (ClockBehind(now, charge, attempt, moves))
+        {
+            return Review(PaymentSettlementReview.ClockBehindStoredRow, read.Result);
+        }
+
+        charge.MarkUnderReview(PaymentSettlementRules.ReasonOf(review)!.Value, now);
+        if (moves)
+        {
+            attempt.MarkNeedsReview(now);
+        }
+
+        await dbContext.SaveChangesAsync(cancellationToken);
+        return new Outcome(new PaymentChargeSettlementResult(PaymentChargeSettlementStatus.ReviewRecorded, Review: review, Eligibility: read.Result), Written: true);
+    }
+
+    private async Task<Outcome> WriteWaitExpiredAsync(PaymentChargeLockedRead read, PaymentWaitReason observed, CancellationToken cancellationToken)
+    {
+        var charge = read.Charge!;
+        var attempt = read.Attempt!;
+        var now = NowOf(read);
+        var moves = AttemptCanReview(attempt);
+        if (ClockBehind(now, charge, attempt, moves))
+        {
+            return Review(PaymentSettlementReview.ClockBehindStoredRow, read.Result);
+        }
+
+        charge.MarkWaitExpired(observed, now);
+        if (moves)
+        {
+            attempt.MarkNeedsReview(now);
+        }
+
+        await dbContext.SaveChangesAsync(cancellationToken);
+        return new Outcome(
+            new PaymentChargeSettlementResult(PaymentChargeSettlementStatus.ReviewRecorded, Review: PaymentSettlementReview.WaitExpired, Eligibility: read.Result, Wait: charge.WaitReason, WaitDeadlineUtc: Deadline(read)), Written: true);
+    }
+
+    /// <summary>A Pending Charge that can still be settled: at or after the deadline it is held for WaitExpired (the Charge never stored a wait before); before it, the reason is stored only when it is new, and a replay writes nothing.</summary>
+    private async Task<Outcome> WaitAsync(PaymentChargeLockedRead read, PaymentWaitReason wait, CancellationToken cancellationToken)
+    {
+        var deadline = Deadline(read);
+        var now = NowOf(read);
+        if (PaymentSettlementRules.WaitReached(deadline, now))
+        {
+            return await WriteWaitExpiredAsync(read, wait, cancellationToken);
+        }
+
+        var charge = read.Charge!;
+        var written = false;
+        if (charge.WaitReason != wait)
+        {
+            if (ClockBehind(now, charge, read.Attempt!, movesAttempt: false))
+            {
+                return Review(PaymentSettlementReview.ClockBehindStoredRow, read.Result);
+            }
+
+            written = charge.RecordWait(wait, now);
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
+
+        return new Outcome(new PaymentChargeSettlementResult(PaymentChargeSettlementStatus.Waiting, Eligibility: read.Result, Wait: wait, WaitDeadlineUtc: deadline), Written: written);
     }
 
     private async Task<Outcome> WriteOutsideWindowAsync(PaymentChargeLockedRead read, CancellationToken cancellationToken)
@@ -170,13 +289,18 @@ public sealed class PaymentChargeSettlementStore(
         var snapshot = PaymentSettlementRules.Snapshot(attempt, charge, hold);
         if (snapshot != PaymentSettlementReview.None)
         {
-            return Review(snapshot, read.Result);
+            return await WriteReviewAsync(read, snapshot, cancellationToken);
         }
 
-        var gatewayTime = PaymentSettlementRules.GatewayTime(evidence.ProviderPaidAtUtc, attempt.CreatedAtUtc, evidence.FirstObservedAtUtc, now);
+        var gatewayTime = PaymentSettlementRules.GatewayTime(evidence.ProviderPaidAtUtc, attempt.CreatedAtUtc, evidence.FirstObservedAtUtc);
+        if (gatewayTime == PaymentSettlementReview.GatewayTimeMissing)
+        {
+            return await WaitAsync(read, PaymentWaitReason.GatewayTimeMissing, cancellationToken);
+        }
+
         if (gatewayTime != PaymentSettlementReview.None)
         {
-            return Review(gatewayTime, read.Result);
+            return await WriteReviewAsync(read, gatewayTime, cancellationToken);
         }
 
         if (now < charge.UpdatedAtUtc || now < attempt.UpdatedAtUtc || now < evidence.FirstObservedAtUtc)
@@ -215,12 +339,12 @@ public sealed class PaymentChargeSettlementStore(
         }
         catch (DomainException)
         {
-            return Review(PaymentSettlementReview.SnapshotMismatch, read.Result);
+            return await WriteReviewAsync(read, PaymentSettlementReview.SnapshotMismatch, cancellationToken);
         }
 
         if (reservation.TotalAmount != hold.TotalAmount)
         {
-            return Review(PaymentSettlementReview.SnapshotMismatch, read.Result);
+            return await WriteReviewAsync(read, PaymentSettlementReview.SnapshotMismatch, cancellationToken);
         }
 
         if (cancellationPilot.Allows(hold.PropertyId))
