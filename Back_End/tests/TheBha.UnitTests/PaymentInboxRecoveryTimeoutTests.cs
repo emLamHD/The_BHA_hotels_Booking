@@ -204,18 +204,31 @@ public sealed class PaymentInboxRecoveryTimeoutTests
         Assert.Equal(["ref_1"], gateway.Asked);
     }
 
-    public static TheoryData<Exception, PaymentInboxLookupOutcome> BaselineErrors => new()
+    /// <summary>What the adapter throws for row 1. An enum, not an Exception, so that every data row has a stable name for the CI list and TRX to match.</summary>
+    public enum AdapterError
     {
-        { new InvalidOperationException("provider detail"), PaymentInboxLookupOutcome.Failed },
-        { new PaymentGatewayUnavailableException(), PaymentInboxLookupOutcome.Unavailable },
-        { new TimeoutException(), PaymentInboxLookupOutcome.Unavailable },
-        { new OperationCanceledException(), PaymentInboxLookupOutcome.Unavailable } // the adapter's own cancellation while the caller has not cancelled
+        Plain,
+        GatewayUnavailable,
+        Timeout,
+        OwnCancellation
+    }
+
+    private static Exception Thrown(AdapterError error) => error switch
+    {
+        AdapterError.Plain => new InvalidOperationException("provider detail"),
+        AdapterError.GatewayUnavailable => new PaymentGatewayUnavailableException(),
+        AdapterError.Timeout => new TimeoutException(),
+        _ => new OperationCanceledException() // the adapter's own cancellation while the caller has not cancelled
     };
 
     [Theory]
-    [MemberData(nameof(BaselineErrors))]
-    public async Task Without_a_limit_an_error_is_classified_as_before_and_the_next_row_is_asked(Exception error, PaymentInboxLookupOutcome expected)
+    [InlineData(AdapterError.Plain, PaymentInboxLookupOutcome.Failed)]
+    [InlineData(AdapterError.GatewayUnavailable, PaymentInboxLookupOutcome.Unavailable)]
+    [InlineData(AdapterError.Timeout, PaymentInboxLookupOutcome.Unavailable)]
+    [InlineData(AdapterError.OwnCancellation, PaymentInboxLookupOutcome.Unavailable)]
+    public async Task Without_a_limit_an_error_is_classified_as_before_and_the_next_row_is_asked(AdapterError kind, PaymentInboxLookupOutcome expected)
     {
+        var error = Thrown(kind);
         var gateway = new Gateway((reference, _) => reference == "ref_1" ? throw error : Task.FromResult(Status(reference)));
 
         var batch = await new PaymentInboxRecovery(new Reader(Entry(1), Entry(2)), [gateway]).RecoverAsync(null, 10, CancellationToken.None).WaitAsync(FailSafe);
