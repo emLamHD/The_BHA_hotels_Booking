@@ -65,10 +65,22 @@ public sealed record PaymentInboxRecoveryBatch(IReadOnlyList<PaymentInboxLookup>
 /// A row without a reference, or without exactly one gateway for its provider, is reported and left as it is; a timeout, a temporary error or another gateway failure ends that row's lookup only, so the batch goes on. The caller's cancellation is
 /// honoured and is never turned into an outcome. The lookup is an INPUT for a later slice: nothing is written, no row becomes Processed or Ignored, no attempt, charge, booking or folio is touched, and no meaning (eligible, matching, late) is given
 /// to the answer. There is no endpoint, schedule or registration.
+/// <para>
+/// BHA-CHECKOUT-001-PR16M: <paramref name="lookupTimeout"/> (null by default: nothing changes for a caller that gives none) limits EACH lookup, cooperatively: the gateway is given a token that the limit cancels, and its exit is awaited, so no lookup is left running in
+/// the background (an adapter that ignores cancellation is outside this guarantee). When the limit has run out and the caller has not cancelled, the row is <see cref="PaymentInboxLookupOutcome.Unavailable"/> whatever the adapter threw or returned after that, and the
+/// batch goes on. When the CALLER has cancelled, that wins over every outcome: the cancellation is raised even if the adapter wrapped it in another exception.
+/// </para>
 /// </summary>
-public sealed class PaymentInboxRecovery(IPaymentInboxReader reader, IEnumerable<IPaymentGateway> gateways)
+public sealed class PaymentInboxRecovery(IPaymentInboxReader reader, IEnumerable<IPaymentGateway> gateways, TimeSpan? lookupTimeout = null)
 {
     public const int MaxBatchSize = 100;
+
+    /// <summary>The longest limit CancellationTokenSource.CancelAfter accepts (uint.MaxValue - 1 ms). A longer one is refused here, at construction, because CancelAfter would throw inside a lookup's setup, before its try, and fail the whole batch.</summary>
+    public static readonly TimeSpan MaxLookupTimeout = TimeSpan.FromTicks(4_294_967_294L * TimeSpan.TicksPerMillisecond);
+
+    private readonly TimeSpan? _lookupTimeout = lookupTimeout is { } limit && (limit <= TimeSpan.Zero || limit > MaxLookupTimeout)
+        ? throw new ArgumentOutOfRangeException(nameof(lookupTimeout), "A lookup timeout is positive and at most MaxLookupTimeout, or null for none.")
+        : lookupTimeout;
 
     public async Task<PaymentInboxRecoveryBatch> RecoverAsync(PaymentInboxCursor? sweep, int batchSize, CancellationToken cancellationToken)
     {
@@ -116,14 +128,35 @@ public sealed class PaymentInboxRecovery(IPaymentInboxReader reader, IEnumerable
             return new PaymentInboxLookup(entry, PaymentInboxLookupOutcome.NoGateway);
         }
 
+        // With no limit the path below is the baseline's. With one, W3's order is applied once the adapter has ended, whether it answered or threw: the caller's cancellation, then only the limit having run out (Unavailable), then the usual classification.
+        using var limit = _lookupTimeout is { } timeout ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
+        limit?.CancelAfter(_lookupTimeout!.Value);
         try
         {
-            var status = await matching[0].QueryByReferenceAsync(reference, cancellationToken);
+            var status = await matching[0].QueryByReferenceAsync(reference, limit?.Token ?? cancellationToken);
+            if (limit is not null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (limit.IsCancellationRequested)
+                {
+                    return new PaymentInboxLookup(entry, PaymentInboxLookupOutcome.Unavailable); // an answer that came after the limit is not trusted
+                }
+            }
+
             return status is null ? new PaymentInboxLookup(entry, PaymentInboxLookupOutcome.Failed) : new PaymentInboxLookup(entry, PaymentInboxLookupOutcome.Looked, status);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
+        }
+        catch (Exception) when (limit is not null && cancellationToken.IsCancellationRequested)
+        {
+            cancellationToken.ThrowIfCancellationRequested(); // the caller's cancellation wins, even when the adapter wrapped it
+            throw;
+        }
+        catch (Exception) when (limit is { IsCancellationRequested: true })
+        {
+            return new PaymentInboxLookup(entry, PaymentInboxLookupOutcome.Unavailable);
         }
         catch (Exception exception) when (exception is PaymentGatewayUnavailableException or TimeoutException or OperationCanceledException)
         {
