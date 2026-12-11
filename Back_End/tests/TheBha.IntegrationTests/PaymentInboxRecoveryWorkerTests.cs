@@ -338,6 +338,33 @@ public sealed class PaymentInboxRecoveryWorkerTests
         Assert.Throws<ArgumentOutOfRangeException>(() => new Rig(0).NewWorker(options));
     }
 
+    private const long MaxLookupTicks = 4_294_967_294L * TimeSpan.TicksPerMillisecond; // what PaymentInboxRecovery (and CancelAfter) accepts
+
+    [Theory]
+    [InlineData(1L, true)]
+    [InlineData(MaxLookupTicks, true)]
+    [InlineData(MaxLookupTicks + 1, false)]
+    [InlineData(long.MaxValue, false)]
+    public void A_lookup_limit_is_accepted_up_to_what_Recovery_takes_and_refused_above_it_when_the_worker_is_made(long ticks, bool accepted)
+    {
+        Assert.Equal(MaxLookupTicks, PaymentInboxRecovery.MaxLookupTimeout.Ticks); // the constant above follows the real bound
+        var rig = new Rig(0);
+        var options = new PaymentInboxRecoveryWorkerOptions { LookupTimeout = TimeSpan.FromTicks(ticks) };
+
+        if (accepted)
+        {
+            Assert.Null(rig.NewWorker(options).Cursor);
+        }
+        else
+        {
+            var error = Assert.Throws<ArgumentOutOfRangeException>(() => rig.NewWorker(options));
+            Assert.Equal(nameof(PaymentInboxRecoveryWorkerOptions.LookupTimeout), error.ParamName);
+        }
+
+        Assert.Empty(rig.Events); // the check is at construction: no scope was made and no recovery or processing service was resolved
+        Assert.Equal((0, 0), (rig.BoundReads, rig.ReadCount));
+    }
+
     // ---------- the waits, the sweep and its cursor ----------
 
     [Fact]

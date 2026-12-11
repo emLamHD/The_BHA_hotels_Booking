@@ -29,9 +29,10 @@ public sealed record PaymentInboxRecoveryWorkerOptions
         ArgumentOutOfRangeException.ThrowIfGreaterThan(BatchSize, PaymentInboxRecovery.MaxBatchSize);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(Pause, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThan(MaxConsecutiveRowFaults, 1);
-        if (LookupTimeout is { } timeout)
+        // The same bound Recovery's constructor enforces: refused here, when the worker is made, before any pass or any service is resolved.
+        if (LookupTimeout is { } timeout && (timeout <= TimeSpan.Zero || timeout > PaymentInboxRecovery.MaxLookupTimeout))
         {
-            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+            throw new ArgumentOutOfRangeException(nameof(LookupTimeout), timeout, "A lookup timeout is positive and at most PaymentInboxRecovery.MaxLookupTimeout, or null for none.");
         }
 
         return this;
