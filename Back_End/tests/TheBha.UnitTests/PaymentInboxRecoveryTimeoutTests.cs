@@ -242,4 +242,35 @@ public sealed class PaymentInboxRecoveryTimeoutTests
     [InlineData(-1)]
     public void A_limit_is_positive_or_null(int milliseconds) =>
         Assert.Throws<ArgumentOutOfRangeException>(() => new PaymentInboxRecovery(new Reader(Entry(1)), [], TimeSpan.FromMilliseconds(milliseconds)));
+
+    private const long MaxTicks = 4_294_967_294L * TimeSpan.TicksPerMillisecond; // what CancelAfter accepts, in ticks
+
+    [Theory]
+    [InlineData(1L, true)] // the smallest positive limit
+    [InlineData(MaxTicks, true)] // exactly 4_294_967_294 ms
+    [InlineData(MaxTicks + 1, false)] // one tick more
+    [InlineData(long.MaxValue, false)] // TimeSpan.MaxValue
+    public void A_limit_is_accepted_up_to_what_CancelAfter_takes_and_refused_above_it_at_construction(long ticks, bool accepted)
+    {
+        var limit = TimeSpan.FromTicks(ticks);
+
+        if (accepted)
+        {
+            Assert.NotNull(new PaymentInboxRecovery(new Reader(Entry(1)), [], limit));
+            return;
+        }
+
+        var error = Assert.Throws<ArgumentOutOfRangeException>(() => new PaymentInboxRecovery(new Reader(Entry(1)), [], limit));
+        Assert.Equal("lookupTimeout", error.ParamName);
+    }
+
+    [Fact]
+    public async Task The_longest_accepted_limit_runs_a_lookup_without_failing_the_batch()
+    {
+        var gateway = new Gateway((reference, _) => Task.FromResult(Status(reference)));
+
+        var batch = await new PaymentInboxRecovery(new Reader(Entry(1)), [gateway], PaymentInboxRecovery.MaxLookupTimeout).RecoverAsync(null, 10, CancellationToken.None).WaitAsync(FailSafe);
+
+        Assert.Equal(PaymentInboxLookupOutcome.Looked, Assert.Single(batch.Lookups).Outcome);
+    }
 }

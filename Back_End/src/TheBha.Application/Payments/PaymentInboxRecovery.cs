@@ -75,8 +75,11 @@ public sealed class PaymentInboxRecovery(IPaymentInboxReader reader, IEnumerable
 {
     public const int MaxBatchSize = 100;
 
-    private readonly TimeSpan? _lookupTimeout = lookupTimeout is { } limit && limit <= TimeSpan.Zero
-        ? throw new ArgumentOutOfRangeException(nameof(lookupTimeout), "A lookup timeout is positive, or null for none.")
+    /// <summary>The longest limit CancellationTokenSource.CancelAfter accepts (uint.MaxValue - 1 ms). A longer one is refused here, at construction, because CancelAfter would throw inside a lookup's setup, before its try, and fail the whole batch.</summary>
+    public static readonly TimeSpan MaxLookupTimeout = TimeSpan.FromTicks(4_294_967_294L * TimeSpan.TicksPerMillisecond);
+
+    private readonly TimeSpan? _lookupTimeout = lookupTimeout is { } limit && (limit <= TimeSpan.Zero || limit > MaxLookupTimeout)
+        ? throw new ArgumentOutOfRangeException(nameof(lookupTimeout), "A lookup timeout is positive and at most MaxLookupTimeout, or null for none.")
         : lookupTimeout;
 
     public async Task<PaymentInboxRecoveryBatch> RecoverAsync(PaymentInboxCursor? sweep, int batchSize, CancellationToken cancellationToken)
