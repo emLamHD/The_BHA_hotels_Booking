@@ -70,6 +70,8 @@ public static class InfrastructureServiceCollectionExtensions
         services.AddScoped<IPaymentAttemptStore, PaymentAttemptStore>();
         // BHA-CHECKOUT-001 webhook intake: the inbox store of POST /api/v1/payments/webhooks/{provider}. No gateway is registered at runtime (a test host registers a fake), so the route answers 404 on every real host; no worker is registered here.
         services.AddScoped<IPaymentProviderEventStore, PaymentProviderEventStore>();
+        // BHA-CHECKOUT-001 payment inbox worker host wiring: Booking:OnlinePayment:InboxWorker:Enabled (default false). Off, nothing of the inbox worker path is registered; on, see PaymentInboxRecoveryWorkerRegistration.
+        services.AddPaymentInboxRecoveryWorkerIfEnabled(configuration);
         services.AddScoped<IPaymentAttemptCreation>(provider =>
         {
             var store = provider.GetRequiredService<IPaymentAttemptStore>();

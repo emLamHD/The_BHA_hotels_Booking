@@ -48,7 +48,7 @@ public sealed record PaymentChargeProcessingResult(
 /// <para>
 /// The processor decides nothing about money, the stay or the attempt, writes nothing, opens no transaction, takes no lock, never calls the provider and has no loop, sleep or timer: each step runs at most once per Charge. A step that
 /// ends in <c>LinkChanged</c> after the store's own three rounds, or in <c>ClockBehindStoredRow</c>, is <see cref="PaymentChargeProcessingStatus.RetryLater"/> for that Charge and that step only, with the original answer kept. A cancellation and a store
-/// failure leave to the caller; what was committed before stays committed, and a replay carries on from it. The caller must hold no transaction or lock. Nothing registers this at runtime; there is no route, worker or retry record.
+/// failure leave to the caller; what was committed before stays committed, and a replay carries on from it. The caller must hold no transaction or lock. The API host registers it only when Booking:OnlinePayment:InboxWorker:Enabled is true (see PaymentInboxRecoveryWorkerRegistration), for PaymentInboxRecoveryWorker; there is no route or retry record.
 /// </para>
 /// </summary>
 public sealed class PaymentChargeProcessing(PaymentChargeCapture capture, IPaymentChargeTriageStore triage, IPaymentChargeSettlementStore settlement)
