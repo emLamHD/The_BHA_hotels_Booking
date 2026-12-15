@@ -129,7 +129,7 @@ public sealed class PaymentNotificationIntakeStoreTests(PostgreSqlWebApplication
         await Factory.ResetDatabaseAsync();
         var gateway = new FakeNotificationGateway();
         var (body, headers) = gateway.Signed("evt_one");
-        var (changed, changedHeaders) = gateway.Signed("evt_one", "ref_other"); // valid signature, same id, other bytes
+        var (changed, changedHeaders) = gateway.Signed("evt_one", "ref_other"); // valid signature, same id, other bytes and other reference
         Assert.Equal(PaymentNotificationIntakeStatus.Accepted, await AtAsync(FirstAt, () => ReceiveAsync(gateway, body, headers)));
         var first = await RowsTextAsync();
         var written = await WrittenAsync();
@@ -137,9 +137,33 @@ public sealed class PaymentNotificationIntakeStoreTests(PostgreSqlWebApplication
         var same = await AtAsync(FirstAt.AddHours(5), () => ReceiveAsync(gateway, body, headers));
         var other = await AtAsync(FirstAt.AddHours(6), () => ReceiveAsync(gateway, changed, changedHeaders));
 
-        Assert.Equal((PaymentNotificationIntakeStatus.Duplicate, PaymentNotificationIntakeStatus.Duplicate), (same, other));
+        Assert.Equal((PaymentNotificationIntakeStatus.Duplicate, PaymentNotificationIntakeStatus.DuplicateHashAndReferenceDiffer), (same, other));
         Assert.Equal(first, await RowsTextAsync());
         Assert.Equal((1L, written), (await RowsAsync(), await WrittenAsync()));
+    }
+
+    [Fact]
+    public async Task A_replay_is_classified_by_what_differs_from_the_committed_row_and_never_changes_it()
+    {
+        await Factory.ResetDatabaseAsync();
+        var gateway = new FakeNotificationGateway();
+        var (body, headers) = gateway.Signed("evt_one");
+        Assert.Equal(PaymentNotificationIntakeStatus.Accepted, await AtAsync(FirstAt, () => ReceiveAsync(gateway, body, headers)));
+        var first = await RowsTextAsync();
+        var (otherBytes, otherBytesHeaders) = gateway.Signed("evt_one", "ref_synthetic", note: "redelivery"); // same reference, other bytes
+
+        var hashOnly = await ReceiveAsync(gateway, otherBytes, otherBytesHeaders);
+        gateway.ReferenceOverride = "ref_other";
+        var referenceOnly = await ReceiveAsync(gateway, body, headers); // the very same bytes, another authenticated reference
+        var both = await ReceiveAsync(gateway, otherBytes, otherBytesHeaders);
+        gateway.ReferenceOverride = null;
+        var exact = await ReceiveAsync(gateway, body, headers);
+
+        Assert.Equal(
+            [PaymentNotificationIntakeStatus.DuplicateHashDiffers, PaymentNotificationIntakeStatus.DuplicateReferenceDiffers, PaymentNotificationIntakeStatus.DuplicateHashAndReferenceDiffer, PaymentNotificationIntakeStatus.Duplicate],
+            [hashOnly, referenceOnly, both, exact]);
+        Assert.Equal(first, await RowsTextAsync());
+        Assert.Equal(1L, await RowsAsync());
     }
 
     [Fact]
@@ -240,7 +264,7 @@ public sealed class PaymentNotificationIntakeStoreTests(PostgreSqlWebApplication
         var gateway = new FakeNotificationGateway();
         var (body, headers) = gateway.Signed("evt_old", "ref_late");
 
-        Assert.Equal(PaymentNotificationIntakeStatus.Duplicate, await AtAsync(FirstAt, () => ReceiveAsync(gateway, body, headers)));
+        Assert.Equal(PaymentNotificationIntakeStatus.DuplicateHashAndReferenceDiffer, await AtAsync(FirstAt, () => ReceiveAsync(gateway, body, headers)));
 
         Assert.Equal(old, await RowsTextAsync());
         Assert.EndsWith("|Received|true|NULL|NULL", old);
@@ -257,7 +281,7 @@ public sealed class PaymentNotificationIntakeStoreTests(PostgreSqlWebApplication
 
         var outcomes = await Task.WhenAll(ReceiveAsync(gateway, bodyA, headersA, barrier), ReceiveAsync(gateway, bodyB, headersB, barrier));
 
-        Assert.Equal([PaymentNotificationIntakeStatus.Accepted, PaymentNotificationIntakeStatus.Duplicate], outcomes.Order().ToArray());
+        Assert.Equal([PaymentNotificationIntakeStatus.Accepted, PaymentNotificationIntakeStatus.DuplicateHashAndReferenceDiffer], outcomes.Order().ToArray());
         Assert.Equal(1L, await RowsAsync());
         var row = (await RowsTextAsync()).Split('|');
         Assert.Contains((row[1], row[^1]), new[] { (HashOf(bodyA), "ref_a"), (HashOf(bodyB), "ref_b") }); // hash and reference come from the same request

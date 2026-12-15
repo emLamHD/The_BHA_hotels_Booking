@@ -14,20 +14,23 @@ public sealed class PaymentProviderEventStore(TheBhaDbContext dbContext) : IPaym
 {
     private const string UniqueEventIndex = "IX_PaymentProviderEvents_Provider_ProviderEventId";
 
-    public async Task<bool> TryRecordReceivedAsync(string provider, string providerEventId, string providerReference, string payloadHash, DateTimeOffset receivedAtUtc, CancellationToken cancellationToken)
+    public async Task<PaymentInboxStoredEvent?> TryRecordReceivedAsync(string provider, string providerEventId, string providerReference, string payloadHash, DateTimeOffset receivedAtUtc, CancellationToken cancellationToken)
     {
         dbContext.PaymentProviderEvents.Add(new PaymentProviderEvent(Guid.NewGuid(), provider, providerEventId, true, payloadHash, receivedAtUtc, providerReference));
         try
         {
             await dbContext.SaveChangesAsync(cancellationToken);
-            return true;
+            return null;
         }
         catch (DbUpdateException exception) when (exception.InnerException is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: UniqueEventIndex })
         {
             dbContext.ChangeTracker.Clear();
-            if (await dbContext.PaymentProviderEvents.AsNoTracking().AnyAsync(row => row.Provider == provider && row.ProviderEventId == providerEventId, cancellationToken))
+            // Only the hash and the reference of the committed row leave here, so the caller can tell a replay of the same notification from a different one under the same key.
+            var committed = await dbContext.PaymentProviderEvents.AsNoTracking().Where(row => row.Provider == provider && row.ProviderEventId == providerEventId)
+                .Select(row => new PaymentInboxStoredEvent(row.PayloadHash, row.ProviderReference)).FirstOrDefaultAsync(cancellationToken);
+            if (committed is not null)
             {
-                return false;
+                return committed;
             }
 
             throw;

@@ -28,15 +28,15 @@ public sealed class PaymentNotificationIntakeTests
         public Task<GatewayReferenceStatus> QueryByReferenceAsync(string providerReference, CancellationToken cancellationToken) => throw new NotSupportedException("The intake must not look the reference up.");
     }
 
-    private sealed class StubStore(List<string> log, Func<bool>? answer = null) : IPaymentProviderEventStore
+    private sealed class StubStore(List<string> log, Func<PaymentInboxStoredEvent?>? answer = null) : IPaymentProviderEventStore
     {
         public List<(string Provider, string EventId, string Reference, string Hash, DateTimeOffset At)> Calls { get; } = [];
 
-        public Task<bool> TryRecordReceivedAsync(string provider, string providerEventId, string providerReference, string payloadHash, DateTimeOffset receivedAtUtc, CancellationToken cancellationToken)
+        public Task<PaymentInboxStoredEvent?> TryRecordReceivedAsync(string provider, string providerEventId, string providerReference, string payloadHash, DateTimeOffset receivedAtUtc, CancellationToken cancellationToken)
         {
             log.Add("store");
             Calls.Add((provider, providerEventId, providerReference, payloadHash, receivedAtUtc));
-            return Task.FromResult(answer?.Invoke() ?? true);
+            return Task.FromResult(answer?.Invoke());
         }
     }
 
@@ -70,8 +70,24 @@ public sealed class PaymentNotificationIntakeTests
         var log = new List<string>();
         var gateway = new StubGateway(new GatewayNotification(true, "evt_1", "ref_1", null), log);
 
-        Assert.Equal(PaymentNotificationIntakeStatus.Duplicate, await ReceiveAsync(gateway, new StubStore(log, () => false)));
+        Assert.Equal(PaymentNotificationIntakeStatus.Duplicate, await ReceiveAsync(gateway, new StubStore(log, () => Committed(Body, "ref_1"))));
         await Assert.ThrowsAsync<InvalidOperationException>(() => ReceiveAsync(gateway, new StubStore(log, () => throw new InvalidOperationException("injected"))));
+    }
+
+    private static PaymentInboxStoredEvent Committed(byte[] body, string? reference) => new(Convert.ToHexString(SHA256.HashData(body)).ToLowerInvariant(), reference);
+
+    [Theory]
+    [InlineData("same", "same", PaymentNotificationIntakeStatus.Duplicate)]
+    [InlineData("other-bytes", "same", PaymentNotificationIntakeStatus.DuplicateHashDiffers)]
+    [InlineData("same", "ref_other", PaymentNotificationIntakeStatus.DuplicateReferenceDiffers)]
+    [InlineData("other-bytes", "ref_other", PaymentNotificationIntakeStatus.DuplicateHashAndReferenceDiffer)]
+    [InlineData("same", null, PaymentNotificationIntakeStatus.DuplicateReferenceDiffers)] // a row from before references were kept
+    public async Task A_known_event_id_says_whether_its_bytes_its_reference_or_both_differ_from_the_committed_row(string committedBody, string? committedReference, PaymentNotificationIntakeStatus expected)
+    {
+        var gateway = new StubGateway(new GatewayNotification(true, "evt_1", "same", null), []);
+        var committed = Committed(committedBody == "same" ? Body : Encoding.UTF8.GetBytes(committedBody), committedReference == "same" ? "same" : committedReference);
+
+        Assert.Equal(expected, await ReceiveAsync(gateway, new StubStore([], () => committed)));
     }
 
     [Fact]
