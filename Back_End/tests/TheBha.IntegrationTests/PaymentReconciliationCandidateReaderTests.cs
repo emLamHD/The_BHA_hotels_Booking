@@ -9,7 +9,7 @@ namespace TheBha.IntegrationTests;
 
 /// <summary>
 /// BHA-CHECKOUT-001 active reconciliation candidate reader, on PostgreSQL: the attempts whose stored status is Expired, Cancelled or Failed and whose stored expiry is inside <c>ExpiresAtUtc &lt;= asOf &lt; ExpiresAtUtc + 168 h</c>, a page at a time, with no webhook or inbox
-/// row needed. The boundaries to the microsecond, the statuses left out (an Initiated or AwaitingPayment attempt past its expiry among them), keyset paging over rows that share one expiry, and a read that writes nothing and is reachable from no host.
+/// row needed. The boundaries to the microsecond, the statuses left out (Confirmed and NeedsReview among them), keyset paging over rows that share one expiry, and a read that writes nothing and is reachable from no host.
 /// </summary>
 [Collection(PostgreSqlCollection.Name)]
 public sealed class PaymentReconciliationCandidateReaderTests(PostgreSqlWebApplicationFactory factory) : PaymentAttemptCoreSupport(factory)
@@ -112,7 +112,7 @@ public sealed class PaymentReconciliationCandidateReaderTests(PostgreSqlWebAppli
     // ---------- A1: which attempts ----------
 
     [Fact]
-    public async Task Only_the_stored_statuses_Expired_Cancelled_and_Failed_are_candidates_and_an_AwaitingPayment_or_Initiated_attempt_past_its_expiry_is_not()
+    public async Task Only_the_stored_statuses_Initiated_AwaitingPayment_Expired_Cancelled_and_Failed_are_candidates_and_Confirmed_and_NeedsReview_are_not()
     {
         var statuses = new[] { "Initiated", "AwaitingPayment", "Confirmed", "Expired", "Cancelled", "Failed", "NeedsReview" };
         var attempts = await AttemptsAsync(statuses.Length);
@@ -129,7 +129,7 @@ public sealed class PaymentReconciliationCandidateReaderTests(PostgreSqlWebAppli
 
         var candidates = await ReadAsync(AsOf);
 
-        Assert.Equal(new[] { "Expired", "Cancelled", "Failed" }, candidates.Select(candidate => candidate.Status.ToString()).ToArray()); // oldest expiry first
+        Assert.Equal(new[] { "Initiated", "AwaitingPayment", "Expired", "Cancelled", "Failed" }, candidates.Select(candidate => candidate.Status.ToString()).ToArray()); // oldest expiry first; an Initiated or AwaitingPayment attempt past its expiry is stored as it is, not yet Expired
         foreach (var candidate in candidates)
         {
             var attempt = byStatus[candidate.Status.ToString()];
@@ -139,10 +139,12 @@ public sealed class PaymentReconciliationCandidateReaderTests(PostgreSqlWebAppli
     }
 
     [Theory]
+    [InlineData("Initiated")]
+    [InlineData("AwaitingPayment")]
     [InlineData("Expired")]
     [InlineData("Cancelled")]
     [InlineData("Failed")]
-    public async Task A_terminal_attempt_before_its_expiry_is_not_a_candidate_until_the_expiry_itself_and_the_status_is_never_recomputed(string status)
+    public async Task An_attempt_before_its_expiry_is_not_a_candidate_until_the_expiry_itself_and_the_status_is_never_recomputed(string status)
     {
         var attempt = Assert.Single(await AttemptsAsync(1));
         await PlaceAsync(attempt.AttemptId, status, AsOf.AddTicks(Microsecond.Ticks)); // expires one microsecond after asOf: not yet
@@ -168,6 +170,8 @@ public sealed class PaymentReconciliationCandidateReaderTests(PostgreSqlWebAppli
     // ---------- A2: the edges, to the microsecond ----------
 
     [Theory]
+    [InlineData("Initiated")]
+    [InlineData("AwaitingPayment")]
     [InlineData("Expired")]
     [InlineData("Cancelled")]
     [InlineData("Failed")]
@@ -259,7 +263,7 @@ public sealed class PaymentReconciliationCandidateReaderTests(PostgreSqlWebAppli
             }
         }
 
-        await PlaceAsync(attempts[at++].AttemptId, "AwaitingPayment", groups[0]);
+        await PlaceAsync(attempts[at++].AttemptId, "NeedsReview", groups[0]);
         await PlaceAsync(attempts[at++].AttemptId, "Failed", AsOf + Microsecond);
         await PlaceAsync(attempts[at].AttemptId, "Expired", AsOf - Window);
         var expectedOrder = (await ScalarAsync<string>(
