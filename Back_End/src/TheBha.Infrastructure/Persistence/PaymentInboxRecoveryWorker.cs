@@ -7,7 +7,7 @@ namespace TheBha.Infrastructure.Persistence;
 
 /// <summary>
 /// BHA-CHECKOUT-001-PR16M: the limits of the inbox recovery worker. <see cref="LookupTimeout"/> is not read by the worker itself: whoever composes <see cref="PaymentInboxRecovery"/> for a scope passes it as that class's per-lookup limit.
-/// Nothing binds this to configuration and the default host never creates it.
+/// The API host binds it from Booking:OnlinePayment:InboxWorker (see PaymentInboxRecoveryWorkerRegistration) only when Enabled is true; the default host never creates it.
 /// </summary>
 public sealed record PaymentInboxRecoveryWorkerOptions
 {
@@ -58,8 +58,8 @@ public enum PaymentInboxPassEnd
 public sealed record PaymentInboxPass(PaymentInboxPassEnd End, int Rows, int Processed, int RowFaults, int RetryLaterEntries);
 
 /// <summary>
-/// BHA-CHECKOUT-001-PR16M: drives <see cref="PaymentInboxRecovery"/> and <see cref="PaymentChargeProcessing"/> over the authenticated inbox rows that are still Received, one batch per pass, in this one instance. Only a test host adds it; the default host does not
-/// create it, and nothing registers a gateway or a payment service for it.
+/// BHA-CHECKOUT-001-PR16M: drives <see cref="PaymentInboxRecovery"/> and <see cref="PaymentChargeProcessing"/> over the authenticated inbox rows that are still Received, one batch per pass, in this one instance. Only a host that sets Booking:OnlinePayment:InboxWorker:Enabled gets it (a test host, as no runtime
+/// gateway or merchant seam exists); the default host does not create it and registers no payment service for it.
 /// <para>
 /// A pass waits first (every pass, so an empty inbox, a finished sweep, a fault and a full batch in the middle of a sweep are all paced), then reads and looks up ONE batch in one scope that is released before anything is processed, then hands each finished lookup, outcomes
 /// that carry no money included, to the processor exactly once, each in a scope of its own. The worker opens no transaction, takes no lock and holds nothing while a provider is asked. The cursor lives in memory only: it follows <see cref="PaymentInboxRecoveryBatch.Next"/>,
