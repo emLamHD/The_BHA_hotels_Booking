@@ -90,8 +90,16 @@ public sealed class PaymentChargeCapture(PaymentChargeVerifier verifier, IPaymen
 {
     private const int MaxRounds = 3;
 
-    public async Task<PaymentChargeCaptureResult> CaptureAsync(PaymentInboxLookup lookup, CancellationToken cancellationToken)
+    /// <summary>The webhook path: an inbox row's finished lookup. Only the provider, stored reference and answer of it are read.</summary>
+    public Task<PaymentChargeCaptureResult> CaptureAsync(PaymentInboxLookup lookup, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(lookup);
+        return CaptureAsync(lookup.ToReferenceLookup(), cancellationToken);
+    }
+
+    public async Task<PaymentChargeCaptureResult> CaptureAsync(PaymentReferenceLookup lookup, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(lookup);
         // Read once, before any lock and before any retry: waiting for a lock, or asking again, never moves the time.
         var observedAtUtc = clock.GetUtcNow().ToUniversalTime();
         var outcomes = new Dictionary<string, PaymentChargeCaptureOutcome>(StringComparer.Ordinal);
@@ -163,7 +171,7 @@ public sealed class PaymentChargeCapture(PaymentChargeVerifier verifier, IPaymen
             review |= PaymentChargeReview.AmountNotRepresentable;
         }
 
-        var provider = verification.Lookup.Entry.Provider;
+        var provider = verification.Lookup.Provider;
         if (merchant is null)
         {
             review |= PaymentChargeReview.MerchantUnrecordable;
@@ -191,7 +199,7 @@ public sealed class PaymentChargeCapture(PaymentChargeVerifier verifier, IPaymen
         }
 
         return new PaymentChargeObservation(
-            provider, verification.Lookup.Entry.ProviderReference!, charge.ProviderTransactionId, charge.AmountVnd, currency, merchant,
+            provider, verification.Lookup.ProviderReference!, charge.ProviderTransactionId, charge.AmountVnd, currency, merchant,
             verification.AttemptId, review == PaymentChargeReview.None && !observed.Conflicting, review, observed.Conflicting, observedAtUtc, charge.ProviderPaidAtUtc);
     }
 }
