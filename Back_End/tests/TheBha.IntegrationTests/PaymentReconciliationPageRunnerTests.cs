@@ -428,6 +428,25 @@ public sealed class PaymentReconciliationPageRunnerTests(PostgreSqlWebApplicatio
         await AssertQuietAsync();
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task A_cancellation_seen_while_the_last_candidate_is_handled_is_raised_and_returns_no_page_and_no_cursor_with_the_commit_kept(int limit)
+    {
+        // limit 1: the only candidate is the last one of a FULL page; limit 2: it is the last one of a SHORT page. Either way nothing may come back.
+        var attempts = await AttemptsAsync(["Expired"]);
+        var gateway = Gateway(attempts, 0);
+        using var caller = new CancellationTokenSource();
+        var hint = new Hint { OnPublish = () => caller.Cancel() }; // right after the last candidate's Tx D commit; everything below the runner then returns normally
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => RunAsync([gateway], limit, cancellationToken: caller.Token, hint: hint));
+
+        Assert.Equal([attempts[0].ProviderReference], gateway.Calls);
+        Assert.Equal(("Applied|-|-", "Confirmed", 1), (await ChargeAsync(Txn(0)), await AttemptStatusAsync(attempts[0]), await CountAsync("PaymentTransactions"))); // the commit stands
+        await AssertBookingsAsync(1); // one reservation, one folio Payment
+        await AssertQuietAsync();
+    }
+
     // ---------- A5: a failure after a commit, then the same call again ----------
 
     [Fact]

@@ -15,7 +15,7 @@ public sealed record PaymentReconciliationPage(IReadOnlyList<PaymentReconciliati
 /// transaction around the page (each store commits its own). The result comes back only when every candidate read has been handled. The page size bounds the candidates and the lookups of one call, not the rows PostgreSQL scans, the charges in an answer or the
 /// time of the page.
 /// <para>
-/// A cancellation of the caller, or a failure the lookup does not turn into an outcome, stops the call at once and is raised: no later candidate is started, no cursor comes back, and what earlier candidates committed stays. The caller runs the same call
+/// A cancellation of the caller, or a failure the lookup does not turn into an outcome, stops the call at once and is raised: no later candidate is started, no cursor comes back (a cancellation seen while the LAST candidate was handled included), and what earlier candidates committed stays. The caller runs the same call
 /// again from the same cursor and the existing recheck and idempotency make it safe: an attempt already settled is no longer a candidate, a charge already seen is not written twice and its first observation does not move. Nothing here is a host, a timer or
 /// a stored cursor, and nothing calls it but tests.
 /// </para>
@@ -32,6 +32,8 @@ public sealed class PaymentReconciliationPageRunner(IPaymentReconciliationCandid
             entries.Add(new PaymentReconciliationPageEntry(candidate, await lookup.ReconcileAsync(candidate, cancellationToken)));
         }
 
+        // A cancellation reported while the last candidate was handled, with everything below returning normally, must not come back as a page and a cursor either.
+        cancellationToken.ThrowIfCancellationRequested();
         return new PaymentReconciliationPage(entries, page.Count == limit ? page[^1].Key : null);
     }
 }
