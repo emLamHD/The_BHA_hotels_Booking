@@ -68,6 +68,8 @@ public static class InfrastructureServiceCollectionExtensions
             onlinePaymentPropertyIds,
             provider.GetService<IPaymentCheckoutGateway>() is { Provider: { Length: > 0 } capabilityProvider } && !string.IsNullOrWhiteSpace(capabilityProvider) ? capabilityProvider : null));
         services.AddScoped<IPaymentAttemptStore, PaymentAttemptStore>();
+        // BHA-CHECKOUT-001 webhook intake: the inbox store of POST /api/v1/payments/webhooks/{provider}. No gateway is registered at runtime (a test host registers a fake), so the route answers 404 on every real host; no worker is registered here.
+        services.AddScoped<IPaymentProviderEventStore, PaymentProviderEventStore>();
         services.AddScoped<IPaymentAttemptCreation>(provider =>
         {
             var store = provider.GetRequiredService<IPaymentAttemptStore>();
