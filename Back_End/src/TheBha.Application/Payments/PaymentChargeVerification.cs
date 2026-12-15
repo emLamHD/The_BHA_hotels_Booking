@@ -65,7 +65,7 @@ public sealed record PaymentChargeVerdict(string ProviderTransactionId, PaymentC
 /// entries with no storable id: they get no verdict, but they are not dropped silently. A total without transactions gives no verdict either (see <c>Lookup.Status.PaidTotalVnd</c>).
 /// </summary>
 public sealed record PaymentChargeVerification(
-    PaymentInboxLookup Lookup,
+    PaymentReferenceLookup Lookup,
     PaymentChargeVerificationOutcome Outcome,
     Guid? AttemptId = null,
     Guid? PropertyId = null,
@@ -90,10 +90,17 @@ public sealed record PaymentObservedCharge(GatewayCharge Charge, bool Conflictin
 /// </summary>
 public sealed class PaymentChargeVerifier(IPaymentAttemptSnapshotReader attempts, IPaymentExpectedMerchants merchants)
 {
-    public async Task<PaymentChargeVerification> VerifyAsync(PaymentInboxLookup lookup, CancellationToken cancellationToken)
+    /// <summary>The webhook path: an inbox row's finished lookup. Only the provider, stored reference and answer of it are read.</summary>
+    public Task<PaymentChargeVerification> VerifyAsync(PaymentInboxLookup lookup, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(lookup);
-        if (lookup is not { Outcome: PaymentInboxLookupOutcome.Looked, Status: { } status, Entry.ProviderReference: { } reference })
+        return VerifyAsync(lookup.ToReferenceLookup(), cancellationToken);
+    }
+
+    public async Task<PaymentChargeVerification> VerifyAsync(PaymentReferenceLookup lookup, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(lookup);
+        if (lookup is not { Outcome: PaymentInboxLookupOutcome.Looked, Status: { } status, ProviderReference: { } reference })
         {
             return new PaymentChargeVerification(lookup, PaymentChargeVerificationOutcome.NotVerifiable);
         }
@@ -123,12 +130,12 @@ public sealed class PaymentChargeVerifier(IPaymentAttemptSnapshotReader attempts
             observed.Add(new PaymentObservedCharge(copies[0] with { ProviderPaidAtUtc = paidAts.Count > 0 ? paidAts[0] : null }, conflicting));
         }
 
-        if (await attempts.FindAsync(lookup.Entry.Provider, reference, cancellationToken) is not { } attempt)
+        if (await attempts.FindAsync(lookup.Provider, reference, cancellationToken) is not { } attempt)
         {
             return new PaymentChargeVerification(lookup, PaymentChargeVerificationOutcome.NoAttempt, UnidentifiedPaidCharges: unidentified, Observed: observed);
         }
 
-        var expectedMerchant = await merchants.FindAsync(lookup.Entry.Provider, attempt.PropertyId, cancellationToken);
+        var expectedMerchant = await merchants.FindAsync(lookup.Provider, attempt.PropertyId, cancellationToken);
         if (string.IsNullOrWhiteSpace(expectedMerchant))
         {
             return new PaymentChargeVerification(lookup, PaymentChargeVerificationOutcome.NoExpectedMerchant, attempt.AttemptId, attempt.PropertyId, UnidentifiedPaidCharges: unidentified, Observed: observed);

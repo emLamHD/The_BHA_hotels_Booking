@@ -53,7 +53,15 @@ public sealed record PaymentChargeProcessingResult(
 /// </summary>
 public sealed class PaymentChargeProcessing(PaymentChargeCapture capture, IPaymentChargeTriageStore triage, IPaymentChargeSettlementStore settlement)
 {
-    public async Task<PaymentChargeProcessingResult> ProcessAsync(PaymentInboxLookup lookup, CancellationToken cancellationToken)
+    /// <summary>The webhook path: an inbox row's finished lookup. Only the provider, stored reference and answer of it are read.</summary>
+    public Task<PaymentChargeProcessingResult> ProcessAsync(PaymentInboxLookup lookup, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(lookup);
+        return ProcessAsync(lookup.ToReferenceLookup(), cancellationToken);
+    }
+
+    /// <summary>The same processing for a lookup that no inbox row asked for (the active reconciliation lookup): nothing of the inbox is read, and none is made up.</summary>
+    public async Task<PaymentChargeProcessingResult> ProcessAsync(PaymentReferenceLookup lookup, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(lookup);
         var captured = await capture.CaptureAsync(lookup, cancellationToken);
@@ -61,7 +69,7 @@ public sealed class PaymentChargeProcessing(PaymentChargeCapture capture, IPayme
         foreach (var item in captured.Entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            entries.Add(await ProcessEntryAsync(lookup.Entry.Provider, item, cancellationToken));
+            entries.Add(await ProcessEntryAsync(lookup.Provider, item, cancellationToken));
         }
 
         return new PaymentChargeProcessingResult(lookup.Outcome, captured.Verification, lookup.Status?.PaidTotalVnd, captured.UnidentifiedPaidCharges, entries);

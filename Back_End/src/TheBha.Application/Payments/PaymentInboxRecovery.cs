@@ -43,7 +43,11 @@ public enum PaymentInboxLookupOutcome
 }
 
 /// <summary>One row and what became of its lookup. Nothing about the row changed, whatever the outcome.</summary>
-public sealed record PaymentInboxLookup(PaymentInboxEntry Entry, PaymentInboxLookupOutcome Outcome, GatewayReferenceStatus? Status = null);
+public sealed record PaymentInboxLookup(PaymentInboxEntry Entry, PaymentInboxLookupOutcome Outcome, GatewayReferenceStatus? Status = null)
+{
+    /// <summary>The part of this lookup the money path reads: the provider and stored reference it asked about, and what came of it. Nothing of the inbox row goes with it.</summary>
+    public PaymentReferenceLookup ToReferenceLookup() => new(Entry.Provider, Entry.ProviderReference, Outcome, Status);
+}
 
 /// <summary>
 /// The rows of one batch with their outcomes, and one of two answers about the sweep: <see cref="Next"/> is a cursor, so the caller continues THIS sweep with it; or <see cref="Next"/> is null, so the sweep is <see cref="Finished"/> and the
@@ -122,49 +126,7 @@ public sealed class PaymentInboxRecovery(IPaymentInboxReader reader, IEnumerable
             return new PaymentInboxLookup(entry, PaymentInboxLookupOutcome.MissingReference);
         }
 
-        var matching = gateways.Where(gateway => string.Equals(gateway.Provider, entry.Provider, StringComparison.Ordinal)).Take(2).ToList();
-        if (matching.Count != 1)
-        {
-            return new PaymentInboxLookup(entry, PaymentInboxLookupOutcome.NoGateway);
-        }
-
-        // With no limit the path below is the baseline's. With one, W3's order is applied once the adapter has ended, whether it answered or threw: the caller's cancellation, then only the limit having run out (Unavailable), then the usual classification.
-        using var limit = _lookupTimeout is { } timeout ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
-        limit?.CancelAfter(_lookupTimeout!.Value);
-        try
-        {
-            var status = await matching[0].QueryByReferenceAsync(reference, limit?.Token ?? cancellationToken);
-            if (limit is not null)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (limit.IsCancellationRequested)
-                {
-                    return new PaymentInboxLookup(entry, PaymentInboxLookupOutcome.Unavailable); // an answer that came after the limit is not trusted
-                }
-            }
-
-            return status is null ? new PaymentInboxLookup(entry, PaymentInboxLookupOutcome.Failed) : new PaymentInboxLookup(entry, PaymentInboxLookupOutcome.Looked, status);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception) when (limit is not null && cancellationToken.IsCancellationRequested)
-        {
-            cancellationToken.ThrowIfCancellationRequested(); // the caller's cancellation wins, even when the adapter wrapped it
-            throw;
-        }
-        catch (Exception) when (limit is { IsCancellationRequested: true })
-        {
-            return new PaymentInboxLookup(entry, PaymentInboxLookupOutcome.Unavailable);
-        }
-        catch (Exception exception) when (exception is PaymentGatewayUnavailableException or TimeoutException or OperationCanceledException)
-        {
-            return new PaymentInboxLookup(entry, PaymentInboxLookupOutcome.Unavailable);
-        }
-        catch (Exception)
-        {
-            return new PaymentInboxLookup(entry, PaymentInboxLookupOutcome.Failed);
-        }
+        var (outcome, status) = await PaymentGatewayReferenceLookup.QueryAsync(gateways, entry.Provider, reference, _lookupTimeout, cancellationToken);
+        return new PaymentInboxLookup(entry, outcome, status);
     }
 }

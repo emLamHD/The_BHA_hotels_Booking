@@ -10,6 +10,11 @@ namespace TheBha.Infrastructure.Persistence;
 /// </summary>
 public sealed class PaymentReconciliationCandidateReader(TheBhaDbContext dbContext) : IPaymentReconciliationCandidateReader
 {
+    public Task<PaymentReconciliationCandidate?> FindAsync(Guid attemptId, CancellationToken cancellationToken) =>
+        dbContext.PaymentAttempts.AsNoTracking().Where(attempt => attempt.Id == attemptId)
+            .Select(attempt => new PaymentReconciliationCandidate(attempt.Id, attempt.Provider, attempt.ProviderReference, attempt.Status, attempt.ExpiresAtUtc))
+            .FirstOrDefaultAsync(cancellationToken);
+
     public async Task<IReadOnlyList<PaymentReconciliationCandidate>> ReadAsync(DateTimeOffset asOfUtc, PaymentReconciliationCandidateKey? after, int limit, CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
