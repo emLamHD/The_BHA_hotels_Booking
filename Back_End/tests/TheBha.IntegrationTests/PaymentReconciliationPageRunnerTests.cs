@@ -14,7 +14,7 @@ namespace TheBha.IntegrationTests;
 /// from the same cursor writes nothing twice. Fake gateway, fake merchants, synthetic data: no provider, credential or network.
 /// </summary>
 [Collection(PostgreSqlCollection.Name)]
-public sealed class PaymentReconciliationPageRunnerTests(PostgreSqlWebApplicationFactory factory) : PaymentAttemptCoreSupport(factory), IDisposable
+public sealed partial class PaymentReconciliationPageRunnerTests(PostgreSqlWebApplicationFactory factory) : PaymentAttemptCoreSupport(factory), IDisposable
 {
     private const string Merchant = "merchant-synthetic";
     private static readonly TimeSpan FailSafe = TimeSpan.FromSeconds(30);
