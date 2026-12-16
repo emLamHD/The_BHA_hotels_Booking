@@ -167,26 +167,77 @@ FROM (SELECT * FROM "PaymentAttempts" WHERE "Status" IN ('Initiated', 'AwaitingP
 ORDER BY t."ExpiresAtUtc", t."Id" LIMIT 50;
 ```
 
-**Index thử** (chỉ trong `thebha_plan`, xóa sau mỗi bộ; không có trong repo):
+**Index thử** (chỉ trong `thebha_plan`, không có trong repo). Phép so sánh gồm **ba lượt độc lập**: `baseline` (không index thử), `full` (chỉ index full) và `partial` (chỉ index partial). Mỗi lượt bắt đầu và kết thúc bằng tập index thử rỗng. Chạy cả hai index cùng lúc là **sai**: planner có thể chọn index partial trong lượt gắn nhãn `full` và hai kết quả không còn tách được. Các index sẵn có của bảng giữ nguyên ở cả ba lượt.
 
-```sql index.sql
-CREATE INDEX "IX_PaymentAttempts_ExpiresAtUtc_Id" ON "PaymentAttempts" ("ExpiresAtUtc","Id");           -- full
-CREATE INDEX "IX_PaymentAttempts_Candidates" ON "PaymentAttempts" ("ExpiresAtUtc","Id")                  -- partial
+```sql drop_trial.sql
+DROP INDEX IF EXISTS "IX_PaymentAttempts_ExpiresAtUtc_Id";
+DROP INDEX IF EXISTS "IX_PaymentAttempts_Candidates";
+```
+
+```sql index_full.sql
+CREATE INDEX "IX_PaymentAttempts_ExpiresAtUtc_Id" ON "PaymentAttempts" ("ExpiresAtUtc","Id");
+```
+
+```sql index_partial.sql
+CREATE INDEX "IX_PaymentAttempts_Candidates" ON "PaymentAttempts" ("ExpiresAtUtc","Id")
   WHERE "Status" IN ('Initiated','AwaitingPayment','Expired','Cancelled','Failed');
-ANALYZE "PaymentAttempts";
 ```
 
-**Chạy lại trên fixture nhỏ** (kiểm tra khả năng tái lập; đây không phải số đo):
+Kiểm tra catalog trước và sau mỗi lượt: lỗi (dừng) nếu tập index thử khác `expect`; in toàn bộ index của bảng kèm kích thước.
 
-```bash
-P="host=127.0.0.1 port=54329 dbname=thebha_plan user=thebha"   # gen.sql, dataset.sql, pass.sql, plan.sql, index.sql: các khối SQL bên dưới
-psql "$P" -v scenario=B -v n=20000 -v w=3000 -f gen.sql         # fixture nhỏ; đo thật dùng n=1000000 và w=3000|30000|150000 (B) hoặc w=0 (A)
-psql "$P" -f dataset.sql                                        # số hàng, trạng thái, hàng trong cửa sổ, candidate, kích thước
-psql "$P" -v k=49 -f plan.sql                                   # kế hoạch trang 1 và trang 2
-pg_ctl -D "$S/pgdata" -o "<như trên>" restart -m fast           # trước lượt đầu: shared_buffers nguội
-psql "$P" -At -v lim=50 -f pass.sql                             # lượt đầu; chạy lại cho các lượt lặp; -v lim=100 cho page size 100
-psql "$P" -f index.sql && psql "$P" -At -v lim=50 -f pass.sql   # lặp lại phép đo có index thử; DROP INDEX sau mỗi bộ
+```sql catalog.sql
+\set ON_ERROR_STOP on
+-- Dùng: psql -v expect='' | -v expect='IX_PaymentAttempts_ExpiresAtUtc_Id' | -v expect='IX_PaymentAttempts_Candidates'
+SET bha.expect = :'expect';
+DO $do$
+DECLARE got text;
+BEGIN
+  SELECT coalesce(string_agg(indexname, ',' ORDER BY indexname), '') INTO got FROM pg_indexes
+   WHERE schemaname = 'public' AND tablename = 'PaymentAttempts'
+     AND indexname IN ('IX_PaymentAttempts_Candidates', 'IX_PaymentAttempts_ExpiresAtUtc_Id');
+  IF got <> current_setting('bha.expect') THEN
+    RAISE EXCEPTION 'tập index thử là [%], cần [%]', got, current_setting('bha.expect');
+  END IF;
+END $do$;
+SELECT indexname, pg_size_pretty(pg_relation_size(format('%I.%I', schemaname, indexname)::regclass)) AS size
+FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'PaymentAttempts' ORDER BY indexname;
 ```
+
+**Chạy ba lượt trên fixture nhỏ** (kiểm tra khả năng tái lập; đây không phải số đo). Cùng dữ liệu, cùng `asOf` (hằng số trong `pass.sql`/`plan.sql`), cùng page size 50 và cùng quy trình warm-up cho cả ba lượt: `ANALYZE`, khởi động lại PostgreSQL (shared_buffers nguội; cache của hệ điều hành không bị xóa), rồi ba lượt `pass.sql` (đầu, lặp, lặp):
+
+```bash variants.sh
+S=<thư mục scratch>                                              # chứa pgdata và các file .sql ở trên
+P="host=127.0.0.1 port=54329 dbname=thebha_plan user=thebha"      # DB tổng hợp cô lập đã migrate; không dùng DB thật
+PGOPTS="-p 54329 -c listen_addresses=127.0.0.1 -c unix_socket_directories= -c timezone=UTC -c max_connections=300 -c fsync=off"
+psql "$P" -v scenario=B -v n=20000 -v w=3000 -f gen.sql          # fixture nhỏ; đo thật dùng n=1000000 và w=3000|30000|150000 (B) hoặc w=0 (A)
+psql "$P" -f dataset.sql                                         # số hàng, trạng thái, hàng trong cửa sổ, candidate, kích thước
+run_variant() {  # $1 = baseline | full | partial ; $2 = tập index thử mong đợi (rỗng cho baseline)
+  psql "$P" -q -f drop_trial.sql                                 # luôn bắt đầu từ tập index thử rỗng
+  case "$1" in full) psql "$P" -f index_full.sql;; partial) psql "$P" -f index_partial.sql;; esac
+  psql "$P" -c 'ANALYZE "PaymentAttempts"'
+  echo "=== $1"; psql "$P" -v expect="$2" -f catalog.sql         # trước lượt đo: dừng nếu sai tập index
+  pg_ctl -D "$S/pgdata" -o "$PGOPTS" restart -m fast >/dev/null  # shared_buffers nguội cho lượt đầu
+  for i in 1 2 3; do psql "$P" -At -v lim=50 -f pass.sql | tail -1; done
+  psql "$P" -v k=49 -f plan.sql                                  # EXPLAIN (ANALYZE, BUFFERS): ghi plan thực tế, kể cả khi là Seq Scan
+  psql "$P" -v expect="$2" -f catalog.sql                        # sau lượt đo: tập index không đổi
+  psql "$P" -q -f drop_trial.sql                                 # dọn index thử trước lượt kế
+}
+run_variant baseline ''
+run_variant full 'IX_PaymentAttempts_ExpiresAtUtc_Id'
+run_variant partial 'IX_PaymentAttempts_Candidates'
+```
+
+Cách đọc kết quả: tên index trong dòng `Index Scan using …`/`Bitmap Index Scan on …` của `plan.sql` phải trùng index đang có trong lượt đó; nếu planner chọn `Seq Scan` thì ghi đúng kết quả đó, không ép bằng `SET enable_seqscan`. Trước lượt đo, `catalog.sql` là điều kiện dừng: `expect` khác thực tế thì không có số nào được ghi.
+
+**Kết quả chạy thử `variants.sh` trên fixture 20.000 hàng** (scenario B, 3.000 hàng trong cửa sổ, 2.100 candidate; PostgreSQL 17.10 cô lập; đây là kiểm tra quy trình, **không phải số đo** và không thay bảng §3–§4):
+
+| Lượt | Catalog (trước và sau lượt đo) | Plan trang 1 / trang sau cursor | Execution Time (ms) | 43 trang (ms, 3 lượt) |
+|---|---|---|---|---|
+| baseline | 8 index sẵn có, không index thử | `Seq Scan on "PaymentAttempts"` + top-N heapsort | 4,59 / 5,26 | 174 / 170 / 168 |
+| full | thêm đúng `IX_PaymentAttempts_ExpiresAtUtc_Id` (808 kB) | `Index Scan using "IX_PaymentAttempts_ExpiresAtUtc_Id"` | 0,103 / 0,100 | 19 / 16 / 15 |
+| partial | thêm đúng `IX_PaymentAttempts_Candidates` | `Index Scan using "IX_PaymentAttempts_Candidates"` | 0,110 / 0,201 | 16 / 14 / 14 |
+
+Kiểm tra phản chứng trên cùng fixture: khi **cả hai** index cùng tồn tại (đúng như `index.sql` cũ), `plan.sql` chọn `Index Scan using "IX_PaymentAttempts_Candidates"` cho cả hai trang, tức lượt gắn nhãn `full` sẽ đo index partial; `catalog.sql -v expect=IX_PaymentAttempts_Candidates` khi đó dừng với `ERROR: tập index thử là [IX_PaymentAttempts_Candidates,IX_PaymentAttempts_ExpiresAtUtc_Id], cần [IX_PaymentAttempts_Candidates]`.
 
 **Chi phí xử lý một candidate** (không phải reader): chạy `PaymentReconciliationOverdueTests` với `log_min_duration_statement = 0` và cộng thời gian câu lệnh theo giao dịch (DB test rỗng, loopback).
 
@@ -234,6 +285,8 @@ Các câu lệnh của đường xử lý đều tra theo khóa (PK, unique) nê
 ## 4. A2: quyết định query/index
 
 ### 4.1 Đối chứng index trong DB cô lập
+
+**Cô lập giữa các biến thể (đối chiếu log gốc).** Script đo gốc (`suite.sh`) chạy mỗi bộ dữ liệu theo thứ tự: nạp dữ liệu, đo `baseline`, tạo **chỉ** index partial, `ANALYZE`, đo, `DROP` cả hai index thử, tạo **chỉ** index full, `ANALYZE`, đo, `DROP` cả hai. Bằng chứng trong log gốc: (1) mỗi dòng `INDEX <bộ> <partial|full>` của `raw/suite.log` được ghi ngay sau khi tạo index bằng truy vấn `pg_stat_user_indexes` trên cả hai tên index thử, và mỗi dòng chỉ trả **một** hàng (đúng một index tồn tại, kích thước khớp bảng bên dưới): không lượt nào có cả hai index; (2) trong 8 file kế hoạch `*.idx_full.plan50.out` và `*.idx_partial.plan50.out`, chỉ có tên index của đúng biến thể (full: `IX_PaymentAttempts_ExpiresAtUtc_Id`; partial: `IX_PaymentAttempts_Candidates`), không có tên index còn lại; (3) mọi file `*.base*.plan50.out` (9 file) chỉ có `Seq Scan`, không index nào. Kết luận: **các số đo ở bảng dưới được đo riêng cho từng biến thể và được giữ nguyên**; chỉ hướng dẫn tái lập (`index.sql` cũ tạo cả hai index cùng lúc) sai và đã thay bằng ba lượt ở §2. Giới hạn: log gốc không ghi một dòng catalog riêng cho lượt `baseline` và cho mỗi lượt `pass` sau khi đo; việc không có index ở `baseline` được suy ra từ thứ tự script (đo trước khi tạo index; lần `DROP` cuối của bộ trước) và từ kế hoạch chỉ gồm `Seq Scan`. Quy trình mới thêm kiểm tra catalog tường minh cho cả ba lượt.
 
 | Bộ | Index | Tạo (s) | Kích thước | Lượt quét limit 50 (ms): đầu / lặp / lặp | Kế hoạch từng trang (ms) |
 |---|---|---|---|---|---|
