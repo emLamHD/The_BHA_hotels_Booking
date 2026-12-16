@@ -139,6 +139,31 @@ public sealed partial class PaymentReconciliationPageRunnerTests
         Assert.Equal(200, PaymentReconciliationCycleState.MaxSlots);
     }
 
+    [Theory]
+    [InlineData(200, 0, true)]
+    [InlineData(0, 200, true)]
+    [InlineData(120, 80, true)] // exactly the cap is a valid state, whichever way it is split
+    [InlineData(201, 0, false)] // over the cap through the active items
+    [InlineData(0, 201, false)] // through the exhausted marks
+    [InlineData(100, 101, false)] // through the two together
+    public void A_state_holds_at_most_the_cap_of_slots_active_and_exhausted_together_and_one_over_is_refused_without_trimming(int active, int exhausted, bool accepted)
+    {
+        var c = RetryCandidates(201); // distinct attempts
+        var retries = c.Take(active).Select(candidate => Item(candidate, Unavailable, At)).ToList();
+        var marks = c.Skip(active).Take(exhausted).ToList();
+
+        if (accepted)
+        {
+            var state = new PaymentReconciliationCycleState(null, retries, marks);
+
+            Assert.Equal((active, exhausted), (state.Retries.Count, state.Exhausted.Count));
+            return;
+        }
+
+        var refused = Assert.Throws<ArgumentException>(() => new PaymentReconciliationCycleState(null, retries, marks));
+        Assert.Contains($"{PaymentReconciliationCycleState.MaxSlots} slots", refused.Message, StringComparison.Ordinal); // the shared cap is named
+    }
+
     [Fact]
     public void A_candidate_with_no_slot_gets_an_item_with_no_retry_done_in_the_group_of_its_outcome_and_a_finished_outcome_gets_none()
     {

@@ -9,7 +9,7 @@ namespace TheBha.Infrastructure.Persistence;
 /// </summary>
 public sealed class PaymentReconciliationCycleState
 {
-    /// <summary>The most slots, active and exhausted together. At the cap a candidate that has no slot is not admitted (it is counted as rejected); a slot that exists is still updated, replaced and cleared.</summary>
+    /// <summary>The most slots, active and exhausted together; a state built over it is refused (nothing is trimmed). At the cap a candidate that has no slot is not admitted (it is counted as rejected); a slot that exists is still updated, replaced and cleared.</summary>
     public const int MaxSlots = 200;
 
     public static PaymentReconciliationCycleState Empty { get; } = new(null, [], []);
@@ -25,6 +25,11 @@ public sealed class PaymentReconciliationCycleState
             active.Select(item => item.AttemptId).Concat(marks.Select(candidate => candidate.AttemptId)).Distinct().Count() != active.Length + marks.Length)
         {
             throw new ArgumentException("An attempt holds one slot, active or exhausted.");
+        }
+
+        if (active.Length + marks.Length > MaxSlots)
+        {
+            throw new ArgumentException($"A cycle state holds at most {MaxSlots} slots, active and exhausted together.");
         }
 
         Continuation = continuation;
