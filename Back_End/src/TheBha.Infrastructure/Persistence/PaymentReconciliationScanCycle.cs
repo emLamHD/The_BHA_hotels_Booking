@@ -72,7 +72,7 @@ public sealed record PaymentReconciliationScanCycleResult(
 /// It starts no second pass, reads no clock for the pass (the caller's <see cref="PaymentReconciliationScanContinuation.AsOfUtc"/> is used for every page, across cycles too), keeps no cursor and does not age one out: the caller holds the continuation.
 /// <para>
 /// Time is measured on the monotonic <see cref="TimeProvider.GetTimestamp"/>. The deadline is a cooperative cancellation of the running page through a token linked to the caller's: the cycle waits for the page to leave before it releases the scope and answers,
-/// so a page that ignores its token is waited for. A cancellation of the CALLER is raised (and wins when both happen); nothing else is thrown for a page. A page that failed or was stopped contributes no cursor, no retry and no skipped candidate:
+/// so a page that ignores its token is waited for. A cancellation of the CALLER is raised (and wins when both happen, and when it is reported only while the scope of a finished page is released: no result, no continuation, no next page); nothing else is thrown for a page. A page that failed or was stopped contributes no cursor, no retry and no skipped candidate:
 /// what its earlier candidates committed stays, and the caller resumes at the input cursor of that page with the same <c>AsOfUtc</c>, which the idempotent money path makes safe. Nothing here is a host, a timer, a stored cursor or a retry phase, and nothing calls it but tests.
 /// </para>
 /// </summary>
@@ -108,13 +108,17 @@ public sealed class PaymentReconciliationScanCycle(IServiceScopeFactory scopes, 
             }
             catch (Exception exception) when (deadline.IsCancellationRequested)
             {
+                cancellationToken.ThrowIfCancellationRequested(); // a cancellation of the caller reported while the scope was released still wins
                 return new PaymentReconciliationScanCycleResult(PaymentReconciliationScanCycleEnd.DeadlineReached, pages, start with { After = after }, exception);
             }
             catch (Exception exception)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 return new PaymentReconciliationScanCycleResult(PaymentReconciliationScanCycleEnd.PageFaulted, pages, start with { After = after }, exception);
             }
 
+            // The scope is released and the page is whole; a cancellation of the caller reported while it was released is raised before the page is taken or anything is answered.
+            cancellationToken.ThrowIfCancellationRequested();
             pages.Add(page);
             candidates += page.Entries.Count;
             if (page.Next is not { } next)

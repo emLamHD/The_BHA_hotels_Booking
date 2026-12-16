@@ -89,12 +89,16 @@ public sealed partial class PaymentReconciliationPageRunnerTests
     }
 
     /// <summary>Counts the scopes made and released, in order.</summary>
-    private sealed class ScopeProbe(List<string> events, int number) : IAsyncDisposable
+    private sealed class ScopeProbe(Scopes scopes, int number) : IAsyncDisposable
     {
-        public ValueTask DisposeAsync()
+        public async ValueTask DisposeAsync()
         {
-            events.Add($"released:{number}");
-            return ValueTask.CompletedTask;
+            if (scopes.WhileReleasing is { } hold)
+            {
+                await hold(number); // the test holds the release open, then lets it leave normally
+            }
+
+            scopes.Events.Add($"released:{number}");
         }
     }
 
@@ -105,6 +109,9 @@ public sealed partial class PaymentReconciliationPageRunnerTests
         public List<TheBhaDbContext> Contexts { get; } = [];
 
         public ServiceProvider Provider { get; set; } = null!;
+
+        /// <summary>Awaited by a scope's release, after the page it ran has left (the number is the scope's).</summary>
+        public Func<int, Task>? WhileReleasing { get; set; }
 
         public void Dispose() => Provider.Dispose();
     }
@@ -124,7 +131,7 @@ public sealed partial class PaymentReconciliationPageRunnerTests
         services.AddScoped(_ =>
         {
             scopes.Events.Add($"made:{++made}");
-            return new ScopeProbe(scopes.Events, made);
+            return new ScopeProbe(scopes, made);
         });
         services.AddScoped(provider =>
         {
@@ -385,6 +392,75 @@ public sealed partial class PaymentReconciliationPageRunnerTests
 
         Assert.Empty(spy.Reads);
         Assert.Empty(scopes.Events);
+    }
+
+    /// <summary>
+    /// C1: the page has already returned (or failed) and its scope is still being released when the caller cancels; the release then leaves normally. Whatever the cycle was about to answer (the end of the pass, the count or the soft budget, the deadline,
+    /// a page failure) or do (start the next page), the caller's cancellation is raised: no result, no continuation, no second scope. The page's commits are not undone (nothing here writes).
+    /// </summary>
+    [Theory]
+    [InlineData("last")]
+    [InlineData("count")]
+    [InlineData("soft")]
+    [InlineData("next")]
+    [InlineData("fault")]
+    [InlineData("deadline")]
+    public async Task A_cancellation_of_the_caller_while_a_finished_scope_is_released_is_raised_whatever_the_cycle_was_about_to_answer(string about)
+    {
+        var clock = new ManualClock();
+        var spy = new SpyReader();
+        var options = new PaymentReconciliationScanCycleOptions();
+        var count = 500;
+        switch (about)
+        {
+            case "last":
+                count = 30; // a short page: the pass would be over
+                break;
+            case "count":
+                options = options with { MaxPageReads = 1 }; // the limit reached with a full page
+                break;
+            case "soft":
+                options = options with { MaxPageReads = 3, MaxCandidates = 1000 };
+                spy.AfterRead = () =>
+                {
+                    clock.Advance(TimeSpan.FromSeconds(120)); // the soft budget has passed at the boundary
+                    return Task.CompletedTask;
+                };
+                break;
+            case "next":
+                break; // a full page with budget left: the next page would start
+            case "fault":
+                count = 10;
+                spy.FailRead = true;
+                break;
+            case "deadline":
+                count = 10;
+                spy.AfterRead = () =>
+                {
+                    clock.Advance(TimeSpan.FromSeconds(180)); // the deadline stops this page
+                    return Task.CompletedTask;
+                };
+                break;
+        }
+
+        using var scopes = StubScopes(count, spy);
+        var (releasing, proceed) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        scopes.WhileReleasing = async _ =>
+        {
+            releasing.TrySetResult();
+            await proceed.Task;
+        };
+        using var caller = new CancellationTokenSource();
+
+        var running = Cycle(scopes, clock, options).RunAsync(new(PassAsOf, null), caller.Token);
+        await releasing.Task.WaitAsync(FailSafe); // the page has left and its scope is being released
+        Assert.False(running.IsCompleted);
+        await caller.CancelAsync();
+        proceed.SetResult(); // and the release leaves normally
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(FailSafe)); // raised, never a result and never a continuation
+        Assert.Single(spy.Reads); // no page after it
+        Assert.Equal(["made:1", "released:1"], scopes.Events); // no second scope
     }
 
     // ---------- A3: a failure after a commit, then a cycle again in a new scope ----------
