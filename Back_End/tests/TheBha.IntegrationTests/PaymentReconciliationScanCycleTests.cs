@@ -27,7 +27,10 @@ public sealed partial class PaymentReconciliationPageRunnerTests
 
         public override long GetTimestamp() => _ticks;
 
-        public override DateTimeOffset GetUtcNow() => throw new InvalidOperationException("The scan cycle must not read the wall clock.");
+        /// <summary>Null (the default): asking for the wall clock fails the test, as the scan cycle must not. Set for the retry phase, which reads it; <see cref="Advance"/> moves it with the monotonic one.</summary>
+        public DateTimeOffset? Wall { get; set; }
+
+        public override DateTimeOffset GetUtcNow() => Wall ?? throw new InvalidOperationException("The scan cycle must not read the wall clock.");
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
@@ -40,6 +43,7 @@ public sealed partial class PaymentReconciliationPageRunnerTests
         public void Advance(TimeSpan by)
         {
             _ticks += by.Ticks;
+            Wall = Wall + by;
             foreach (var timer in _timers.ToArray())
             {
                 timer.FireIfDue(_ticks);
@@ -76,13 +80,14 @@ public sealed partial class PaymentReconciliationPageRunnerTests
     }
 
     /// <summary>Candidates held in memory, read in the reader's contract order; a read again finds nothing (the lookup answers AttemptMissing and asks no provider).</summary>
-    private sealed class StubReader(IReadOnlyList<PaymentReconciliationCandidate> all) : IPaymentReconciliationCandidateReader
+    private sealed class StubReader(IReadOnlyList<PaymentReconciliationCandidate> all, bool findsThem = false) : IPaymentReconciliationCandidateReader
     {
         public Task<IReadOnlyList<PaymentReconciliationCandidate>> ReadAsync(DateTimeOffset asOfUtc, PaymentReconciliationCandidateKey? after, int limit, CancellationToken cancellationToken) =>
             Task.FromResult<IReadOnlyList<PaymentReconciliationCandidate>>(
                 [.. all.Where(candidate => candidate.ExpiresAtUtc <= asOfUtc && (after is null || Compare(candidate.Key, after) > 0)).OrderBy(candidate => candidate.Key, Comparer<PaymentReconciliationCandidateKey>.Create(Compare)).Take(limit)]);
 
-        public Task<PaymentReconciliationCandidate?> FindAsync(Guid attemptId, CancellationToken cancellationToken) => Task.FromResult<PaymentReconciliationCandidate?>(null);
+        public Task<PaymentReconciliationCandidate?> FindAsync(Guid attemptId, CancellationToken cancellationToken) =>
+            Task.FromResult(findsThem ? all.FirstOrDefault(candidate => candidate.AttemptId == attemptId) : null);
 
         private static int Compare(PaymentReconciliationCandidateKey left, PaymentReconciliationCandidateKey right) =>
             left.ExpiresAtUtc != right.ExpiresAtUtc ? left.ExpiresAtUtc.CompareTo(right.ExpiresAtUtc) : left.AttemptId.CompareTo(right.AttemptId);
@@ -132,6 +137,13 @@ public sealed partial class PaymentReconciliationPageRunnerTests
         {
             scopes.Events.Add($"made:{++made}");
             return new ScopeProbe(scopes, made);
+        });
+        services.AddScoped(provider =>
+        {
+            var context = provider.GetRequiredService<TheBhaDbContext>();
+            provider.GetRequiredService<ScopeProbe>();
+            spy.Inner = reader?.Invoke(context) ?? new PaymentReconciliationCandidateReader(context);
+            return new PaymentReconciliationLookup(spy, gateways, Processor(context, Factory.Clock, hint ?? new Hint()), Factory.Clock, TimeSpan.FromSeconds(5)); // what the retry phase resolves
         });
         services.AddScoped(provider =>
         {
