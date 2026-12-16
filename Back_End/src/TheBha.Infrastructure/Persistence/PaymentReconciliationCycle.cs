@@ -1,0 +1,222 @@
+using TheBha.Application.Payments;
+
+namespace TheBha.Infrastructure.Persistence;
+
+/// <summary>
+/// What the CALLER keeps between two cycles, in memory: where the scan pass stands (null: no pass is in progress, the next scan starts one), the retries that are active, and the candidates whose retries are used up in this pass (the "exhausted" marks, which only stop a candidate
+/// being given fresh retries inside the same pass). An attempt holds at most one slot, active or exhausted, and the two together are at most <see cref="MaxSlots"/>. The state is immutable: the constructor copies what it is given, the lists cannot be changed through the state,
+/// and every transition returns a new state and leaves this one as it was.
+/// </summary>
+public sealed class PaymentReconciliationCycleState
+{
+    /// <summary>The most slots, active and exhausted together; a state built over it is refused (nothing is trimmed). At the cap a candidate that has no slot is not admitted (it is counted as rejected); a slot that exists is still updated, replaced and cleared.</summary>
+    public const int MaxSlots = 200;
+
+    public static PaymentReconciliationCycleState Empty { get; } = new(null, [], []);
+
+    public PaymentReconciliationCycleState(
+        PaymentReconciliationScanContinuation? continuation, IEnumerable<PaymentReconciliationRetryItem> retries, IEnumerable<PaymentReconciliationCandidate> exhausted)
+    {
+        ArgumentNullException.ThrowIfNull(retries);
+        ArgumentNullException.ThrowIfNull(exhausted);
+        var active = retries.ToArray();
+        var marks = exhausted.ToArray();
+        if (active.Any(item => item is null) || marks.Any(candidate => candidate is null) ||
+            active.Select(item => item.AttemptId).Concat(marks.Select(candidate => candidate.AttemptId)).Distinct().Count() != active.Length + marks.Length)
+        {
+            throw new ArgumentException("An attempt holds one slot, active or exhausted.");
+        }
+
+        if (active.Length + marks.Length > MaxSlots)
+        {
+            throw new ArgumentException($"A cycle state holds at most {MaxSlots} slots, active and exhausted together.");
+        }
+
+        Continuation = continuation;
+        Retries = Array.AsReadOnly(active);
+        Exhausted = Array.AsReadOnly(marks);
+    }
+
+    public PaymentReconciliationScanContinuation? Continuation { get; }
+
+    public IReadOnlyList<PaymentReconciliationRetryItem> Retries { get; }
+
+    public IReadOnlyList<PaymentReconciliationCandidate> Exhausted { get; }
+
+    public int Slots => Retries.Count + Exhausted.Count;
+
+    public PaymentReconciliationCycleState WithContinuation(PaymentReconciliationScanContinuation? continuation) => new(continuation, Retries, Exhausted);
+
+    /// <summary>The end of a pass: the exhausted marks go (the next pass may give those candidates retries again); the active retries stay.</summary>
+    public PaymentReconciliationCycleState WithoutExhausted() => new(Continuation, Retries, []);
+
+    /// <summary>Drops the slots whose attempt is out of the window (<c>ExpiresAtUtc + Window &lt;= now</c>): nothing more can be asked of them.</summary>
+    public PaymentReconciliationCycleState Prune(DateTimeOffset nowUtc) =>
+        new(Continuation, Retries.Where(item => Open(item.Candidate, nowUtc)), Exhausted.Where(candidate => Open(candidate, nowUtc)));
+
+    private static bool Open(PaymentReconciliationCandidate candidate, DateTimeOffset nowUtc) => nowUtc < candidate.ExpiresAtUtc + PaymentChargeTriageRules.Window;
+
+    /// <summary>What the retry phase finished: the next item replaces the item, an outcome that ends it removes it, and one whose retries ran out becomes an exhausted mark of the same candidate. An item the phase did not finish is left as it is.</summary>
+    public PaymentReconciliationCycleState Apply(PaymentReconciliationRetryPhaseResult retry)
+    {
+        ArgumentNullException.ThrowIfNull(retry);
+        var active = Retries.ToList();
+        var marks = Exhausted.ToList();
+        foreach (var update in retry.Updates)
+        {
+            var at = active.FindIndex(item => item.AttemptId == update.Item.AttemptId);
+            if (at < 0)
+            {
+                throw new ArgumentException("The retry phase answered for an attempt that has no active retry.", nameof(retry));
+            }
+
+            if (update.Next is { } next)
+            {
+                active[at] = next;
+            }
+            else
+            {
+                active.RemoveAt(at);
+                if (update.Exhausted)
+                {
+                    marks.Add(update.Item.Candidate);
+                }
+            }
+        }
+
+        return new(Continuation, active, marks);
+    }
+
+    /// <summary>
+    /// The entries of finished scan pages, in order. An outcome with no retry removes the slot of that attempt. A candidate with no slot gets a new item with 0 retries done (the scan itself is not a retry), unless the cap is reached (then it is counted as rejected);
+    /// a candidate that differs from the one holding the slot (the attempt changed) replaces it, an exhausted mark included, with a new item; an equal candidate keeps its due time and counter and only takes the group of the new outcome, becoming an exhausted
+    /// mark when its counter is already past that group's table; an equal candidate that is exhausted keeps its mark.
+    /// </summary>
+    public (PaymentReconciliationCycleState State, int Rejected) Admit(IEnumerable<PaymentReconciliationPageEntry> entries, DateTimeOffset nowUtc)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+        var active = Retries.ToList();
+        var marks = Exhausted.ToList();
+        var rejected = 0;
+        foreach (var (candidate, result) in entries.Select(entry => (entry.Candidate, entry.Result)))
+        {
+            var at = active.FindIndex(item => item.AttemptId == candidate.AttemptId);
+            var marked = marks.FindIndex(mark => mark.AttemptId == candidate.AttemptId);
+            if (PaymentReconciliationRetryPolicy.GroupOf(result) is not { } group)
+            {
+                if (at >= 0)
+                {
+                    active.RemoveAt(at);
+                }
+
+                if (marked >= 0)
+                {
+                    marks.RemoveAt(marked);
+                }
+            }
+            else if (at < 0 && marked < 0)
+            {
+                if (active.Count + marks.Count >= MaxSlots)
+                {
+                    rejected++;
+                }
+                else
+                {
+                    active.Add(PaymentReconciliationRetryPolicy.Next(candidate, result, 0, nowUtc)!);
+                }
+            }
+            else if (at >= 0 && active[at].Candidate == candidate)
+            {
+                if (active[at].RetriesDone >= PaymentReconciliationRetryPolicy.Delays(group).Count)
+                {
+                    active.RemoveAt(at);
+                    marks.Add(candidate);
+                }
+                else
+                {
+                    active[at] = active[at] with { Group = group };
+                }
+            }
+            else if (marked >= 0 && marks[marked] == candidate)
+            {
+                // the same candidate, exhausted in this pass: the mark stays and it is not given retries again
+            }
+            else if (at >= 0)
+            {
+                active[at] = PaymentReconciliationRetryPolicy.Next(candidate, result, 0, nowUtc)!;
+            }
+            else
+            {
+                marks.RemoveAt(marked);
+                active.Add(PaymentReconciliationRetryPolicy.Next(candidate, result, 0, nowUtc)!);
+            }
+        }
+
+        return (new(Continuation, active, marks), rejected);
+    }
+}
+
+/// <summary>Why the scan did not run in a cycle: the budget the retry phase left was already used (the hard one is read first).</summary>
+public enum PaymentReconciliationCycleScanSkip
+{
+    SoftBudgetUsed,
+    HardBudgetUsed
+}
+
+/// <summary>
+/// What one cycle did: the state to keep (the input state is untouched), what the retry phase did (<see cref="PaymentReconciliationRetryPhaseResult.Failure"/> included), what the scan did, or why it did not run, and how many candidates were not admitted
+/// to the retry state because it was full.
+/// </summary>
+public sealed record PaymentReconciliationCycleResult(
+    PaymentReconciliationCycleState State, PaymentReconciliationRetryPhaseResult Retry, PaymentReconciliationScanCycleResult? Scan, PaymentReconciliationCycleScanSkip? ScanSkipped, int RetryRejected);
+
+/// <summary>
+/// BHA-CHECKOUT-001 active reconciliation, sixth part (scheduler preflight #233 §5 and §6, ADR 0012 D5.3): ONE cycle by a direct call, the two phases in order: the retry-first phase (#236) over the active retries, then one bounded scan cycle (#235, #237) from the
+/// continuation. The caller owns the <see cref="PaymentReconciliationCycleState"/> and hands it in; the cycle never changes it and answers with the state to keep. Both phases are measured on one monotonic mark of the same <see cref="TimeProvider"/>: just before each call the time
+/// already spent is taken from the soft 120 s and the hard 180 s, and each phase gets what is left (the retry phase still has its own 24 s and 20 items, the scan still at most two page reads and 100 candidates). The scan does not run when, after the retry phase, the caller was
+/// cancelled (raised), the hard budget is used or the soft budget is used (the hard one first); the continuation and the exhausted marks are then kept and the retry updates that were accepted are returned. The caller's token goes to both phases as it is; the budgets
+/// reach them as durations, not as a token, so a page that finished before the deadline is returned with the cursor the scan contract gives. A deadline is a cooperative cancellation.
+/// <para>
+/// State. A retry phase that faulted keeps the updates it finished, reports the failure and the scan still runs when it has budget. Only entries of scan pages that FINISHED are admitted, in page and entry order (see <see cref="PaymentReconciliationCycleState.Admit"/>);
+/// a page that failed or was stopped contributes none and moves no cursor. The slots whose window has ended are dropped before the retry phase and after the scan. A short or empty page ends the pass: its entries are handled first, then the expired slots are dropped, the exhausted
+/// marks are cleared, the active retries stay and the continuation is null. The <c>AsOfUtc</c> of a pass is read on the clock when a call starts the scan of a NEW pass, and kept by the continuation for every later call; a scan that did not run, or stopped before its first page,
+/// leaves the continuation as it was. A cancellation of the caller is raised (it wins when a budget ends at the same time): the caller keeps the state it handed in, what a lookup committed stays, and the replay goes through the lookup and the idempotent money path. Nothing here
+/// is a host, a timer, a lease, a registration or a stored state, and nothing calls it but tests.
+/// </para>
+/// </summary>
+public sealed class PaymentReconciliationCycle(PaymentReconciliationRetryFirstPhase retryFirst, PaymentReconciliationScanCycle scan, TimeProvider clock)
+{
+    public static readonly TimeSpan SoftBudget = TimeSpan.FromSeconds(120);
+
+    public static readonly TimeSpan Deadline = TimeSpan.FromSeconds(180);
+
+    public async Task<PaymentReconciliationCycleResult> RunAsync(PaymentReconciliationCycleState state, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        cancellationToken.ThrowIfCancellationRequested();
+        var begun = clock.GetTimestamp();
+
+        var working = state.Prune(clock.GetUtcNow());
+        var spent = clock.GetElapsedTime(begun);
+        var retry = await retryFirst.RunAsync([.. working.Retries], SoftBudget - spent, Deadline - spent, cancellationToken);
+        working = working.Apply(retry);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        spent = clock.GetElapsedTime(begun);
+        if (spent >= Deadline || spent >= SoftBudget)
+        {
+            return new(working, retry, null, spent >= Deadline ? PaymentReconciliationCycleScanSkip.HardBudgetUsed : PaymentReconciliationCycleScanSkip.SoftBudgetUsed, 0);
+        }
+
+        var start = working.Continuation ?? new PaymentReconciliationScanContinuation(clock.GetUtcNow(), null);
+        spent = clock.GetElapsedTime(begun);
+        var result = await scan.RunAsync(start, SoftBudget - spent, Deadline - spent, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var nowUtc = clock.GetUtcNow();
+        var (admitted, rejected) = working.Admit(result.Pages.SelectMany(page => page.Entries), nowUtc);
+        // No page and no failure: the scan stopped before its first page, so a pass that has not begun has not taken its AsOfUtc.
+        var next = admitted.Prune(nowUtc).WithContinuation(result.Pages.Count == 0 && result.Failure is null ? working.Continuation : result.Continuation);
+        return new(result.End == PaymentReconciliationScanCycleEnd.PassFinished ? next.WithoutExhausted() : next, retry, result, null, rejected);
+    }
+}
