@@ -15,9 +15,8 @@ public sealed record PaymentReconciliationCandidate(Guid AttemptId, string Provi
 }
 
 /// <summary>
-/// BHA-CHECKOUT-001 active reconciliation, first part (S2 §4.6 item 3 iii, ADR 0012 D5.3): reads, a page at a time, the attempts whose STORED status is <c>Expired</c>, <c>Cancelled</c> or <c>Failed</c> and that are inside the active-lookup window, whether or not a webhook or an inbox
-/// row exists. The window is <c>ExpiresAtUtc &lt;= asOfUtc &lt; ExpiresAtUtc + 168 h</c> on the expiry stored on the attempt (an instant at or after the end is out). It does not cover an <c>Initiated</c> or <c>AwaitingPayment</c> attempt past its expiry, which nothing marks
-/// <c>Expired</c> yet: that is a later slice. Each call returns only when its read is finished (no connection, transaction or lock stays open). Reading writes nothing, moves no status and calls no provider.
+/// BHA-CHECKOUT-001 active reconciliation, first part (S2 §4.6 item 3 iii, ADR 0012 D5.3): reads, a page at a time, the attempts whose STORED status is <c>Initiated</c>, <c>AwaitingPayment</c>, <c>Expired</c>, <c>Cancelled</c> or <c>Failed</c> and that are inside the active-lookup window, whether or not a webhook or an inbox
+/// row exists. The window is <c>ExpiresAtUtc &lt;= asOfUtc &lt; ExpiresAtUtc + 168 h</c> on the expiry stored on the attempt (an instant at or after the end is out). An <c>Initiated</c> or <c>AwaitingPayment</c> attempt is a candidate only from its expiry on, still stored as it is: nothing marks it <c>Expired</c>, a lookup before the expiry is a later slice. Each call returns only when its read is finished (no connection, transaction or lock stays open). Reading writes nothing, moves no status and calls no provider.
 /// </summary>
 public interface IPaymentReconciliationCandidateReader
 {

@@ -27,9 +27,9 @@ public sealed class PaymentReconciliationCandidateReader(TheBhaDbContext dbConte
         // Row-value comparison on purpose, and the uuid order is PostgreSQL's (not Guid.CompareTo's): the cursor and the order must be the same comparison.
         var rows = after is null
             ? dbContext.PaymentAttempts.FromSql(
-                $"""SELECT * FROM "PaymentAttempts" WHERE "Status" IN ('Expired', 'Cancelled', 'Failed') AND "ExpiresAtUtc" <= {asOf} AND "ExpiresAtUtc" > {windowStart}""")
+                $"""SELECT * FROM "PaymentAttempts" WHERE "Status" IN ('Initiated', 'AwaitingPayment', 'Expired', 'Cancelled', 'Failed') AND "ExpiresAtUtc" <= {asOf} AND "ExpiresAtUtc" > {windowStart}""")
             : dbContext.PaymentAttempts.FromSql(
-                $"""SELECT * FROM "PaymentAttempts" WHERE "Status" IN ('Expired', 'Cancelled', 'Failed') AND "ExpiresAtUtc" <= {asOf} AND "ExpiresAtUtc" > {windowStart} AND ("ExpiresAtUtc", "Id") > ({PaymentChargeEvidence.NormalizeInstant(after.ExpiresAtUtc)}, {after.AttemptId})""");
+                $"""SELECT * FROM "PaymentAttempts" WHERE "Status" IN ('Initiated', 'AwaitingPayment', 'Expired', 'Cancelled', 'Failed') AND "ExpiresAtUtc" <= {asOf} AND "ExpiresAtUtc" > {windowStart} AND ("ExpiresAtUtc", "Id") > ({PaymentChargeEvidence.NormalizeInstant(after.ExpiresAtUtc)}, {after.AttemptId})""");
 
         return await rows.AsNoTracking().OrderBy(attempt => attempt.ExpiresAtUtc).ThenBy(attempt => attempt.Id).Take(limit)
             .Select(attempt => new PaymentReconciliationCandidate(attempt.Id, attempt.Provider, attempt.ProviderReference, attempt.Status, attempt.ExpiresAtUtc))

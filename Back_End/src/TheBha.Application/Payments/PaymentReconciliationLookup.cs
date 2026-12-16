@@ -10,7 +10,7 @@ public enum PaymentReconciliationLookupOutcome
     /// <summary>The attempt now carries another provider or reference than the candidate did. The provider was not asked.</summary>
     IdentityChanged,
 
-    /// <summary>The stored status is no longer Expired, Cancelled or Failed (money may have settled it meanwhile). The provider was not asked.</summary>
+    /// <summary>The stored status is no longer Initiated, AwaitingPayment, Expired, Cancelled or Failed (money may have settled it meanwhile). The provider was not asked.</summary>
     StatusNotCandidate,
 
     /// <summary>The clock now is before the attempt's expiry. The provider was not asked.</summary>
@@ -37,7 +37,7 @@ public sealed record PaymentReconciliationLookupResult(PaymentReconciliationLook
 
 /// <summary>
 /// BHA-CHECKOUT-001 active reconciliation, second part (S2 §4.6 item 3 iii, ADR 0012 D5.3): one candidate of <see cref="IPaymentReconciliationCandidateReader"/> is read AGAIN by its attempt id, and only if it is still the same provider and reference, still stored as
-/// Expired, Cancelled or Failed, and the clock NOW (read after that read, so the page's own asOf plays no part) is inside <c>[ExpiresAtUtc, ExpiresAtUtc + 168 h)</c>, the provider is asked ONCE about the reference just read, through the same gateway rule and the same limit and cancellation
+/// Initiated, AwaitingPayment (past its expiry and not yet marked Expired), Expired, Cancelled or Failed, and the clock NOW (read after that read, so the page's own asOf plays no part) is inside <c>[ExpiresAtUtc, ExpiresAtUtc + 168 h)</c>, the provider is asked ONCE about the reference just read, through the same gateway rule and the same limit and cancellation
 /// rules as the inbox sweep (<see cref="PaymentGatewayReferenceLookup"/>). The answer, a server-side one, then goes through <see cref="PaymentChargeProcessing"/> exactly as an inbox row's does, with no inbox row made or needed: the same reference, amount, currency and merchant
 /// checks, the same locks and idempotency. The moment the money is first observed is the one Capture reads after the answer came (never the page's, the read's or the lookup's start): a lookup that starts inside the window and is answered at or after its end is classified as late, by the rules that already exist
 /// (Expired: <c>OutsideWindow</c>; Cancelled or Failed: <c>AttemptTerminal</c>, the attempt untouched).
@@ -66,7 +66,7 @@ public sealed class PaymentReconciliationLookup(
             return new PaymentReconciliationLookupResult(PaymentReconciliationLookupOutcome.IdentityChanged);
         }
 
-        if (current.Status is not (PaymentAttemptStatus.Expired or PaymentAttemptStatus.Cancelled or PaymentAttemptStatus.Failed))
+        if (current.Status is not (PaymentAttemptStatus.Initiated or PaymentAttemptStatus.AwaitingPayment or PaymentAttemptStatus.Expired or PaymentAttemptStatus.Cancelled or PaymentAttemptStatus.Failed))
         {
             return new PaymentReconciliationLookupResult(PaymentReconciliationLookupOutcome.StatusNotCandidate);
         }
