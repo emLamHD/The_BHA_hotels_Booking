@@ -83,6 +83,12 @@ internal sealed class PaymentAttemptConfiguration : IEntityTypeConfiguration<Pay
         builder.HasIndex(attempt => attempt.ReservationId).IsUnique();
         builder.HasIndex(attempt => new { attempt.Provider, attempt.ProviderReference }).IsUnique();
 
+        // BHA-CHECKOUT-001 reconciliation candidate index: PaymentReconciliationCandidateReader reads the attempts of these five statuses inside a window of ExpiresAtUtc, oldest first, as keyset pages ordered by (ExpiresAtUtc, Id). Without an index every page scans the table. The list must stay the
+        // reader's own IN list, spelled the same way (PostgreSQL proves the reader's WHERE implies this predicate only while it does); a change to that list needs a migration here too.
+        builder.HasIndex(attempt => new { attempt.ExpiresAtUtc, attempt.Id })
+            .HasDatabaseName("IX_PaymentAttempts_ExpiresAtUtc_Id_Candidates")
+            .HasFilter("\"Status\" IN ('Initiated', 'AwaitingPayment', 'Expired', 'Cancelled', 'Failed')");
+
         builder.HasOne<Property>()
             .WithMany()
             .HasForeignKey(attempt => attempt.PropertyId)

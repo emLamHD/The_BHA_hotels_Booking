@@ -2009,6 +2009,10 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                     b.HasIndex("ReservationId")
                         .IsUnique();
 
+                    b.HasIndex("ExpiresAtUtc", "Id")
+                        .HasDatabaseName("IX_PaymentAttempts_ExpiresAtUtc_Id_Candidates")
+                        .HasFilter("\"Status\" IN ('Initiated', 'AwaitingPayment', 'Expired', 'Cancelled', 'Failed')");
+
                     b.HasIndex("PropertyId", "HoldId");
 
                     b.HasIndex("PropertyId", "ReservationId");
