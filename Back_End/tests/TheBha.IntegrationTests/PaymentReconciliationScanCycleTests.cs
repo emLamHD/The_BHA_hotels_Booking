@@ -475,6 +475,227 @@ public sealed partial class PaymentReconciliationPageRunnerTests
         Assert.Equal(["made:1", "released:1"], scopes.Events); // no second scope
     }
 
+    // ---------- A6: the budget a caller has LEFT ----------
+
+    private static void Tick(TimeProvider clock, TimeSpan by)
+    {
+        if (clock is ManualClock manual)
+        {
+            manual.Advance(by);
+        }
+        else
+        {
+            ((SilentClock)clock).Advance(by);
+        }
+    }
+
+    [Theory]
+    [InlineData(10, 180, 10_000, PaymentReconciliationScanCycleEnd.SoftBudgetPassed, 1)] // what the caller has left (10 s) is shorter than the options' 120 s
+    [InlineData(10, 180, 9_999, PaymentReconciliationScanCycleEnd.CountBudgetUsed, 2)]
+    [InlineData(600, 600, 120_000, PaymentReconciliationScanCycleEnd.SoftBudgetPassed, 1)] // the options' 120 s are shorter than what the caller has left
+    [InlineData(600, 600, 119_999, PaymentReconciliationScanCycleEnd.CountBudgetUsed, 2)]
+    public async Task The_shorter_of_the_remaining_soft_budget_and_the_options_is_the_one_used_and_a_page_that_was_running_when_it_passed_is_taken(
+        int softSeconds, int hardSeconds, int firstPageMilliseconds, PaymentReconciliationScanCycleEnd end, int reads)
+    {
+        var clock = new ManualClock();
+        var spy = new SpyReader();
+        var advanced = false;
+        spy.AfterRead = () =>
+        {
+            if (!advanced)
+            {
+                advanced = true;
+                clock.Advance(TimeSpan.FromMilliseconds(firstPageMilliseconds)); // the first page, running, takes this long; the hard budget is far
+            }
+
+            return Task.CompletedTask;
+        };
+        using var scopes = StubScopes(500, spy);
+
+        var result = await Cycle(scopes, clock).RunAsync(new(PassAsOf, null), TimeSpan.FromSeconds(softSeconds), TimeSpan.FromSeconds(hardSeconds), CancellationToken.None);
+
+        Assert.Equal(end, result.End);
+        Assert.Equal(reads, spy.Reads.Count);
+        Assert.Equal(reads, result.Pages.Count); // the page that was running when the soft budget passed is taken
+        Assert.Equal(Candidates(500)[(reads * 50) - 1].Key, result.Continuation!.After);
+        Assert.Null(result.Failure);
+    }
+
+    [Theory]
+    [InlineData(0, 180, PaymentReconciliationScanCycleEnd.SoftBudgetPassed)]
+    [InlineData(-5, 180, PaymentReconciliationScanCycleEnd.SoftBudgetPassed)]
+    [InlineData(120, 0, PaymentReconciliationScanCycleEnd.DeadlineReached)]
+    [InlineData(120, -5, PaymentReconciliationScanCycleEnd.DeadlineReached)]
+    [InlineData(0, 0, PaymentReconciliationScanCycleEnd.DeadlineReached)] // both used: the hard one wins
+    public async Task A_cycle_entered_with_a_budget_already_used_starts_no_page_and_hands_back_its_input_continuation(int softSeconds, int hardSeconds, PaymentReconciliationScanCycleEnd end)
+    {
+        var spy = new SpyReader();
+        using var scopes = StubScopes(10, spy);
+        var start = new PaymentReconciliationScanContinuation(PassAsOf, Candidates(10)[3].Key);
+
+        var result = await Cycle(scopes, new ManualClock()).RunAsync(start, TimeSpan.FromSeconds(softSeconds), TimeSpan.FromSeconds(hardSeconds), CancellationToken.None);
+
+        Assert.Equal(end, result.End);
+        Assert.Empty(result.Pages);
+        Assert.Null(result.Failure);
+        Assert.Equal(start, result.Continuation);
+        Assert.Empty(spy.Reads);
+        Assert.Empty(scopes.Events); // no scope was made
+    }
+
+    [Fact]
+    public async Task A_caller_already_cancelled_wins_over_a_budget_that_is_already_used()
+    {
+        using var scopes = StubScopes(10, new SpyReader());
+        using var caller = new CancellationTokenSource();
+        await caller.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Cycle(scopes, new ManualClock()).RunAsync(new(PassAsOf, null), TimeSpan.Zero, TimeSpan.Zero, caller.Token));
+
+        Assert.Empty(scopes.Events);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task The_remaining_hard_budget_stops_the_running_page_the_cycle_waits_for_it_and_its_scope_keeps_the_finished_pages_and_the_input_cursor_of_the_page_that_was_cut(int blocked)
+    {
+        var attempts = await AttemptsAsync(["Expired", "Expired"]);
+        var gateway = Gateway(attempts, 0, 1);
+        var (reached, release, asked) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        gateway.BeforeAnswer = async (reference, token) =>
+        {
+            if (reference == attempts[blocked].ProviderReference)
+            {
+                asked.TrySetResult();
+                try
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                }
+                catch (OperationCanceledException)
+                {
+                    reached.TrySetResult();
+                    await release.Task;
+                    throw;
+                }
+            }
+        };
+        var clock = new ManualClock();
+        using var scopes = ScopesFor([gateway], new SpyReader());
+
+        var running = Cycle(scopes, clock, new PaymentReconciliationScanCycleOptions { PageSize = 1 }).RunAsync(new(At, null), TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(30), CancellationToken.None);
+        await asked.Task.WaitAsync(FailSafe);
+        clock.Advance(TimeSpan.FromSeconds(29));
+        Assert.False(reached.Task.IsCompleted); // the caller's 30 s, not the options' 180 s, are the deadline: not yet
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await reached.Task.WaitAsync(FailSafe);
+
+        Assert.False(running.IsCompleted);
+        Assert.DoesNotContain($"released:{blocked + 1}", scopes.Events); // the scope is held until the page has left
+        release.SetResult();
+        var result = await running.WaitAsync(FailSafe);
+
+        Assert.Equal(PaymentReconciliationScanCycleEnd.DeadlineReached, result.End);
+        Assert.IsAssignableFrom<OperationCanceledException>(result.Failure);
+        Assert.Equal(blocked, result.Pages.Count);
+        Assert.Equal(new PaymentReconciliationScanContinuation(At, blocked == 0 ? null : result.Pages[0].Next), result.Continuation); // the input cursor of the page that was cut
+        Assert.Equal(blocked, await CountAsync("PaymentTransactions"));
+        await AssertQuietAsync();
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task A_full_page_that_comes_back_whole_at_the_hard_deadline_is_taken_the_cursor_moves_and_no_page_is_started_whether_or_not_the_timer_has_reported(bool timerReports, bool countLimitToo)
+    {
+        TimeProvider clock = timerReports ? new ManualClock() : new SilentClock();
+        var spy = new SpyReader();
+        using var scopes = StubScopes(500, spy);
+        scopes.WhileReleasing = _ =>
+        {
+            Tick(clock, TimeSpan.FromSeconds(30)); // the page has left; its scope is released as the caller's 30 s are used
+            return Task.CompletedTask;
+        };
+        var options = countLimitToo ? new PaymentReconciliationScanCycleOptions { MaxPageReads = 1 } : new PaymentReconciliationScanCycleOptions();
+
+        var result = await Cycle(scopes, clock, options).RunAsync(new(PassAsOf, null), TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(30), CancellationToken.None);
+
+        Assert.Equal(PaymentReconciliationScanCycleEnd.DeadlineReached, result.End); // the deadline before the count limit
+        Assert.Null(result.Failure);
+        var page = Assert.Single(result.Pages);
+        Assert.Equal(50, page.Entries.Count);
+        Assert.Equal(new PaymentReconciliationScanContinuation(PassAsOf, page.Next), result.Continuation); // the cursor of the page just taken
+        Assert.Single(spy.Reads);
+        Assert.Equal(["made:1", "released:1"], scopes.Events); // no scope after it
+    }
+
+    [Theory]
+    [InlineData(30)]
+    [InlineData(0)]
+    public async Task A_short_or_empty_page_that_comes_back_whole_at_the_hard_deadline_ends_the_pass_with_no_continuation(int count)
+    {
+        var clock = new ManualClock();
+        using var scopes = StubScopes(count, new SpyReader());
+        scopes.WhileReleasing = _ =>
+        {
+            clock.Advance(TimeSpan.FromSeconds(30));
+            return Task.CompletedTask;
+        };
+
+        var result = await Cycle(scopes, clock).RunAsync(new(PassAsOf, null), TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(30), CancellationToken.None);
+
+        Assert.Equal(PaymentReconciliationScanCycleEnd.PassFinished, result.End);
+        Assert.Null(result.Continuation);
+        Assert.Null(result.Failure);
+        Assert.Equal(count, Assert.Single(result.Pages).Entries.Count);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task While_the_hard_budget_passes_the_count_limit_and_the_end_of_the_pass_come_before_the_soft_budget(bool fullPage)
+    {
+        var clock = new ManualClock();
+        using var scopes = StubScopes(fullPage ? 500 : 30, new SpyReader());
+        scopes.WhileReleasing = _ =>
+        {
+            clock.Advance(TimeSpan.FromSeconds(10)); // the soft budget (10 s) has passed; the hard one (180 s) is far
+            return Task.CompletedTask;
+        };
+
+        var result = await Cycle(scopes, clock, new PaymentReconciliationScanCycleOptions { MaxPageReads = 1 }).RunAsync(new(PassAsOf, null), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(180), CancellationToken.None);
+
+        Assert.Equal(fullPage ? PaymentReconciliationScanCycleEnd.CountBudgetUsed : PaymentReconciliationScanCycleEnd.PassFinished, result.End);
+        Assert.Single(result.Pages);
+    }
+
+    [Fact]
+    public async Task A_cancellation_of_the_caller_reported_while_a_scope_is_released_as_the_hard_budget_passes_is_raised_and_no_page_follows()
+    {
+        var clock = new ManualClock();
+        var spy = new SpyReader();
+        using var scopes = StubScopes(500, spy);
+        var (releasing, proceed) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        scopes.WhileReleasing = async _ =>
+        {
+            releasing.TrySetResult();
+            await proceed.Task;
+        };
+        using var caller = new CancellationTokenSource();
+
+        var running = Cycle(scopes, clock).RunAsync(new(PassAsOf, null), TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(30), caller.Token);
+        await releasing.Task.WaitAsync(FailSafe);
+        clock.Advance(TimeSpan.FromSeconds(30)); // the hard budget passes while the scope is held
+        await caller.CancelAsync();
+        proceed.SetResult();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(FailSafe)); // the caller wins over the hard budget
+        Assert.Single(spy.Reads);
+        Assert.Equal(["made:1", "released:1"], scopes.Events);
+    }
+
     // ---------- A3: a failure after a commit, then a cycle again in a new scope ----------
 
     [Fact]
