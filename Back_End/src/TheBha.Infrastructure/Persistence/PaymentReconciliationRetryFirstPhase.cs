@@ -111,14 +111,15 @@ public sealed record PaymentReconciliationRetryPhaseResult(PaymentReconciliation
 /// lookup that reads the attempt again and checks identity, status and window against the clock now. It returns what became of each finished item and the item to put in its place; the caller applies that. The list, its capacity, how pages of the scan feed it and its
 /// clearing when a pass changes are the integration slice's; the phase knows no cursor and no <c>AsOfUtc</c> and is independent of <see cref="PaymentReconciliationScanCycle"/>.
 /// <para>
-/// A retry counts only when it came back with a result and its scope was released: the counter of that item goes up by one and the next delay is chosen from the new outcome. A retry that was stopped (the budget, the caller) or failed counts for nothing: the
-/// item keeps its due time and counter and is replayed by a later phase, which the idempotent money path makes safe. A failure other than a cancellation ends the phase with the exception reported and nothing retried inline.
+/// A retry counts only when it came back with a result, its scope was released AND the hard deadline had not passed when its result was handled: the counter of that item goes up by one and the next delay is chosen from the new outcome. A retry that was stopped
+/// (the budget, the caller), came back after the hard deadline or failed counts for nothing: the item keeps its due time and counter and is replayed by a later phase, which the idempotent money path makes safe. A failure other than a cancellation ends the phase with the exception reported and nothing retried inline.
 /// </para>
 /// <para>
 /// Time. "Due" is read once on <see cref="TimeProvider.GetUtcNow"/> when the phase starts, and the next delay runs from the moment a result is handled; the budgets are measured on the monotonic <see cref="TimeProvider.GetTimestamp"/>. The phase has its own
 /// <see cref="PhaseDeadline"/> (24 s from its start: no item is started at or after it and the running one is asked to stop) and obeys the budget the parent has left: it starts nothing once the parent's remaining soft budget is used and asks the running item to stop
 /// when the parent's remaining hard budget is used. Both are cooperative cancellations through a token linked to the caller's: the phase waits for the running lookup and its scope to leave, so a lookup that is slow to answer its token (its own provider timeout, a commit in
-/// progress) overruns the budget by that much and no more. A cancellation of the CALLER is raised and wins when a budget comes with it. Nothing here is a host, a timer, a registration or a store.
+/// progress) overruns the budget by that much and no more, and an answer that comes back at or after the hard deadline (the smaller of the 24 s and the parent's remaining hard budget, read on the monotonic clock, so a timer that has not reported yet changes nothing) is not accepted: the item is left out
+/// of the result with its due time and counter. The parent's soft budget never discards an answer. A cancellation of the CALLER is raised and wins when a budget comes with it. Nothing here is a host, a timer, a registration or a store.
 /// </para>
 /// </summary>
 public sealed class PaymentReconciliationRetryFirstPhase(IServiceScopeFactory scopes, TimeProvider clock)
@@ -143,7 +144,8 @@ public sealed class PaymentReconciliationRetryFirstPhase(IServiceScopeFactory sc
         var softIsParents = parentSoftRemaining < PhaseDeadline;
         var hardIsParents = parentHardRemaining < PhaseDeadline;
         var gate = softIsParents ? parentSoftRemaining : PhaseDeadline;
-        using var budget = new CancellationTokenSource(hardIsParents ? TimeSpan.FromTicks(Math.Max(parentHardRemaining.Ticks, 0)) : PhaseDeadline, clock);
+        var hard = hardIsParents ? parentHardRemaining : PhaseDeadline;
+        using var budget = new CancellationTokenSource(TimeSpan.FromTicks(Math.Max(hard.Ticks, 0)), clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, budget.Token);
 
         var updates = new List<PaymentReconciliationRetryUpdate>();
@@ -153,7 +155,7 @@ public sealed class PaymentReconciliationRetryFirstPhase(IServiceScopeFactory sc
         foreach (var item in batch)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (budget.IsCancellationRequested)
+            if (budget.IsCancellationRequested || clock.GetElapsedTime(begun) >= hard)
             {
                 return Stopped(hardIsParents);
             }
@@ -185,9 +187,18 @@ public sealed class PaymentReconciliationRetryFirstPhase(IServiceScopeFactory sc
                 return new PaymentReconciliationRetryPhaseResult(PaymentReconciliationRetryPhaseEnd.Faulted, updates, exception);
             }
 
-            // The scope is released and the answer is whole: only now does the retry count, and not for a caller that has been cancelled.
+            // The scope is released and the answer is whole: only now can the retry count, and not for a caller that has been cancelled.
             cancellationToken.ThrowIfCancellationRequested();
-            updates.Add(new PaymentReconciliationRetryUpdate(item, result, PaymentReconciliationRetryPolicy.Next(item.Candidate, result, item.RetriesDone + 1, clock.GetUtcNow())));
+            var update = new PaymentReconciliationRetryUpdate(item, result, PaymentReconciliationRetryPolicy.Next(item.Candidate, result, item.RetriesDone + 1, clock.GetUtcNow()));
+
+            // An answer that comes back whole after the hard deadline (a lookup that did not answer its token, a scope that took long to leave, a timer that has not reported yet) is no result of this phase: the item keeps its due time and
+            // counter, so it is not taken for the end of its retries. Read after the update was worked out, so the budget includes handling the result. The parent's SOFT budget does not come in here: it only keeps a new item from starting.
+            if (budget.IsCancellationRequested || clock.GetElapsedTime(begun) >= hard)
+            {
+                return Stopped(hardIsParents);
+            }
+
+            updates.Add(update);
         }
 
         return new PaymentReconciliationRetryPhaseResult(due.Count > batch.Count ? PaymentReconciliationRetryPhaseEnd.CapReached : PaymentReconciliationRetryPhaseEnd.Completed, updates);

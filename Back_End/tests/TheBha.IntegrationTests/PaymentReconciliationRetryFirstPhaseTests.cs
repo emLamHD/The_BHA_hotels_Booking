@@ -36,6 +36,39 @@ public sealed partial class PaymentReconciliationPageRunnerTests
     private static PaymentReconciliationRetryItem ItemOf(PaymentAttemptView attempt, PaymentAttemptStatus status, TimeSpan dueFromNow) =>
         RetryItem(new PaymentReconciliationCandidate(attempt.AttemptId, attempt.Provider, attempt.ProviderReference, status, attempt.ExpiresAtUtc), Unavailable, dueFromNow);
 
+    /// <summary>A manual clock whose timers never fire: a budget can then be told only by reading the monotonic clock, as when the timer has not yet reported.</summary>
+    private sealed class SilentClock : TimeProvider
+    {
+        private long _ticks;
+
+        public DateTimeOffset Wall { get; set; }
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => _ticks;
+
+        public override DateTimeOffset GetUtcNow() => Wall;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) => new Never();
+
+        public void Advance(TimeSpan by)
+        {
+            _ticks += by.Ticks;
+            Wall += by;
+        }
+
+        private sealed class Never : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+
+            public void Dispose()
+            {
+            }
+
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+
     private sealed class RetryRig(Scopes scopes, FakeReferenceLookupGateway gateway, ManualClock clock, IReadOnlyList<PaymentReconciliationCandidate> candidates, SpyReader spy) : IDisposable
     {
         public Scopes Scopes { get; } = scopes;
@@ -64,7 +97,7 @@ public sealed partial class PaymentReconciliationPageRunnerTests
     }
 
     private static Task<PaymentReconciliationRetryPhaseResult> RunPhase(
-        Scopes scopes, ManualClock clock, IReadOnlyCollection<PaymentReconciliationRetryItem> items, TimeSpan? soft = null, TimeSpan? hard = null, CancellationToken cancellationToken = default) =>
+        Scopes scopes, TimeProvider clock, IReadOnlyCollection<PaymentReconciliationRetryItem> items, TimeSpan? soft = null, TimeSpan? hard = null, CancellationToken cancellationToken = default) =>
         new PaymentReconciliationRetryFirstPhase(scopes.Provider.GetRequiredService<IServiceScopeFactory>(), clock).RunAsync(items, soft ?? TimeSpan.FromSeconds(120), hard ?? TimeSpan.FromSeconds(180), cancellationToken);
 
     /// <summary>What the caller does with the result: each finished item is replaced by its next one or dropped; every other item stays exactly as it was.</summary>
@@ -239,23 +272,25 @@ public sealed partial class PaymentReconciliationPageRunnerTests
     // ---------- A2: the budgets, a manual monotonic clock and barriers ----------
 
     [Theory]
-    [InlineData(23_999, 2)]
-    [InlineData(24_000, 1)]
-    public async Task The_phase_starts_a_new_item_until_the_instant_its_own_twenty_four_seconds_are_used_and_not_after(int firstItemMilliseconds, int updates)
+    [InlineData(23_999, 1, 2)]
+    [InlineData(24_000, 0, 1)]
+    public async Task A_new_item_starts_until_the_instant_the_phases_own_twenty_four_seconds_are_used_and_an_answer_that_is_whole_only_then_is_not_accepted(int firstItemMilliseconds, int updates, int started)
     {
         using var rig = Rig(3);
         rig.Scopes.WhileReleasing = number =>
         {
-            rig.Clock.Advance(TimeSpan.FromMilliseconds(number == 1 ? firstItemMilliseconds : 1)); // the item took this long, its answer is whole
+            rig.Clock.Advance(TimeSpan.FromMilliseconds(number == 1 ? firstItemMilliseconds : 1)); // the item took this long, its scope is released after that
             return Task.CompletedTask;
         };
+        var items = rig.DueItems;
 
-        var result = await RunPhase(rig.Scopes, rig.Clock, rig.DueItems);
+        var result = await RunPhase(rig.Scopes, rig.Clock, items);
 
         Assert.Equal(PaymentReconciliationRetryPhaseEnd.PhaseBudgetUsed, result.End);
-        Assert.Equal(updates, result.Updates.Count); // what finished keeps its answer
-        Assert.Equal(updates, rig.Gateway.Calls.Length); // and no item was started after the budget
-        Assert.Equal(updates, rig.Scopes.Contexts.Count);
+        Assert.Equal(updates, result.Updates.Count); // 23.999 s: the first answer counts, the second item started but its answer is whole at 24 s: not accepted. 24 s: not even the first
+        Assert.Equal(started, rig.Gateway.Calls.Length); // and no item was started at or after the budget
+        Assert.Equal(started, rig.Scopes.Contexts.Count);
+        Assert.Equal(items.Skip(updates), Apply(items, result).TakeLast(items.Count - updates)); // the ones not accepted are as they were: same candidate, due time and counter
         Assert.Null(result.Failure);
     }
 
@@ -274,6 +309,109 @@ public sealed partial class PaymentReconciliationPageRunnerTests
         Assert.Equal(PaymentReconciliationRetryPhaseEnd.ParentBudgetUsed, result.End);
         Assert.Single(result.Updates);
         Assert.Single(rig.Gateway.Calls);
+    }
+
+    [Fact]
+    public async Task A_lookup_that_answers_after_the_parents_soft_budget_but_before_the_hard_one_is_accepted_and_no_new_item_is_started()
+    {
+        using var rig = Rig(3);
+        rig.Gateway.BeforeAnswer = (reference, _) =>
+        {
+            if (reference == "ref_1")
+            {
+                rig.Clock.Advance(TimeSpan.FromSeconds(10)); // the soft budget of the parent is used while the second lookup runs; the hard one (24 s) is far
+            }
+
+            return Task.CompletedTask;
+        };
+
+        var result = await RunPhase(rig.Scopes, rig.Clock, rig.DueItems, soft: TimeSpan.FromSeconds(10));
+
+        Assert.Equal(PaymentReconciliationRetryPhaseEnd.ParentBudgetUsed, result.End);
+        Assert.Equal(rig.Candidates.Take(2), result.Updates.Select(update => update.Item.Candidate)); // the item that was running is accepted
+        Assert.Equal(["ref_0", "ref_1"], rig.Gateway.Calls); // the third one is not started
+        Assert.Equal(["made:1", "released:1", "made:2", "released:2"], rig.Scopes.Events);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_lookup_that_returns_whole_at_the_hard_deadline_is_not_accepted_even_when_it_would_exhaust_the_item_whether_or_not_the_timer_has_reported(bool timerReports)
+    {
+        using var rig = Rig(3);
+        Answer(rig.Gateway, reference => reference == "ref_1" ? new PaymentGatewayUnavailableException() : null); // the second item answers "unavailable": a retryable outcome
+        var (manual, silent) = (new ManualClock { Wall = At }, new SilentClock { Wall = At });
+        TimeProvider clock = timerReports ? manual : silent;
+        rig.Scopes.WhileReleasing = number =>
+        {
+            if (number == 2) // the lookup has its answer and the money path is done; the 24 s are used while its scope is released
+            {
+                if (timerReports)
+                {
+                    manual.Advance(PaymentReconciliationRetryFirstPhase.PhaseDeadline);
+                }
+                else
+                {
+                    silent.Advance(PaymentReconciliationRetryFirstPhase.PhaseDeadline);
+                }
+            }
+
+            return Task.CompletedTask;
+        };
+        var items = rig.DueItems.Select((item, i) => i == 1 ? item with { RetriesDone = 2 } : item).ToList(); // the second item has used two of its three retries: this answer would exhaust it
+
+        var result = await RunPhase(rig.Scopes, clock, items);
+
+        Assert.Equal(PaymentReconciliationRetryPhaseEnd.PhaseBudgetUsed, result.End);
+        Assert.Equal(items[0].AttemptId, Assert.Single(result.Updates).Item.AttemptId); // the earlier update is returned
+        Assert.DoesNotContain(result.Updates, update => update.Exhausted); // and the late one was not taken for the end of the retries
+        Assert.Equal(items.Skip(1), Apply(items, result).TakeLast(2)); // the item that finished late and the one not started: same candidate, due time and counter (2 and 0)
+        Assert.Equal([2, 0], Apply(items, result).TakeLast(2).Select(item => item.RetriesDone));
+        Assert.Equal(["ref_0", "ref_1"], rig.Gateway.Calls);
+        Assert.Equal(["made:1", "released:1", "made:2", "released:2"], rig.Scopes.Events);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_scope_held_in_its_release_until_the_parents_hard_deadline_is_waited_for_its_item_is_not_accepted_and_a_cancellation_of_the_caller_wins(bool callerCancels)
+    {
+        using var rig = Rig(3);
+        var (releasing, proceed) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        rig.Scopes.WhileReleasing = async number =>
+        {
+            if (number == 2)
+            {
+                releasing.TrySetResult();
+                await proceed.Task; // the second lookup answered whole before its time; its scope leaves only when the test lets it
+            }
+        };
+        using var caller = new CancellationTokenSource();
+        var items = rig.DueItems;
+
+        var running = RunPhase(rig.Scopes, rig.Clock, items, hard: TimeSpan.FromSeconds(5), cancellationToken: caller.Token);
+        await releasing.Task.WaitAsync(FailSafe);
+        rig.Clock.Advance(TimeSpan.FromSeconds(5)); // the parent's hard deadline (shorter than 24 s) passes while the scope is held
+        if (callerCancels)
+        {
+            await caller.CancelAsync();
+        }
+
+        Assert.False(running.IsCompleted); // the phase waits for the scope
+        proceed.SetResult();
+
+        Assert.Equal(["ref_0", "ref_1"], rig.Gateway.Calls);
+        if (callerCancels)
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(FailSafe)); // the caller's cancellation wins over the budget
+            return;
+        }
+
+        var result = await running.WaitAsync(FailSafe);
+        Assert.Equal(PaymentReconciliationRetryPhaseEnd.ParentBudgetUsed, result.End);
+        Assert.Equal(items[0].AttemptId, Assert.Single(result.Updates).Item.AttemptId);
+        Assert.Equal(items.Skip(1), Apply(items, result).TakeLast(2)); // the item whose scope was held and the unrun one are as they were
+        Assert.Equal(["made:1", "released:1", "made:2", "released:2"], rig.Scopes.Events);
     }
 
     [Theory]
@@ -493,9 +631,14 @@ public sealed partial class PaymentReconciliationPageRunnerTests
         Assert.Equal(new PaymentReconciliationScanContinuation(At, cursor), first.Continuation);
 
         var clock = new ManualClock { Wall = At };
+        var released = 0;
         scopes.WhileReleasing = _ =>
         {
-            clock.Advance(PaymentReconciliationRetryFirstPhase.PhaseDeadline); // the first retried item used the whole budget of the phase
+            if (++released == 2)
+            {
+                clock.Advance(PaymentReconciliationRetryFirstPhase.PhaseDeadline); // the second retried item uses the whole budget of the phase: its answer is not accepted
+            }
+
             return Task.CompletedTask;
         };
         var phase = await RunPhase(scopes, clock, [ItemOf(attempts[0], PaymentAttemptStatus.Cancelled, TimeSpan.FromSeconds(-2)), ItemOf(attempts[1], PaymentAttemptStatus.Cancelled, TimeSpan.FromSeconds(-1))]);
@@ -509,6 +652,6 @@ public sealed partial class PaymentReconciliationPageRunnerTests
         Assert.Equal([attempts[2].AttemptId, attempts[3].AttemptId], Seen([second]));
         Assert.Equal(new PaymentReconciliationScanContinuation(At, new PaymentReconciliationCandidateKey(attempts[3].ExpiresAtUtc, attempts[3].AttemptId)), second.Continuation);
         Assert.Equal(2, spy.Reads.Count);
-        Assert.Equal(attempts.Select(attempt => attempt.ProviderReference).Concat([attempts[0].ProviderReference]).Order(), gateway.Calls.Order()); // the scan asked each once, the retried item once more
+        Assert.Equal(attempts.Select(attempt => attempt.ProviderReference).Concat([attempts[0].ProviderReference, attempts[1].ProviderReference]).Order(), gateway.Calls.Order()); // the scan asked each once, the two retried items once more
     }
 }
