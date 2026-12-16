@@ -15,10 +15,10 @@ public sealed record PaymentReconciliationScanCycleOptions
 
     public int MaxCandidates { get; init; } = 100;
 
-    /// <summary>Checked at the boundary between two pages only: once this much monotonic time has passed, no further page is started.</summary>
+    /// <summary>Checked before every page, the first included: once this much monotonic time has passed (or the soft budget a caller passes to <c>RunAsync</c>, when that is shorter), no further page is started. A page that is running is not stopped by it.</summary>
     public TimeSpan SoftBudget { get; init; } = TimeSpan.FromSeconds(120);
 
-    /// <summary>Counted from the start of the cycle: the page running then is asked to stop (cooperatively) through its token.</summary>
+    /// <summary>Counted from the start of the cycle (or the hard budget a caller passes to <c>RunAsync</c>, when that is shorter): the page running then is asked to stop (cooperatively) through its token, and no page is started at or after it.</summary>
     public TimeSpan Deadline { get; init; } = TimeSpan.FromSeconds(180);
 
     public PaymentReconciliationScanCycleOptions Validate()
@@ -46,10 +46,13 @@ public enum PaymentReconciliationScanCycleEnd
     /// <summary>The last page was full and the page reads or the candidates of the cycle are used up. The pass goes on from the continuation.</summary>
     CountBudgetUsed,
 
-    /// <summary>The soft time budget had passed at a page boundary. The pass goes on from the continuation.</summary>
+    /// <summary>The soft time budget had passed before a page was started (the first page included). The pass goes on from the continuation.</summary>
     SoftBudgetPassed,
 
-    /// <summary>The deadline stopped the page that was running (its candidates committed earlier stay). The pass goes on from the continuation.</summary>
+    /// <summary>
+    /// The deadline had passed: it stopped the page that was running (its candidates committed earlier stay; <see cref="PaymentReconciliationScanCycleResult.Failure"/> is the exception that page ended with), or it had passed before a page was started, or at the moment a full
+    /// page came back whole (the page is taken and the next one is not started); <see cref="PaymentReconciliationScanCycleResult.Failure"/> is then null. The pass goes on from the continuation.
+    /// </summary>
     DeadlineReached,
 
     /// <summary>The page failed with something that is neither a cancellation of the caller nor the deadline. <see cref="PaymentReconciliationScanCycleResult.Failure"/> is that exception.</summary>
@@ -71,8 +74,11 @@ public sealed record PaymentReconciliationScanCycleResult(
 /// (never one that failed, never one of an earlier page or cycle), and stops at the first of: a short or empty page (the pass is over), the page reads or the candidates of the cycle used up, the soft time budget passed at a page boundary, the deadline, a failure.
 /// It starts no second pass, reads no clock for the pass (the caller's <see cref="PaymentReconciliationScanContinuation.AsOfUtc"/> is used for every page, across cycles too), keeps no cursor and does not age one out: the caller holds the continuation.
 /// <para>
-/// Time is measured on the monotonic <see cref="TimeProvider.GetTimestamp"/>. The deadline is a cooperative cancellation of the running page through a token linked to the caller's: the cycle waits for the page to leave before it releases the scope and answers,
-/// so a page that ignores its token is waited for. A cancellation of the CALLER is raised (and wins when both happen, and when it is reported only while the scope of a finished page is released: no result, no continuation, no next page); nothing else is thrown for a page. A page that failed or was stopped contributes no cursor, no retry and no skipped candidate:
+/// Time is measured on the monotonic <see cref="TimeProvider.GetTimestamp"/> from the moment the cycle is entered. The budgets are the options' (soft 120 s, deadline 180 s) or, when a caller that spent some time already passes what it has LEFT, the shorter of the two; a value of zero or less
+/// is a budget already used. Before every page, the first included, the cycle checks the caller's cancellation (raised), then the deadline, then the soft budget; when it stops before the first page it answers with the input continuation, no page, no failure and no scope.
+/// The deadline is a cooperative cancellation of the running page through a token linked to the caller's: the cycle waits for the page to leave before it releases the scope and answers,
+/// so a page that ignores its token is waited for. A page that comes back whole and whose scope is released normally is taken whatever the clock says (nothing is lost or asked again): when it ends the pass the answer is <c>PassFinished</c>, when it is full and the deadline has passed
+/// (read on the monotonic clock, so a timer that has not reported changes nothing) the answer is <c>DeadlineReached</c> with the cursor just taken and no failure, and otherwise the order is the count limits, then the soft budget. A cancellation of the CALLER is raised (and wins when both happen, and when it is reported only while the scope of a finished page is released: no result, no continuation, no next page); nothing else is thrown for a page. A page that failed or was stopped contributes no cursor, no retry and no skipped candidate:
 /// what its earlier candidates committed stays, and the caller resumes at the input cursor of that page with the same <c>AsOfUtc</c>, which the idempotent money path makes safe. Nothing here is a host, a timer, a stored cursor or a retry phase, and nothing calls it but tests.
 /// </para>
 /// </summary>
@@ -80,13 +86,21 @@ public sealed class PaymentReconciliationScanCycle(IServiceScopeFactory scopes, 
 {
     private readonly PaymentReconciliationScanCycleOptions _options = (options ?? new PaymentReconciliationScanCycleOptions()).Validate();
 
-    public async Task<PaymentReconciliationScanCycleResult> RunAsync(PaymentReconciliationScanContinuation start, CancellationToken cancellationToken)
+    public Task<PaymentReconciliationScanCycleResult> RunAsync(PaymentReconciliationScanContinuation start, CancellationToken cancellationToken) =>
+        RunAsync(start, _options.SoftBudget, _options.Deadline, cancellationToken);
+
+    /// <summary>The same cycle with what a caller has LEFT of its own budget: the effective soft budget and deadline are the shorter of these and the options'. Zero or less is a budget used already.</summary>
+    public async Task<PaymentReconciliationScanCycleResult> RunAsync(
+        PaymentReconciliationScanContinuation start, TimeSpan softRemaining, TimeSpan hardRemaining, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(start);
         cancellationToken.ThrowIfCancellationRequested();
         var begun = clock.GetTimestamp();
-        using var deadline = new CancellationTokenSource(_options.Deadline, clock);
+        var soft = softRemaining < _options.SoftBudget ? softRemaining : _options.SoftBudget;
+        var hard = hardRemaining < _options.Deadline ? hardRemaining : _options.Deadline;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromTicks(Math.Max(hard.Ticks, 0)), clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+        bool HardPassed() => deadline.IsCancellationRequested || clock.GetElapsedTime(begun) >= hard; // the clock too: a timer may not have reported yet
 
         var pages = new List<PaymentReconciliationPage>();
         var after = start.After;
@@ -94,6 +108,16 @@ public sealed class PaymentReconciliationScanCycle(IServiceScopeFactory scopes, 
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (HardPassed())
+            {
+                return new PaymentReconciliationScanCycleResult(PaymentReconciliationScanCycleEnd.DeadlineReached, pages, start with { After = after });
+            }
+
+            if (clock.GetElapsedTime(begun) >= soft)
+            {
+                return new PaymentReconciliationScanCycleResult(PaymentReconciliationScanCycleEnd.SoftBudgetPassed, pages, start with { After = after });
+            }
+
             PaymentReconciliationPage page;
             try
             {
@@ -127,15 +151,17 @@ public sealed class PaymentReconciliationScanCycle(IServiceScopeFactory scopes, 
             }
 
             after = next;
+            if (HardPassed())
+            {
+                return new PaymentReconciliationScanCycleResult(PaymentReconciliationScanCycleEnd.DeadlineReached, pages, start with { After = after }); // the page is whole and taken; no next one
+            }
+
             if (pages.Count >= _options.MaxPageReads || candidates >= _options.MaxCandidates)
             {
                 return new PaymentReconciliationScanCycleResult(PaymentReconciliationScanCycleEnd.CountBudgetUsed, pages, start with { After = after });
             }
 
-            if (clock.GetElapsedTime(begun) >= _options.SoftBudget)
-            {
-                return new PaymentReconciliationScanCycleResult(PaymentReconciliationScanCycleEnd.SoftBudgetPassed, pages, start with { After = after });
-            }
+            // the soft budget is read at the top of the loop, before the next page
         }
     }
 }

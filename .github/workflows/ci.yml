@@ -91,7 +91,7 @@ jobs:
       ConnectionStrings__TheBhaDatabase: Host=localhost;Port=5432;Database=thebha_ci;Username=thebha_ci;Password=ci-only-password
     services:
       postgres:
-        image: postgres:18.3
+        image: public.ecr.aws/docker/library/postgres:18.3@sha256:a145910d7079e9fbf73e6df19d5fcca0ce59d747cf7d97ac772bff28c3759c32
         env:
           POSTGRES_DB: thebha_ci
           POSTGRES_USER: thebha_ci
