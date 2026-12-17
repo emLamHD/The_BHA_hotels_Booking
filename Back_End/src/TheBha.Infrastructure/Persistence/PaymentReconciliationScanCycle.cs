@@ -56,7 +56,13 @@ public enum PaymentReconciliationScanCycleEnd
     DeadlineReached,
 
     /// <summary>The page failed with something that is neither a cancellation of the caller nor the deadline. <see cref="PaymentReconciliationScanCycleResult.Failure"/> is that exception.</summary>
-    PageFaulted
+    PageFaulted,
+
+    /// <summary>
+    /// The outage breaker of the cycle opened (or was open when the scan was entered): no further page is started and the pass is NOT over. The last page is the PREFIX the breaker cut (its last entry is the answer that opened it), kept with the pages before it;
+    /// the continuation is the key of the last candidate handled, with the same <c>AsOfUtc</c>, so the next call reads the candidates that were read and not asked. No failure.
+    /// </summary>
+    OutageBreakerOpened
 }
 
 /// <summary>
@@ -89,9 +95,13 @@ public sealed class PaymentReconciliationScanCycle(IServiceScopeFactory scopes, 
     public Task<PaymentReconciliationScanCycleResult> RunAsync(PaymentReconciliationScanContinuation start, CancellationToken cancellationToken) =>
         RunAsync(start, _options.SoftBudget, _options.Deadline, cancellationToken);
 
-    /// <summary>The same cycle with what a caller has LEFT of its own budget: the effective soft budget and deadline are the shorter of these and the options'. Zero or less is a budget used already.</summary>
+    /// <summary>
+    /// The same cycle with what a caller has LEFT of its own budget: the effective soft budget and deadline are the shorter of these and the options'. Zero or less is a budget used already. <paramref name="breaker"/> is the outage breaker of the caller's cycle (null: none, as before):
+    /// the runner of every page takes it, and the page that opens it is kept as a prefix and ends the scan with <see cref="PaymentReconciliationScanCycleEnd.OutageBreakerOpened"/>, unless the hard deadline has passed when that page is taken (then the prefix and its cursor are kept
+    /// all the same and the answer is <see cref="PaymentReconciliationScanCycleEnd.DeadlineReached"/>; the breaker is still open for the caller). A breaker that is open on entry starts no page.
+    /// </summary>
     public async Task<PaymentReconciliationScanCycleResult> RunAsync(
-        PaymentReconciliationScanContinuation start, TimeSpan softRemaining, TimeSpan hardRemaining, CancellationToken cancellationToken)
+        PaymentReconciliationScanContinuation start, TimeSpan softRemaining, TimeSpan hardRemaining, CancellationToken cancellationToken, PaymentReconciliationOutageBreaker? breaker = null)
     {
         ArgumentNullException.ThrowIfNull(start);
         cancellationToken.ThrowIfCancellationRequested();
@@ -108,6 +118,11 @@ public sealed class PaymentReconciliationScanCycle(IServiceScopeFactory scopes, 
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (breaker is { IsOpen: true })
+            {
+                return new PaymentReconciliationScanCycleResult(PaymentReconciliationScanCycleEnd.OutageBreakerOpened, pages, start with { After = after });
+            }
+
             if (HardPassed())
             {
                 return new PaymentReconciliationScanCycleResult(PaymentReconciliationScanCycleEnd.DeadlineReached, pages, start with { After = after });
@@ -123,7 +138,7 @@ public sealed class PaymentReconciliationScanCycle(IServiceScopeFactory scopes, 
             {
                 await using var scope = scopes.CreateAsyncScope();
                 page = await scope.ServiceProvider.GetRequiredService<PaymentReconciliationPageRunner>()
-                    .RunAsync(start.AsOfUtc, after, Math.Min(_options.PageSize, _options.MaxCandidates - candidates), linked.Token);
+                    .RunAsync(start.AsOfUtc, after, Math.Min(_options.PageSize, _options.MaxCandidates - candidates), linked.Token, breaker);
             }
             catch (Exception) when (cancellationToken.IsCancellationRequested)
             {
@@ -145,6 +160,13 @@ public sealed class PaymentReconciliationScanCycle(IServiceScopeFactory scopes, 
             cancellationToken.ThrowIfCancellationRequested();
             pages.Add(page);
             candidates += page.Entries.Count;
+            if (page.StoppedByOutage)
+            {
+                // A prefix: the pass is not over, whatever the length of the page was; the cursor is the last candidate handled. The hard deadline, when it has passed, is the answer, and the breaker stays open for the caller.
+                after = page.Next;
+                return new PaymentReconciliationScanCycleResult(HardPassed() ? PaymentReconciliationScanCycleEnd.DeadlineReached : PaymentReconciliationScanCycleEnd.OutageBreakerOpened, pages, start with { After = after });
+            }
+
             if (page.Next is not { } next)
             {
                 return new PaymentReconciliationScanCycleResult(PaymentReconciliationScanCycleEnd.PassFinished, pages, null);

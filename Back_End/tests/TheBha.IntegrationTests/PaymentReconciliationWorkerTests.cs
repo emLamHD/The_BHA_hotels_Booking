@@ -350,6 +350,61 @@ public sealed class PaymentReconciliationWorkerTests
         Assert.Equal("60,60,300,60", waits); // four, five, five and then an answer
     }
 
+    // ---------- the outage breaker of the cycle ----------
+
+    /// <summary>A scan the outage breaker stopped: the prefix is not what the worker looks at, the continuation it answers with and the breaker's flag are.</summary>
+    private static PaymentReconciliationCycleResult OutageScan(PaymentReconciliationScanContinuation position) =>
+        Result(StateAt(position), new(PaymentReconciliationScanCycleEnd.OutageBreakerOpened, [], position)) with { OutageOpened = true };
+
+    [Fact]
+    public async Task A_cycle_that_reports_its_breaker_open_makes_the_next_wait_five_minutes_whatever_answers_it_returned_and_never_adds_it_to_a_fault_wait()
+    {
+        var fault = Is(ScanFault(Pos(1)));
+        var rig = Script(Is(Quiet() with { OutageOpened = true }), Is(Quiet()), fault, fault, Is(ScanFault(Pos(1)) with { OutageOpened = true }));
+
+        var waits = await rig.RunAsync(5);
+
+        Assert.Equal("60,300,60,60,60,300", waits); // the flag alone is enough; the third fault at one position and the breaker in the same cycle: five minutes, not ten
+    }
+
+    [Fact]
+    public async Task A_scan_the_breaker_stopped_before_the_cursor_left_the_position_of_the_chain_is_no_recovery_and_one_that_moved_it_clears_the_chain()
+    {
+        var fault = Is(ScanFault(Pos(1)));
+        var kept = Script(fault, fault, Is(OutageScan(Pos(1))), fault);
+        var cleared = Script(fault, fault, Is(OutageScan(Pos(5))), Is(ScanFault(Pos(5))));
+
+        Assert.Equal("60,60,60,300,300", await kept.RunAsync(4)); // 1, 2, the outage at the same position keeps the count, then the third
+        Assert.Equal("60,60,60,300,60", await cleared.RunAsync(4)); // the prefix moved the cursor: the old position is behind it and the new one starts at 1
+    }
+
+    [Fact]
+    public async Task A_scan_skipped_because_of_the_outage_keeps_the_chain_and_waits_five_minutes()
+    {
+        var fault = Is(ScanFault(Pos(1)));
+        var skipped = Is(Result(StateAt(Pos(1))) with { ScanSkipped = PaymentReconciliationCycleScanSkip.OutageBreakerOpen, OutageOpened = true });
+        var rig = Script(fault, fault, skipped, fault);
+
+        var waits = await rig.RunAsync(4);
+
+        Assert.Equal("60,60,60,300,300", waits);
+    }
+
+    [Fact]
+    public async Task A_cycle_stopped_by_the_breaker_is_logged_as_a_warning_with_counts_and_the_reason_and_no_provider_candidate_or_cursor()
+    {
+        var rig = Script(Is(Asked("", "aU aU aU aU aU") with { OutageOpened = true }));
+
+        await rig.RunAsync(1);
+
+        var warning = Assert.Single(rig.Log.Entries, entry => entry.Level == LogLevel.Warning);
+        Assert.Contains("5 unavailable, breaker open True", warning.Message, StringComparison.Ordinal);
+        Assert.Contains("next wait 300 s (gateway)", warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("provider-", warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("ref_", warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("0000", warning.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task A_failure_of_the_retry_phase_is_logged_and_not_counted_and_the_state_it_leaves_is_applied()
     {
@@ -372,7 +427,7 @@ public sealed class PaymentReconciliationWorkerTests
     [InlineData("aU aU aU", "aU aU", 300)] // the retry phase and the scan make one run
     [InlineData("aU aU", "aU aU", 60)]
     [InlineData("aU aU aU", "aP aU aU", 60)] // an answer clears it
-    [InlineData("", "aU aU aU aU aU aP", 60)] // five, then an answer at the end of the cycle: the last run is what counts
+    [InlineData("", "aU aU aU aU aU aP", 300)] // five open the breaker for good: a later answer would not close it (a real cycle asks nobody after the fifth)
     [InlineData("", "aU aU aU aU aP aU", 60)]
     [InlineData("", "aU aU aU aF aU aU", 300)] // Failed neither counts nor clears
     [InlineData("", "aU aU aU aN aW aU aU", 300)] // what asked nobody is no answer
