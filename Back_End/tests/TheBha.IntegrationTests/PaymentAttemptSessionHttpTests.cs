@@ -1,5 +1,4 @@
 using System.Data.Common;
-using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
@@ -817,114 +816,75 @@ public sealed partial class PaymentAttemptHttpTests
         }
     }
 
+    private sealed class SyntheticServerFailure(string message) : Exception(message);
+
+    private sealed class SyntheticControlFailure(string message) : Exception(message);
+
     /// <summary>
-    /// Diagnostics for the concurrent create test only: keeps, per logged exception, its trace/request id, the type chain, the SQLSTATE when a database exception is in it and a few frame names, so a failing run says which request met which exception.
-    /// It keeps no message, SQL, parameter, header, cookie, key or token, and it pairs an exception to a response only by the trace id the response itself carries.
+    /// Validates the collector itself, not a historical failure: a valid request makes the fake gateway throw a synthetic exception, the host's own error handler turns it into the 500 and logs it, and the collector's summary is read
+    /// for the response's trace id. A second valid request of the same attempt fails with another exception type, so a summary that mixed the two requests' logs would show it.
     /// </summary>
-    private sealed class ServerFailureCollector : ILoggerProvider, ISupportExternalScope
+    [Fact]
+    public async Task The_failure_collector_ties_each_synthetic_server_exception_to_the_500_it_made_and_keeps_every_marker_out_of_its_summary()
     {
-        private const int MaxEvents = 8;
-        private const int MaxFrames = 6;
-        private readonly System.Collections.Concurrent.ConcurrentQueue<Failure> _failures = new();
-        private IExternalScopeProvider _scopes = new LoggerExternalScopeProvider();
+        await SeedAsync();
+        var failures = new ServerFailureCollector();
+        var logs = new CapturingLoggerProvider(); // an independent witness that the marker really reached the host's logs
+        using var hosted = PayHostWith(more: builder => builder.ConfigureLogging(logging => logging.AddProvider(failures).AddProvider(logs)));
+        using var client = hosted.Host.CreateClient();
+        var markerA = "MARKER-" + Guid.NewGuid().ToString("N");
+        var markerB = "MARKER-" + Guid.NewGuid().ToString("N");
+        Exception next = new SyntheticServerFailure(markerA);
+        hosted.Fake.BeforeCreate = _ => throw next;
+        var token = NewToken();
+        var key = NewKey();
 
-        private sealed record Failure(string TraceId, string RequestId, string Category, string Types, string SqlState, string Frames);
+        var first = await PostJsonAsync(client, key, token);
+        next = new SyntheticControlFailure(markerB);
+        var second = await PostJsonAsync(client, key, token); // a replay of the same attempt: Tx B asks the gateway again, under a request and a trace of its own
 
-        public ILogger CreateLogger(string categoryName) => new Capture(this, categoryName);
+        Assert.Equal([HttpStatusCode.InternalServerError, HttpStatusCode.InternalServerError], [first.Response.StatusCode, second.Response.StatusCode]);
+        Assert.True(first.Json.TryGetProperty("traceId", out var traceElementA), "The first 500 body carries no traceId.");
+        Assert.True(second.Json.TryGetProperty("traceId", out var traceElementB), "The second 500 body carries no traceId.");
+        var traceA = traceElementA.GetString()!;
+        var traceB = traceElementB.GetString()!;
+        Assert.NotEqual(traceA, traceB);
+        var logged = string.Join('\n', logs.Messages);
+        Assert.Contains(markerA, logged);
+        Assert.Contains(markerB, logged);
+        Assert.DoesNotContain("MARKER-", first.Json.GetRawText() + second.Json.GetRawText());
+        var typeA = typeof(SyntheticServerFailure).FullName!;
+        var typeB = typeof(SyntheticControlFailure).FullName!;
+        var reference = await AttemptAsync("ProviderReference");
 
-        public void SetScopeProvider(IExternalScopeProvider scopeProvider) => _scopes = scopeProvider;
+        var both = failures.Summarize([(first.Response.StatusCode, first.Json), (second.Response.StatusCode, second.Json)]).Split(Environment.NewLine);
+        var (header, one, two, rest) = (both[0], both[1..3], both[3..5], both[5..]);
+        Assert.StartsWith("Server-side diagnostics", header);
+        Assert.Equal(("response #1:", "exception:"), (one[0][..12], one[1].TrimStart()[..10]));
+        Assert.Contains("status=500", one[0]);
+        Assert.Contains($"traceId={traceA}", one[0]);
+        Assert.Contains("pairedExceptions=1", one[0]);
+        Assert.Contains(typeA, one[1]);
+        Assert.DoesNotContain(typeB, one[0] + one[1]);
+        Assert.Contains($"traceId={traceB}", two[0]);
+        Assert.Contains("pairedExceptions=1", two[0]);
+        Assert.Contains(typeB, two[1]);
+        Assert.DoesNotContain(typeA, two[0] + two[1]);
+        Assert.Equal(["exceptions logged by the host that no response could be paired with: 0"], rest);
 
-        public void Dispose()
+        // Asked about the first response only, the second request's exception must stay out of the first response's lines and appear only as an unpaired one.
+        var alone = failures.Summarize([(first.Response.StatusCode, first.Json)]).Split(Environment.NewLine);
+        Assert.Contains(typeA, alone[2]);
+        Assert.DoesNotContain(typeB, string.Join('\n', alone[..3]));
+        Assert.Equal("exceptions logged by the host that no response could be paired with: 1", alone[3]);
+        Assert.Contains(typeB, alone[4]);
+        Assert.Equal(5, alone.Length);
+
+        foreach (var summary in new[] { string.Join('\n', both), string.Join('\n', alone) })
         {
-        }
-
-        public string Summarize(IEnumerable<(HttpStatusCode Status, JsonElement Json)> responses)
-        {
-            var seen = _failures.ToArray();
-            var paired = new HashSet<Failure>();
-            var lines = new List<string> { "Server-side diagnostics (filtered; exceptions are paired to a response only by the trace id that response carries):" };
-            var number = 0;
-            foreach (var (status, json) in responses)
+            foreach (var forbidden in new[] { markerA, markerB, "MARKER-", key, token, reference, ContactEmail, "Guest Name", "+84 123 4567", Factory.ConnectionString, "Password", "Username", "Host=", "INSERT", "SELECT", "UPDATE" })
             {
-                number++;
-                var traceId = json.ValueKind == JsonValueKind.Object && json.TryGetProperty("traceId", out var trace) && trace.ValueKind == JsonValueKind.String ? Clean(trace.GetString(), 80) : "";
-                var code = json.ValueKind == JsonValueKind.Object && json.TryGetProperty("code", out var problem) && problem.ValueKind == JsonValueKind.String ? Clean(problem.GetString(), 64) : "";
-                var matches = traceId.Length == 0 ? [] : seen.Where(f => (f.TraceId.Length > 0 && traceId.Contains(f.TraceId, StringComparison.Ordinal)) || (f.RequestId.Length > 0 && traceId == f.RequestId)).ToArray();
-                lines.Add($"response #{number}: status={(int)status} problemCode={(code.Length == 0 ? "none" : code)} traceId={(traceId.Length == 0 ? "none" : traceId)} pairedExceptions={matches.Length}");
-                foreach (var match in matches)
-                {
-                    paired.Add(match);
-                    lines.Add(Describe(match));
-                }
-            }
-
-            var rest = seen.Where(f => !paired.Contains(f)).ToArray();
-            lines.Add(seen.Length == 0
-                ? "no exception was logged by the host (nothing to pair)"
-                : $"exceptions logged by the host that no response could be paired with: {rest.Length}");
-            lines.AddRange(rest.Take(MaxEvents).Select(Describe));
-            return string.Join(Environment.NewLine, lines);
-        }
-
-        private static string Describe(Failure f) => $"  exception: types={f.Types} sqlState={(f.SqlState.Length == 0 ? "none" : f.SqlState)} category={f.Category} frames={f.Frames}";
-
-        private static string Clean(string? value, int max) => value is null ? "" : new string(value.Where(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' or ':').Take(max).ToArray());
-
-        private void Add(string category, Exception exception)
-        {
-            if (_failures.Count >= 64)
-            {
-                return;
-            }
-
-            string traceId = "", requestId = "";
-            _scopes.ForEachScope(
-                (scope, _) =>
-                {
-                    if (scope is IEnumerable<KeyValuePair<string, object?>> pairs)
-                    {
-                        foreach (var (key, value) in pairs)
-                        {
-                            if (key == "TraceId")
-                            {
-                                traceId = Clean(value?.ToString(), 40);
-                            }
-                            else if (key == "RequestId")
-                            {
-                                requestId = Clean(value?.ToString(), 80);
-                            }
-                        }
-                    }
-                },
-                0);
-
-            var chain = new List<Exception>();
-            for (var next = exception; next is not null && chain.Count < 5; next = next.InnerException)
-            {
-                chain.Add(next);
-            }
-
-            var sqlState = Clean(chain.OfType<DbException>().Select(db => db.SqlState).FirstOrDefault(state => !string.IsNullOrEmpty(state)), 5);
-            var frames = new StackTrace(chain[^1], false).GetFrames()
-                .Select(frame => frame.GetMethod())
-                .Where(method => method?.DeclaringType is not null && !method.DeclaringType.FullName!.StartsWith("System.Runtime", StringComparison.Ordinal)) // async plumbing says nothing about where it failed
-                .Take(MaxFrames)
-                .Select(method => $"{method!.DeclaringType!.FullName}.{method.Name}");
-            _failures.Enqueue(new Failure(traceId, requestId, category, string.Join(">", chain.Select(e => e.GetType().FullName)), sqlState, string.Join(" <- ", frames)));
-        }
-
-        private sealed class Capture(ServerFailureCollector owner, string category) : ILogger
-        {
-            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => owner._scopes.Push(state);
-
-            public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Warning;
-
-            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-            {
-                if (exception is not null && IsEnabled(logLevel))
-                {
-                    owner.Add(category, exception);
-                }
+                Assert.DoesNotContain(forbidden, summary, StringComparison.Ordinal);
             }
         }
     }

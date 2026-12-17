@@ -1,15 +1,18 @@
 using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 using TheBha.Application.Activity;
 using TheBha.Application.Notifications;
 using TheBha.Domain.Bookings;
 using TheBha.Infrastructure.Persistence;
+using Xunit.Sdk;
 
 namespace TheBha.IntegrationTests;
 
@@ -43,14 +46,23 @@ public sealed class DirectReservationIdempotencyTests(PostgreSqlWebApplicationFa
     public async Task Two_identical_requests_sent_at_once_make_one_reservation_one_charge_one_event()
     {
         await SeedAsync();
-        using var host = Host();
+        var failures = new ServerFailureCollector(); // diagnostics only: it records, it never changes what the host does
+        using var host = Host(configure: builder => builder.ConfigureLogging(logging => logging.AddProvider(failures)));
         using var first = host.CreateClient();
         using var second = host.CreateClient();
         var token = NewToken();
 
         var responses = await Task.WhenAll(PostAsync(first, "race-same", Body(), token), PostAsync(second, "race-same", Body(), token));
 
-        Assert.Equal([HttpStatusCode.OK, HttpStatusCode.Created], responses.Select(response => response.StatusCode).Order().ToArray());
+        try
+        {
+            Assert.Equal([HttpStatusCode.OK, HttpStatusCode.Created], responses.Select(response => response.StatusCode).Order().ToArray());
+        }
+        catch (XunitException unexpected)
+        {
+            throw new XunitException(unexpected.Message + Environment.NewLine + await failures.SummarizeAsync(responses), unexpected);
+        }
+
         var ids = await Task.WhenAll(responses.Select(async response => (await JsonAsync(response)).GetProperty("reservationId").GetGuid()));
         Assert.Equal(ids[0], ids[1]);
         Assert.Equal(OneOfEverything, await FootprintAsync());
