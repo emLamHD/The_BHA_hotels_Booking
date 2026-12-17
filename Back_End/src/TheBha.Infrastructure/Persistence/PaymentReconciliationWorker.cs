@@ -5,7 +5,7 @@ using TheBha.Application.Payments;
 namespace TheBha.Infrastructure.Persistence;
 
 /// <summary>
-/// BHA-CHECKOUT-001 reconciliation scheduler, P1a: the loop and the pacing of ONE worker over <see cref="PaymentReconciliationCycle"/>. Nothing registers it and no host runs it: the composition root, configuration, a registration and the money path through a host are the next slice.
+/// BHA-CHECKOUT-001 reconciliation scheduler, P1a: the loop and the pacing of ONE worker over <see cref="PaymentReconciliationCycle"/>. No runtime host runs it: only an isolated host test opts in, through <see cref="PaymentReconciliationWorkerRegistration.AddPaymentReconciliationWorker"/> (P1b); the composition root and configuration do not.
 /// <para>
 /// A worker starts with <see cref="PaymentReconciliationCycleState.Empty"/> (a restart loses the state: it lives in this object's memory only), waits <see cref="NormalPause"/> BEFORE every cycle, the first included, and then awaits exactly one cycle with the stopping token as it is. The wait that
 /// follows is worked out after the cycle has left, from what it answered: the state it returned is the one the next cycle gets, whether or not a phase reported a failure (the cycle's own contract), and the worker never moves an <c>AsOfUtc</c>, a cursor, a retry item or an exhausted mark. A cycle runs only
