@@ -24,7 +24,7 @@ namespace TheBha.IntegrationTests;
 /// no first observation moves. Fake gateway, fake merchants, synthetic data: no provider, credential or network; the shutdown timeout is set by this fixture, not assumed.
 /// </summary>
 [Collection(PostgreSqlCollection.Name)]
-public sealed class PaymentReconciliationWorkerHostTests(PostgreSqlWebApplicationFactory factory) : PaymentAttemptCoreSupport(factory), IDisposable
+public sealed partial class PaymentReconciliationWorkerHostTests(PostgreSqlWebApplicationFactory factory) : PaymentAttemptCoreSupport(factory), IDisposable
 {
     private const string Merchant = "merchant-synthetic";
     private static readonly TimeSpan FailSafe = TimeSpan.FromSeconds(30);
@@ -168,6 +168,7 @@ public sealed class PaymentReconciliationWorkerHostTests(PostgreSqlWebApplicatio
         FailOnNth? fail = null,
         Reads? reads = null,
         Func<TimeSpan, CancellationToken, Task>? pause = null,
+        PaymentReconciliationSchedulerSettings? scheduler = null,
         params (string Key, string Value)[] settings) =>
         Host(
             enableDirect: false,
@@ -221,6 +222,11 @@ public sealed class PaymentReconciliationWorkerHostTests(PostgreSqlWebApplicatio
                         services.AddSingleton(new PaymentReconciliationWorkerPause(wait));
                     }
 
+                    if (scheduler is not null)
+                    {
+                        services.AddSingleton(scheduler);
+                    }
+
                     for (var i = 0; i < registrations; i++)
                     {
                         services.AddPaymentReconciliationWorker();
@@ -262,10 +268,12 @@ public sealed class PaymentReconciliationWorkerHostTests(PostgreSqlWebApplicatio
              """);
     }
 
-    /// <summary>No advisory lock and no transaction left open by any backend of this database: nothing of the worker is still holding anything.</summary>
-    private async Task AssertQuietAsync()
+    /// <summary>
+    /// No advisory lock and no transaction left open by any backend of this database: nothing of the worker is still holding anything. <paramref name="schedulerSessions"/> is how many scheduler sessions (the one session lock of the right to run, held by a worker whose host is still up) may exist.
+    /// </summary>
+    private async Task AssertQuietAsync(long schedulerSessions = 0)
     {
-        var locks = await ScalarAsync<long>("""SELECT count(*) AS "Value" FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())""");
+        var locks = await ScalarAsync<long>("""SELECT count(*) AS "Value" FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())""") - schedulerSessions;
         var open = await ScalarAsync<long>("""SELECT count(*) AS "Value" FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND state LIKE 'idle in transaction%'""");
         Assert.Equal((0L, 0L), (locks, open));
     }
@@ -462,7 +470,7 @@ public sealed class PaymentReconciliationWorkerHostTests(PostgreSqlWebApplicatio
         Assert.Equal((1, 1), (most, gateway.Calls.Length));
         Assert.Equal(("Applied|-|-", "Confirmed"), (await ChargeAsync(Txn(0)), await AttemptStatusAsync(attempts[0])));
         await AssertBookingsAsync(1);
-        await AssertQuietAsync();
+        await AssertQuietAsync(schedulerSessions: 1);
     }
 
     [Fact]
