@@ -160,15 +160,18 @@ public sealed class PaymentReconciliationCycleState
 public enum PaymentReconciliationCycleScanSkip
 {
     SoftBudgetUsed,
-    HardBudgetUsed
+    HardBudgetUsed,
+
+    /// <summary>The outage breaker opened in the retry phase: the scan is not started and its continuation and exhausted marks are kept.</summary>
+    OutageBreakerOpen
 }
 
 /// <summary>
 /// What one cycle did: the state to keep (the input state is untouched), what the retry phase did (<see cref="PaymentReconciliationRetryPhaseResult.Failure"/> included), what the scan did, or why it did not run, and how many candidates were not admitted
-/// to the retry state because it was full.
+/// to the retry state because it was full. <see cref="OutageOpened"/> says the cycle's outage breaker was open when the cycle left, whatever ended the phases (it is the pace signal; the end of each phase says what was kept).
 /// </summary>
 public sealed record PaymentReconciliationCycleResult(
-    PaymentReconciliationCycleState State, PaymentReconciliationRetryPhaseResult Retry, PaymentReconciliationScanCycleResult? Scan, PaymentReconciliationCycleScanSkip? ScanSkipped, int RetryRejected);
+    PaymentReconciliationCycleState State, PaymentReconciliationRetryPhaseResult Retry, PaymentReconciliationScanCycleResult? Scan, PaymentReconciliationCycleScanSkip? ScanSkipped, int RetryRejected, bool OutageOpened = false);
 
 /// <summary>
 /// BHA-CHECKOUT-001 active reconciliation, sixth part (scheduler preflight #233 §5 and §6, ADR 0012 D5.3): ONE cycle by a direct call, the two phases in order: the retry-first phase (#236) over the active retries, then one bounded scan cycle (#235, #237) from the
@@ -183,6 +186,11 @@ public sealed record PaymentReconciliationCycleResult(
 /// leaves the continuation as it was. A cancellation of the caller is raised (it wins when a budget ends at the same time): the caller keeps the state it handed in, what a lookup committed stays, and the replay goes through the lookup and the idempotent money path. Nothing here
 /// is a host, a timer, a lease, a registration or a stored state, and nothing calls it but tests.
 /// </para>
+/// <para>
+/// Outage. One <see cref="PaymentReconciliationOutageBreaker"/> is made for each cycle and shared by both phases, so its count runs through the retry answers and on into the scan, for each provider. When it opens, no lookup of this cycle starts: in the retry phase the update that opened it is kept with those before it
+/// and the items not run are untouched, the scan is not started (<see cref="PaymentReconciliationCycleScanSkip.OutageBreakerOpen"/>, the continuation and the exhausted marks stay); in the scan the prefix is admitted like any finished page, the continuation is the last candidate handled with the same <c>AsOfUtc</c>,
+/// and the pass is not closed (the exhausted marks stay). <see cref="PaymentReconciliationCycleResult.OutageOpened"/> is true whenever the breaker is open when the cycle leaves, whatever else ended the phases. The next cycle has a new breaker.
+/// </para>
 /// </summary>
 public sealed class PaymentReconciliationCycle(PaymentReconciliationRetryFirstPhase retryFirst, PaymentReconciliationScanCycle scan, TimeProvider clock)
 {
@@ -195,13 +203,19 @@ public sealed class PaymentReconciliationCycle(PaymentReconciliationRetryFirstPh
         ArgumentNullException.ThrowIfNull(state);
         cancellationToken.ThrowIfCancellationRequested();
         var begun = clock.GetTimestamp();
+        var breaker = new PaymentReconciliationOutageBreaker(); // one counter for this cycle, shared by both phases; the next cycle makes its own
 
         var working = state.Prune(clock.GetUtcNow());
         var spent = clock.GetElapsedTime(begun);
-        var retry = await retryFirst.RunAsync([.. working.Retries], SoftBudget - spent, Deadline - spent, cancellationToken);
+        var retry = await retryFirst.RunAsync([.. working.Retries], SoftBudget - spent, Deadline - spent, cancellationToken, breaker);
         working = working.Apply(retry);
 
         cancellationToken.ThrowIfCancellationRequested();
+        if (breaker.IsOpen)
+        {
+            return new(working, retry, null, PaymentReconciliationCycleScanSkip.OutageBreakerOpen, 0, true);
+        }
+
         spent = clock.GetElapsedTime(begun);
         if (spent >= Deadline || spent >= SoftBudget)
         {
@@ -210,13 +224,13 @@ public sealed class PaymentReconciliationCycle(PaymentReconciliationRetryFirstPh
 
         var start = working.Continuation ?? new PaymentReconciliationScanContinuation(clock.GetUtcNow(), null);
         spent = clock.GetElapsedTime(begun);
-        var result = await scan.RunAsync(start, SoftBudget - spent, Deadline - spent, cancellationToken);
+        var result = await scan.RunAsync(start, SoftBudget - spent, Deadline - spent, cancellationToken, breaker);
         cancellationToken.ThrowIfCancellationRequested();
 
         var nowUtc = clock.GetUtcNow();
         var (admitted, rejected) = working.Admit(result.Pages.SelectMany(page => page.Entries), nowUtc);
         // No page and no failure: the scan stopped before its first page, so a pass that has not begun has not taken its AsOfUtc.
         var next = admitted.Prune(nowUtc).WithContinuation(result.Pages.Count == 0 && result.Failure is null ? working.Continuation : result.Continuation);
-        return new(result.End == PaymentReconciliationScanCycleEnd.PassFinished ? next.WithoutExhausted() : next, retry, result, null, rejected);
+        return new(result.End == PaymentReconciliationScanCycleEnd.PassFinished ? next.WithoutExhausted() : next, retry, result, null, rejected, breaker.IsOpen);
     }
 }

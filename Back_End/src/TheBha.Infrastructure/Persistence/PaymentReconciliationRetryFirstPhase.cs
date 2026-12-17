@@ -98,6 +98,9 @@ public enum PaymentReconciliationRetryPhaseEnd
     /// <summary>The parent's remaining budget (tighter than the phase's own) stopped it in the same way.</summary>
     ParentBudgetUsed,
 
+    /// <summary>The outage breaker of the cycle opened on the answer of the last update (or was open already): no further item is started, the items not run keep their due time and counter, and the caller does not start the scan.</summary>
+    OutageBreakerOpened,
+
     /// <summary>An item failed with something that is neither the caller's cancellation nor a budget. <see cref="PaymentReconciliationRetryPhaseResult.Failure"/> is that exception; that item and the later ones were not changed.</summary>
     Faulted
 }
@@ -126,8 +129,11 @@ public sealed class PaymentReconciliationRetryFirstPhase(IServiceScopeFactory sc
 {
     public static readonly TimeSpan PhaseDeadline = TimeSpan.FromSeconds(24);
 
+    /// <param name="breaker">The outage breaker of the cycle (null: none, as before). Each ACCEPTED update (its answer whole, its scope released, the cancellation and the hard deadline checked, the update kept) is taken by it; the one that opens it is the last item run, it is kept with every update before it and the
+    /// phase answers <see cref="PaymentReconciliationRetryPhaseEnd.OutageBreakerOpened"/>. An answer that is discarded counts for nothing. A caller cancellation seen at that moment still wins. A breaker that is open already starts no item.</param>
     public async Task<PaymentReconciliationRetryPhaseResult> RunAsync(
-        IReadOnlyCollection<PaymentReconciliationRetryItem> items, TimeSpan parentSoftRemaining, TimeSpan parentHardRemaining, CancellationToken cancellationToken)
+        IReadOnlyCollection<PaymentReconciliationRetryItem> items, TimeSpan parentSoftRemaining, TimeSpan parentHardRemaining, CancellationToken cancellationToken,
+        PaymentReconciliationOutageBreaker? breaker = null)
     {
         ArgumentNullException.ThrowIfNull(items);
         if (items.Any(item => item is null) || items.Select(item => item.AttemptId).Distinct().Count() != items.Count)
@@ -136,6 +142,11 @@ public sealed class PaymentReconciliationRetryFirstPhase(IServiceScopeFactory sc
         }
 
         cancellationToken.ThrowIfCancellationRequested();
+        if (breaker is { IsOpen: true })
+        {
+            return new PaymentReconciliationRetryPhaseResult(PaymentReconciliationRetryPhaseEnd.OutageBreakerOpened, []);
+        }
+
         var begun = clock.GetTimestamp();
         var nowUtc = clock.GetUtcNow();
         var due = items.Where(item => item.DueAtUtc <= nowUtc)
@@ -199,6 +210,11 @@ public sealed class PaymentReconciliationRetryFirstPhase(IServiceScopeFactory sc
             }
 
             updates.Add(update);
+            if (breaker?.Observe(item.Candidate.Provider, result) == true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return new PaymentReconciliationRetryPhaseResult(PaymentReconciliationRetryPhaseEnd.OutageBreakerOpened, updates);
+            }
         }
 
         return new PaymentReconciliationRetryPhaseResult(due.Count > batch.Count ? PaymentReconciliationRetryPhaseEnd.CapReached : PaymentReconciliationRetryPhaseEnd.Completed, updates);

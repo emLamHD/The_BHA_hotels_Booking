@@ -18,7 +18,7 @@ namespace TheBha.Infrastructure.Persistence;
 /// </para>
 /// <para>
 /// Outage: the answers of the cycle in the order they were taken (the retry updates, then the entries of the scan's finished pages) are counted for each provider. Unavailable adds one, Processed (the provider answered) clears, everything else (Failed, an outcome that asked nobody) leaves it. When the last run of any provider is
-/// <see cref="UnavailableInARow"/> or more the next wait is <see cref="LongPause"/>. That is the pace of the whole worker, not a breaker of one provider, and it only acts after the cycle: a page that never finishes is no answer. Logs hold the end reasons, counts, the wait and the TYPE of a failure, never an identifier, a cursor, a payload or a message.
+/// <see cref="UnavailableInARow"/> or more the next wait is <see cref="LongPause"/>. The rule is the one of the cycle's own <see cref="PaymentReconciliationOutageBreaker"/> (which stops the cycle at the fifth) and the cycle's <see cref="PaymentReconciliationCycleResult.OutageOpened"/> is taken too, even when the page that opened it was lost. A scan the breaker stopped is no recovery for a fault chain while its cursor is still at the position of the chain; once a prefix has moved the cursor on, the chain is cleared. Logs hold the end reasons, counts, the wait and the TYPE of a failure, never an identifier, a cursor, a payload or a message.
 /// </para>
 /// </summary>
 public sealed class PaymentReconciliationWorker : BackgroundService
@@ -29,7 +29,7 @@ public sealed class PaymentReconciliationWorker : BackgroundService
 
     public const int FaultsBeforeLongPause = 3;
 
-    public const int UnavailableInARow = 5;
+    public const int UnavailableInARow = PaymentReconciliationOutageBreaker.Threshold;
 
     private sealed record FaultChain(PaymentReconciliationScanContinuation? Position, int Count);
 
@@ -114,8 +114,7 @@ public sealed class PaymentReconciliationWorker : BackgroundService
             return (state, delay, faulted);
         }
 
-        var scanFault = result.Scan?.Failure is not null;
-        var next = result.Scan is null ? chain : scanFault ? Count(chain, result.Scan.Continuation) : null; // a scan that did not run proves nothing about its position: the count stays
+        var next = ChainAfter(result, chain);
         var faultsLong = next is { Count: >= FaultsBeforeLongPause };
         var gatewayDown = GatewayIsDown(result);
         var wait = faultsLong || gatewayDown ? LongPause : NormalPause;
@@ -123,37 +122,31 @@ public sealed class PaymentReconciliationWorker : BackgroundService
         return (result.State, wait, next);
     }
 
+    /// <summary>
+    /// The fault chain after a cycle. A scan that failed counts at its position; a scan that did not run proves nothing about its position, so the chain stays; a scan the outage breaker stopped before its cursor left the position of the chain is no recovery either (the chain stays),
+    /// but once a prefix has moved the cursor on, the old position is behind it and the chain is cleared like that of any scan that ran with no failure.
+    /// </summary>
+    private static FaultChain? ChainAfter(PaymentReconciliationCycleResult result, FaultChain? chain) =>
+        result.Scan switch
+        {
+            null => chain,
+            { Failure: not null } scan => Count(chain, scan.Continuation),
+            { End: PaymentReconciliationScanCycleEnd.OutageBreakerOpened } scan when chain is not null && chain.Position == scan.Continuation => chain,
+            _ => null
+        };
+
     private static FaultChain Count(FaultChain? chain, PaymentReconciliationScanContinuation? position) =>
         chain is not null && chain.Position == position ? chain with { Count = chain.Count + 1 } : new FaultChain(position, 1);
 
-    private static bool GatewayIsDown(PaymentReconciliationCycleResult result)
-    {
-        var runs = new Dictionary<string, int>(StringComparer.Ordinal);
-        void Take(PaymentReconciliationCandidate candidate, PaymentReconciliationLookupResult answer)
-        {
-            switch (answer.Outcome)
-            {
-                case PaymentReconciliationLookupOutcome.Unavailable:
-                    runs[candidate.Provider] = runs.GetValueOrDefault(candidate.Provider) + 1;
-                    break;
-                case PaymentReconciliationLookupOutcome.Processed:
-                    runs[candidate.Provider] = 0;
-                    break;
-            }
-        }
+    /// <summary>The cycle's own breaker was open when it left, or the answers it returned, taken in the order they were taken, open the same breaker: one rule (<see cref="PaymentReconciliationOutageBreaker"/>), not a second copy of it.</summary>
+    private static bool GatewayIsDown(PaymentReconciliationCycleResult result) =>
+        result.OutageOpened || PaymentReconciliationOutageBreaker.Opens(
+            result.Retry.Updates.Select(update => (update.Item.Candidate.Provider, update.Result))
+                .Concat((result.Scan?.Pages ?? []).SelectMany(page => page.Entries).Select(entry => (entry.Candidate.Provider, entry.Result))));
 
-        foreach (var update in result.Retry.Updates)
-        {
-            Take(update.Item.Candidate, update.Result);
-        }
-
-        foreach (var entry in (result.Scan?.Pages ?? []).SelectMany(page => page.Entries))
-        {
-            Take(entry.Candidate, entry.Result);
-        }
-
-        return runs.Values.Any(run => run >= UnavailableInARow);
-    }
+    private static int UnavailableAnswers(PaymentReconciliationCycleResult result) =>
+        result.Retry.Updates.Count(update => update.Result.Outcome == PaymentReconciliationLookupOutcome.Unavailable) +
+        (result.Scan?.Pages ?? []).SelectMany(page => page.Entries).Count(entry => entry.Result.Outcome == PaymentReconciliationLookupOutcome.Unavailable);
 
     private void Log(PaymentReconciliationCycleResult result, int faults, TimeSpan wait, bool faultsLong, bool gatewayDown)
     {
@@ -165,7 +158,7 @@ public sealed class PaymentReconciliationWorker : BackgroundService
             : LogLevel.Debug;
         _logger.Log(
             level,
-            "Payment reconciliation cycle: scan {Scan} ({ScanFailure}), retry {Retry} ({RetryFailure}), {Pages} pages, {Candidates} candidates, {Retried} retried, {Slots} slots, {Rejected} turned away, {Faults} faults in a row, next wait {WaitSeconds} s ({Why}).",
+            "Payment reconciliation cycle: scan {Scan} ({ScanFailure}), retry {Retry} ({RetryFailure}), {Pages} pages, {Candidates} candidates, {Retried} retried, {Unavailable} unavailable, breaker open {BreakerOpen}, {Slots} slots, {Rejected} turned away, {Faults} faults in a row, next wait {WaitSeconds} s ({Why}).",
             result.Scan is { } scan ? scan.End.ToString() : $"Skipped{result.ScanSkipped}",
             result.Scan?.Failure?.GetType().Name ?? "none",
             result.Retry.End,
@@ -173,6 +166,8 @@ public sealed class PaymentReconciliationWorker : BackgroundService
             result.Scan?.Pages.Count ?? 0,
             candidates,
             retried,
+            UnavailableAnswers(result),
+            gatewayDown,
             result.State.Slots,
             result.RetryRejected,
             faults,

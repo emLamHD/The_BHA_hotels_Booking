@@ -45,6 +45,9 @@ public sealed partial class PaymentReconciliationPageRunnerTests
 
     private static void AllUnavailable(RetryRig rig) => Answer(rig.Gateway, _ => new PaymentGatewayUnavailableException());
 
+    /// <summary>Every question fails in another way (outcome Failed): the retry group is Failed and the outage breaker takes no notice of it.</summary>
+    private static void AllFailing(RetryRig rig) => Answer(rig.Gateway, _ => new InvalidOperationException("synthetic gateway failure"));
+
     /// <summary>The time the FIRST question to the provider (the retry phase's) spends before it answers whole; later questions take none.</summary>
     private static void SpendInRetry(RetryRig rig, TimeSpan by)
     {
@@ -386,7 +389,7 @@ public sealed partial class PaymentReconciliationPageRunnerTests
     public async Task The_hard_budget_in_the_second_page_keeps_the_first_page_its_entries_and_the_cursor_the_scan_gives()
     {
         using var rig = CycleRig(120);
-        AllUnavailable(rig);
+        AllFailing(rig); // neither Unavailable nor Processed: the outage breaker (five Unavailable in a row) is not what this test is about
         rig.Spy.AfterRead = () =>
         {
             if (rig.Spy.Reads.Count == 2)
@@ -403,7 +406,7 @@ public sealed partial class PaymentReconciliationPageRunnerTests
         Assert.IsAssignableFrom<OperationCanceledException>(result.Scan.Failure);
         Assert.Single(result.Scan.Pages);
         Assert.Equal(rig.Candidates.Take(50), result.State.Retries.Select(item => item.Candidate)); // the finished page only, in order
-        Assert.All(result.State.Retries, item => Assert.Equal((Unavailable, 0, rig.Clock.Wall!.Value + Soon), (item.Group, item.RetriesDone, item.DueAtUtc)));
+        Assert.All(result.State.Retries, item => Assert.Equal((FailedGroup, 0, rig.Clock.Wall!.Value + Soon), (item.Group, item.RetriesDone, item.DueAtUtc)));
         Assert.Equal(new PaymentReconciliationScanContinuation(PassAsOf, rig.Candidates[49].Key), result.State.Continuation); // the cursor of the page that was cut is the input one
         Assert.Equal(50, rig.Gateway.Calls.Length); // not one candidate of the cut page was asked
     }
@@ -499,7 +502,7 @@ public sealed partial class PaymentReconciliationPageRunnerTests
     public async Task A_page_that_failed_moves_no_cursor_and_the_next_call_replays_it_from_the_cursor_it_was_handed_with_the_same_asOf_while_the_retries_it_kept_run_first()
     {
         using var rig = CycleRig(120);
-        AllUnavailable(rig);
+        AllFailing(rig); // neither Unavailable nor Processed: the outage breaker (five Unavailable in a row) is not what this test is about
         rig.Spy.AfterRead = () =>
         {
             rig.Spy.FailRead = true; // the page after the first one fails
@@ -530,7 +533,7 @@ public sealed partial class PaymentReconciliationPageRunnerTests
     public async Task The_last_page_of_a_pass_is_handled_before_the_exhausted_marks_go_and_the_next_pass_may_give_the_marked_candidate_retries_again()
     {
         using var rig = CycleRig(30);
-        AllUnavailable(rig);
+        AllFailing(rig); // neither Unavailable nor Processed: the outage breaker (five Unavailable in a row) is not what this test is about
         var marked = rig.Candidates[5];
         var both = Both(rig.Scopes, rig.Clock);
 
@@ -551,7 +554,7 @@ public sealed partial class PaymentReconciliationPageRunnerTests
     public async Task An_exhausted_candidate_is_not_asked_by_the_retry_phase_and_is_not_given_retries_by_the_scan_while_the_pass_goes_on()
     {
         using var rig = CycleRig(120);
-        AllUnavailable(rig);
+        AllFailing(rig); // neither Unavailable nor Processed: the outage breaker (five Unavailable in a row) is not what this test is about
         var marked = rig.Candidates[0];
 
         var result = await Both(rig.Scopes, rig.Clock).RunAsync(new(null, [], [marked]), CancellationToken.None);
