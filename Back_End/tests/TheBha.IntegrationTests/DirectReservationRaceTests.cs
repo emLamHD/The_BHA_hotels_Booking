@@ -1,11 +1,14 @@
 using System.Data.Common;
 using System.Net;
 using System.Net.Http.Json;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using TheBha.Infrastructure.Persistence;
+using Xunit.Sdk;
 
 namespace TheBha.IntegrationTests;
 
@@ -110,7 +113,8 @@ public sealed class DirectReservationRaceTests(PostgreSqlWebApplicationFactory f
     public async Task A_direct_booking_and_a_second_room_type_do_not_block_each_other()
     {
         await SeedAsync();
-        using var host = Host();
+        var failures = new ServerFailureCollector(); // diagnostics only: it records, it never changes what the host does
+        using var host = Host(configure: builder => builder.ConfigureLogging(logging => logging.AddProvider(failures)));
         using var one = host.CreateClient();
         using var two = host.CreateClient();
 
@@ -118,7 +122,15 @@ public sealed class DirectReservationRaceTests(PostgreSqlWebApplicationFactory f
             PostAsync(one, "deluxe", Body(), NewToken()),
             PostAsync(two, "family", Body(roomTypeId: FamilyId, total: 2_200_000m), NewToken()));
 
-        Assert.All(responses, response => Assert.Equal(HttpStatusCode.Created, response.StatusCode));
+        try
+        {
+            Assert.All(responses, response => Assert.Equal(HttpStatusCode.Created, response.StatusCode));
+        }
+        catch (XunitException unexpected)
+        {
+            throw new XunitException(unexpected.Message + Environment.NewLine + await failures.SummarizeAsync(responses), unexpected);
+        }
+
         Assert.Equal(2, await CountAsync("Reservations"));
     }
 
