@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -57,12 +58,17 @@ public sealed class PaymentReconciliationSchedulerLeaseTests(PostgreSqlWebApplic
     private Task<bool> TerminateSchedulerBackendAsync() =>
         ScalarAsync<bool>($"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND application_name = '{PaymentReconciliationSchedulerLease.ApplicationName}'");
 
-    /// <summary>A TCP relay in front of PostgreSQL that can be told to swallow every byte: the connection stays open and PostgreSQL keeps the lock, but nothing answers.</summary>
+    /// <summary>
+    /// A TCP relay in front of PostgreSQL. <see cref="Blackhole"/> swallows every byte of both directions (the connection stays open and PostgreSQL keeps the lock, but nothing answers); <see cref="Hold"/> keeps what PostgreSQL says to the client until <see cref="ReleaseHeld"/>
+    /// (an answer that arrives late); <see cref="Sent"/> is everything the clients wrote, in order, so a test can count the statements that really reached the wire. A side that closes closes the other, as a real network path does.
+    /// </summary>
     private sealed class Relay : IDisposable
     {
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource _stop = new();
         private readonly List<TcpClient> _clients = [];
+        private readonly StringBuilder _sent = new();
+        private readonly List<(TcpClient To, byte[] Bytes)> _held = [];
 
         public Relay(string host, int port)
         {
@@ -80,17 +86,53 @@ public sealed class PaymentReconciliationSchedulerLeaseTests(PostgreSqlWebApplic
                         _clients.Add(upstream);
                     }
 
-                    _ = Pump(client, upstream);
-                    _ = Pump(upstream, client);
+                    _ = Pump(client, upstream, toServer: true);
+                    _ = Pump(upstream, client, toServer: false);
                 }
             });
         }
 
         public bool Blackhole { get; set; }
 
+        public bool Hold { get; set; }
+
         public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
 
-        private async Task Pump(TcpClient from, TcpClient to)
+        public string Sent
+        {
+            get
+            {
+                lock (_sent)
+                {
+                    return _sent.ToString();
+                }
+            }
+        }
+
+        public async Task ReleaseHeld()
+        {
+            Hold = false;
+            (TcpClient To, byte[] Bytes)[] held;
+            lock (_held)
+            {
+                held = [.. _held];
+                _held.Clear();
+            }
+
+            foreach (var (to, bytes) in held)
+            {
+                try
+                {
+                    await to.GetStream().WriteAsync(bytes);
+                }
+                catch (Exception)
+                {
+                    // the client went away meanwhile
+                }
+            }
+        }
+
+        private async Task Pump(TcpClient from, TcpClient to, bool toServer)
         {
             var buffer = new byte[8192];
             try
@@ -103,15 +145,40 @@ public sealed class PaymentReconciliationSchedulerLeaseTests(PostgreSqlWebApplic
                         return;
                     }
 
-                    if (!Blackhole)
+                    if (toServer)
                     {
-                        await to.GetStream().WriteAsync(buffer.AsMemory(0, read), _stop.Token);
+                        lock (_sent)
+                        {
+                            _sent.Append(Encoding.Latin1.GetString(buffer, 0, read));
+                        }
                     }
+
+                    if (Blackhole)
+                    {
+                        continue;
+                    }
+
+                    if (!toServer && Hold)
+                    {
+                        lock (_held)
+                        {
+                            _held.Add((to, buffer.AsSpan(0, read).ToArray()));
+                        }
+
+                        continue;
+                    }
+
+                    await to.GetStream().WriteAsync(buffer.AsMemory(0, read), _stop.Token);
                 }
             }
             catch (Exception)
             {
                 // a closed relay or a closed socket ends the pump
+            }
+            finally
+            {
+                from.Dispose();
+                to.Dispose();
             }
         }
 
@@ -299,5 +366,140 @@ public sealed class PaymentReconciliationSchedulerLeaseTests(PostgreSqlWebApplic
 
         Assert.False(session.IsLost);
         Assert.True(await session.VerifyAsync(CancellationToken.None));
+    }
+
+    // ---------- C1: one command at a time, and none after a probe was given up on ----------
+
+    private static int Occurrences(string text, string needle)
+    {
+        var count = 0;
+        for (var at = text.IndexOf(needle, StringComparison.Ordinal); at >= 0; at = text.IndexOf(needle, at + needle.Length, StringComparison.Ordinal))
+        {
+            count++;
+        }
+
+        return count;
+    }
+
+    private (PaymentReconciliationSchedulerSettings Settings, ConcurrentQueue<string> Commands) Observed(TimeSpan timeout)
+    {
+        var commands = new ConcurrentQueue<string>();
+        return (new PaymentReconciliationSchedulerSettings(TimeSpan.FromMinutes(5), timeout, null, commands.Enqueue), commands);
+    }
+
+    private async Task AssertClosedForRealAsync()
+    {
+        Assert.Equal((0L, 0L), (await SessionsAsync(0), await SchedulerLocksAsync())); // seen from a connection of the test: no backend, no lock
+        await using var contender = await Lease().TryAcquireAsync(CancellationToken.None);
+        Assert.NotNull(contender); // and another session can have the right
+    }
+
+    [Fact]
+    public async Task A_probe_the_wait_gave_up_on_is_followed_by_no_command_from_a_queued_check_a_dispose_or_a_second_dispose_and_the_connection_is_really_closed()
+    {
+        var (settings, commands) = Observed(TimeSpan.FromSeconds(1));
+        var (host, port) = Upstream();
+        using var relay = new Relay(host, port);
+        var session = (await Lease(settings, ThroughRelay(relay)).TryAcquireAsync(CancellationToken.None))!;
+        Assert.Equal(1L, await SchedulerLocksAsync());
+        var wire = relay.Sent.Length;
+        relay.Blackhole = true;
+
+        var first = session.VerifyAsync(CancellationToken.None); // the probe goes out and is never answered
+        await Task.Delay(300);
+        var queued = session.VerifyAsync(CancellationToken.None); // waits behind it
+        await Task.Delay(300);
+        var disposing = session.DisposeAsync().AsTask(); // cleanup at the same time
+        var disposingAgain = session.DisposeAsync().AsTask();
+
+        Assert.False(await first.WaitAsync(FailSafe));
+        Assert.False(await queued.WaitAsync(FailSafe));
+        await disposing.WaitAsync(FailSafe);
+        await disposingAgain.WaitAsync(FailSafe);
+
+        Assert.True(session.IsLost);
+        Assert.Equal(1, commands.Count(command => command.Contains("pg_locks"))); // the one that is still unanswered, and no second probe
+        Assert.DoesNotContain(commands, command => command.Contains("pg_advisory_unlock"));
+        var sent = relay.Sent[wire..];
+        Assert.Equal((1, 0), (Occurrences(sent, "pg_locks"), Occurrences(sent, "pg_advisory_unlock"))); // nor did one reach the wire
+        await AssertClosedForRealAsync();
+    }
+
+    [Fact]
+    public async Task A_probe_that_is_answered_late_does_not_give_the_right_back_and_nothing_is_sent_after_it()
+    {
+        var (settings, commands) = Observed(TimeSpan.FromSeconds(1));
+        var (host, port) = Upstream();
+        using var relay = new Relay(host, port);
+        var session = (await Lease(settings, ThroughRelay(relay)).TryAcquireAsync(CancellationToken.None))!;
+        relay.Hold = true; // PostgreSQL will answer, but not yet
+
+        Assert.False(await session.VerifyAsync(CancellationToken.None).WaitAsync(FailSafe));
+        await relay.ReleaseHeld(); // the answer ("held") arrives after the wait was given up
+        await Task.Delay(300);
+
+        Assert.True(session.IsLost);
+        Assert.True(session.Lost.IsCancellationRequested);
+        Assert.False(await session.VerifyAsync(CancellationToken.None));
+        await session.DisposeAsync().AsTask().WaitAsync(FailSafe);
+        Assert.Equal(1, commands.Count(command => command.Contains("pg_locks")));
+        Assert.DoesNotContain(commands, command => command.Contains("pg_advisory_unlock"));
+        Assert.DoesNotContain("pg_advisory_unlock", relay.Sent);
+        await AssertClosedForRealAsync();
+    }
+
+    [Fact]
+    public async Task A_check_cancelled_before_it_sends_anything_sends_nothing_and_leaves_the_session_usable()
+    {
+        var (settings, commands) = Observed(TimeSpan.FromSeconds(5));
+        await using var session = (await Lease(settings).TryAcquireAsync(CancellationToken.None))!;
+        using var cancelled = new CancellationTokenSource();
+        await cancelled.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => session.VerifyAsync(cancelled.Token));
+
+        Assert.Empty(commands);
+        Assert.False(session.IsLost);
+        Assert.True(await session.VerifyAsync(CancellationToken.None));
+        Assert.Single(commands);
+    }
+
+    [Fact]
+    public async Task A_check_cancelled_while_its_probe_is_running_throws_the_callers_cancellation_but_the_session_is_lost_and_sends_nothing_more()
+    {
+        var (settings, commands) = Observed(TimeSpan.FromSeconds(5));
+        var (host, port) = Upstream();
+        using var relay = new Relay(host, port);
+        var session = (await Lease(settings, ThroughRelay(relay)).TryAcquireAsync(CancellationToken.None))!;
+        relay.Blackhole = true;
+        using var cancellation = new CancellationTokenSource();
+
+        var running = session.VerifyAsync(cancellation.Token);
+        await Task.Delay(300);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(FailSafe));
+
+        Assert.True(session.IsLost); // the probe was not shown to have ended: the connection is not used again
+        Assert.False(await session.VerifyAsync(CancellationToken.None));
+        await session.DisposeAsync().AsTask().WaitAsync(FailSafe);
+        Assert.Equal(1, commands.Count);
+        Assert.DoesNotContain("pg_advisory_unlock", relay.Sent);
+        await AssertClosedForRealAsync();
+    }
+
+    [Fact]
+    public async Task A_healthy_shutdown_unlocks_once_even_when_it_is_asked_for_twice_at_once_and_sends_nothing_afterwards()
+    {
+        var commands = new ConcurrentQueue<string>();
+        var session = (await Lease(new PaymentReconciliationSchedulerSettings(TimeSpan.FromMilliseconds(50), TimeSpan.FromSeconds(5), null, commands.Enqueue)).TryAcquireAsync(CancellationToken.None))!;
+        await Task.Delay(300); // the monitor has probed a few times
+
+        await Task.WhenAll(session.DisposeAsync().AsTask(), session.DisposeAsync().AsTask()).WaitAsync(FailSafe);
+        var seen = commands.Count;
+        await Task.Delay(300);
+
+        Assert.Equal(1, commands.Count(command => command.Contains("pg_advisory_unlock")));
+        Assert.Equal(seen, commands.Count);
+        await AssertClosedForRealAsync();
     }
 }

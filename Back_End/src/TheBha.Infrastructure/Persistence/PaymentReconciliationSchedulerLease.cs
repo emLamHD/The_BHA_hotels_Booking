@@ -27,7 +27,8 @@ public interface IPaymentReconciliationSchedulerSession : IAsyncDisposable
 /// <param name="ProbeInterval">How often the session probes itself while a worker waits or runs a cycle.</param>
 /// <param name="ProbeTimeout">A probe, an unlock and a close each end within this, whatever the driver does.</param>
 /// <param name="Wait">The wait between two probes (<see cref="Task.Delay(TimeSpan, CancellationToken)"/> when null): the seam that lets a test decide when a probe runs.</param>
-public sealed record PaymentReconciliationSchedulerSettings(TimeSpan ProbeInterval, TimeSpan ProbeTimeout, Func<TimeSpan, CancellationToken, Task>? Wait = null)
+/// <param name="CommandObserver">Called with the text of every statement the held session is about to send (never with a value): the seam that lets a test count the commands of one connection.</param>
+public sealed record PaymentReconciliationSchedulerSettings(TimeSpan ProbeInterval, TimeSpan ProbeTimeout, Func<TimeSpan, CancellationToken, Task>? Wait = null, Action<string>? CommandObserver = null)
 {
     public static readonly PaymentReconciliationSchedulerSettings Default = new(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5));
 }
@@ -107,6 +108,11 @@ public sealed class PaymentReconciliationSchedulerLease(Func<string> connectionS
         }
     }
 
+    /// <summary>
+    /// One command at a time, and only while the connection is known to carry none. <c>_one</c> is held from the moment a command is sent until its task has ended: a wait that was given up on (timeout, cancellation) does NOT end the command, so the session is then TERMINAL: it is lost,
+    /// it sends no statement of any kind again (no probe, no unlock), a check that was queued behind it looks at that after it gets the gate, and the only thing left is closing the physical connection. A late answer of such a command changes nothing. That a close returned, or ran out of time,
+    /// does not show that PostgreSQL has let go of the lock: the backend does when it sees the socket closed or broken.
+    /// </summary>
     private sealed class Session : IPaymentReconciliationSchedulerSession
     {
         private const string Probe =
@@ -115,18 +121,21 @@ public sealed class PaymentReconciliationSchedulerLease(Func<string> connectionS
         private readonly NpgsqlConnection _connection;
         private readonly PaymentReconciliationSchedulerSettings _settings;
         private readonly long _key = BookingAdvisoryLockKeys.ForPaymentReconciliationScheduler();
-        private readonly SemaphoreSlim _one = new(1, 1); // one command at a time on the session
+        private readonly SemaphoreSlim _one = new(1, 1);
         private readonly CancellationTokenSource _lost = new();
         private readonly CancellationToken _lostToken;
         private readonly CancellationTokenSource _stop = new();
+        private readonly CancellationToken _stopToken;
         private readonly Task _monitor;
         private int _disposed;
+        private int _terminal;
 
         public Session(NpgsqlConnection connection, PaymentReconciliationSchedulerSettings settings)
         {
             _connection = connection;
             _settings = settings;
             _lostToken = _lost.Token;
+            _stopToken = _stop.Token;
             _monitor = Task.Run(MonitorAsync);
         }
 
@@ -134,9 +143,11 @@ public sealed class PaymentReconciliationSchedulerLease(Func<string> connectionS
 
         public bool IsLost => _lost.IsCancellationRequested;
 
+        private bool Usable => !IsLost && Volatile.Read(ref _terminal) == 0 && Volatile.Read(ref _disposed) == 0;
+
         public async Task<bool> VerifyAsync(CancellationToken cancellationToken)
         {
-            if (IsLost)
+            if (!Usable)
             {
                 return false;
             }
@@ -148,41 +159,86 @@ public sealed class PaymentReconciliationSchedulerLease(Func<string> connectionS
                     throw new TimeoutException();
                 }
 
-                try
+                if (!Usable)
                 {
-                    if (await RunAsync(Probe, cancellationToken))
-                    {
-                        return true;
-                    }
+                    _one.Release(); // what happened to the session while this check waited: nothing is sent
+                    return false;
                 }
-                finally
+
+                if (await RunAsync(Probe, cancellationToken)) // releases the gate itself, when the command has ended
                 {
-                    _one.Release();
+                    return true;
                 }
             }
             catch (Exception) when (cancellationToken.IsCancellationRequested)
             {
-                throw;
+                throw; // before anything was sent the session is still usable; during a probe RunAsync has already made it terminal
             }
             catch (Exception)
             {
                 // a probe that failed, timed out or found no lock: the right is gone, whatever the reason
             }
 
-            Lose();
+            Terminal();
             return false;
         }
 
+        /// <summary>The caller holds <c>_one</c>; this method gives it back, but only when the command it sent has ended. A command that is still running when the wait ends keeps the gate and makes the session terminal.</summary>
         private async Task<bool> RunAsync(string text, CancellationToken cancellationToken)
         {
-            async Task<bool> Ask()
+            Task<bool> ask;
+            try
             {
-                await using var command = new NpgsqlCommand(text, _connection);
-                command.Parameters.Add(new NpgsqlParameter("key", NpgsqlDbType.Bigint) { Value = _key });
-                return await command.ExecuteScalarAsync(cancellationToken) is true;
+                cancellationToken.ThrowIfCancellationRequested(); // nothing has been sent: the session stays usable
+                ask = Ask(text, cancellationToken);
+            }
+            catch
+            {
+                _one.Release();
+                throw;
             }
 
-            return await Ask().WaitAsync(_settings.ProbeTimeout, cancellationToken); // the bound holds even for a driver that ignores the token
+            var running = false;
+            try
+            {
+                return await ask.WaitAsync(_settings.ProbeTimeout, cancellationToken); // the bound holds even for a driver that ignores the token
+            }
+            catch (Exception) when (!ask.IsCompleted)
+            {
+                running = true;
+                Terminal();
+                _ = ask.ContinueWith(
+                    finished =>
+                    {
+                        _ = finished.Exception; // its fault, if any, is seen here and nowhere else
+                        _one.Release();
+                    },
+                    TaskScheduler.Default);
+                throw;
+            }
+            finally
+            {
+                if (!running)
+                {
+                    _ = ask.Exception; // a command that ended with a fault is observed
+                    _one.Release();
+                }
+            }
+        }
+
+        private async Task<bool> Ask(string text, CancellationToken cancellationToken)
+        {
+            _settings.CommandObserver?.Invoke(text);
+            await using var command = new NpgsqlCommand(text, _connection);
+            command.Parameters.Add(new NpgsqlParameter("key", NpgsqlDbType.Bigint) { Value = _key });
+            return await command.ExecuteScalarAsync(cancellationToken) is true;
+        }
+
+        /// <summary>The connection will not carry another statement and the right is lost. Idempotent.</summary>
+        private void Terminal()
+        {
+            Interlocked.Exchange(ref _terminal, 1);
+            Lose();
         }
 
         private void Lose()
@@ -202,16 +258,16 @@ public sealed class PaymentReconciliationSchedulerLease(Func<string> connectionS
             var wait = _settings.Wait ?? ((delay, token) => Task.Delay(delay, token));
             try
             {
-                while (!_stop.IsCancellationRequested)
+                while (!_stopToken.IsCancellationRequested)
                 {
-                    await wait(_settings.ProbeInterval, _stop.Token);
-                    if (!await VerifyAsync(_stop.Token))
+                    await wait(_settings.ProbeInterval, _stopToken);
+                    if (!await VerifyAsync(_stopToken))
                     {
                         return;
                     }
                 }
             }
-            catch (Exception) when (_stop.IsCancellationRequested)
+            catch (Exception) when (_stopToken.IsCancellationRequested)
             {
                 // disposed
             }
@@ -221,6 +277,10 @@ public sealed class PaymentReconciliationSchedulerLease(Func<string> connectionS
             }
         }
 
+        /// <summary>
+        /// Closing twice, or at the same time, is closing once: the second caller returns at once. A usable session is unlocked on its own connection, but only by whoever holds <c>_one</c> after the monitor has ended, so no probe is running and no check can send anything new (they find
+        /// the session disposed); a terminal one, or one whose gate cannot be had in time, is not unlocked at all and its physical connection is closed, which is what lets PostgreSQL release the lock.
+        /// </summary>
         public async ValueTask DisposeAsync()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -235,16 +295,23 @@ public sealed class PaymentReconciliationSchedulerLease(Func<string> connectionS
             }
             catch (Exception)
             {
-                // a monitor that does not end is abandoned: it only reads the session this method closes
+                // a monitor that does not end is abandoned: it sends nothing once the session is disposed
             }
 
-            if (!IsLost)
+            if (!IsLost && Volatile.Read(ref _terminal) == 0)
             {
                 try
                 {
                     if (await _one.WaitAsync(_settings.ProbeTimeout))
                     {
-                        await RunAsync("SELECT pg_advisory_unlock(@key)", CancellationToken.None);
+                        if (!IsLost && Volatile.Read(ref _terminal) == 0)
+                        {
+                            await RunAsync("SELECT pg_advisory_unlock(@key)", CancellationToken.None); // releases the gate when it has ended
+                        }
+                        else
+                        {
+                            _one.Release();
+                        }
                     }
                 }
                 catch (Exception)
@@ -253,9 +320,9 @@ public sealed class PaymentReconciliationSchedulerLease(Func<string> connectionS
                 }
             }
 
+            Terminal();
             await CloseAsync(_connection, _settings.ProbeTimeout);
             _stop.Dispose();
-            Lose();
             _lost.Dispose();
         }
     }
