@@ -15,11 +15,12 @@ using TheBha.Domain.Bookings;
 using TheBha.Domain.Properties;
 using TheBha.Infrastructure.Identity;
 using TheBha.Infrastructure.Persistence;
+using Xunit.Abstractions;
 
 namespace TheBha.IntegrationTests;
 
 [Collection(PostgreSqlCollection.Name)]
-public sealed class BookingHoldConfirmationApiTests(PostgreSqlWebApplicationFactory factory)
+public sealed class BookingHoldConfirmationApiTests(PostgreSqlWebApplicationFactory factory, ITestOutputHelper output)
 {
     private static readonly DateTimeOffset FixedUtc =
         DateTimeOffset.Parse("2026-07-22T18:30:00Z");
@@ -774,7 +775,16 @@ public sealed class BookingHoldConfirmationApiTests(PostgreSqlWebApplicationFact
             // cancellation alone, while the blocker's inventory lock is still
             // held - this cannot be explained by the blocker's lock, since the
             // blocker never acquired the transition lock in the first place.
-            await WaitUntilLockIsAvailableAsync(transitionLock, TimeSpan.FromSeconds(10));
+            // Awaited inside this try: on a timeout the snapshot is written while the blocker's transaction is
+            // still open (its rollback is the finally below), and the original timeout is rethrown unchanged.
+            await WaitWithLockSnapshotAsync(
+                () => WaitUntilLockIsAvailableAsync(transitionLock, TimeSpan.FromSeconds(10)),
+                requestPid,
+                blockerConnection.ProcessID,
+                transitionLock,
+                inventoryLock,
+                text => output.WriteLine(text));
+
             Assert.False(await CanAcquireAdvisoryLockAsync(inventoryLock));
 
             await using var context = factory.CreateDbContext();
@@ -787,6 +797,147 @@ public sealed class BookingHoldConfirmationApiTests(PostgreSqlWebApplicationFact
         {
             await blockerTransaction.RollbackAsync();
         }
+    }
+
+    [Fact]
+    public async Task The_lock_snapshot_tells_a_waiting_backend_from_a_holding_one_and_an_absent_backend_from_an_absent_lock_without_printing_a_key_or_a_statement()
+    {
+        // Two backends and two locks owned by this test (random keys): the stand-in for the request holds the
+        // transition-class lock and parks behind the stand-in for the blocker, which holds the inventory-class lock.
+        var transitionLock = BookingAdvisoryLockKeys.ForHoldTransition(Guid.NewGuid());
+        var inventoryLock = BookingAdvisoryLockKeys.ForInventory(Guid.NewGuid(), Guid.NewGuid(), LocalToday);
+        var unpooled = new NpgsqlConnectionStringBuilder(factory.ConnectionString) { Pooling = false }.ConnectionString;
+        await using var blocker = new NpgsqlConnection(unpooled);
+        await blocker.OpenAsync();
+        await using var blockerTransaction = await blocker.BeginTransactionAsync();
+        await AcquireAdvisoryLockAsync(blocker, inventoryLock, CancellationToken.None);
+        var request = new NpgsqlConnection(unpooled);
+        await request.OpenAsync();
+        var requestPid = request.ProcessID;
+        await request.BeginTransactionAsync();
+        await AcquireAdvisoryLockAsync(request, transitionLock, CancellationToken.None);
+        using var abandon = new CancellationTokenSource();
+        var parked = AcquireAdvisoryLockAsync(request, inventoryLock, abandon.Token);
+        string whileWaiting;
+        try
+        {
+            Assert.Equal(requestPid, await WaitUntilBackendIsBlockedByAsync(blocker.ProcessID, TimeSpan.FromSeconds(10)));
+            whileWaiting = await ObservedLockStateAsync(requestPid, blocker.ProcessID, transitionLock, inventoryLock);
+        }
+        finally
+        {
+            abandon.Cancel();
+        }
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => parked);
+        await request.DisposeAsync();
+        var requestGone = $"request backend {requestPid}: absent from pg_stat_activity";
+        var afterRequestGone = "";
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        while (!afterRequestGone.Contains(requestGone) && DateTimeOffset.UtcNow < deadline)
+        {
+            await Task.Delay(50);
+            afterRequestGone = await ObservedLockStateAsync(requestPid, blocker.ProcessID, transitionLock, inventoryLock);
+        }
+
+        await blockerTransaction.RollbackAsync();
+        var afterBlockerReleased = await ObservedLockStateAsync(requestPid, blocker.ProcessID, transitionLock, inventoryLock);
+
+        // Waiting versus holding: the request waits on the inventory lock and holds the transition one; the blocker the reverse.
+        Assert.Contains($"request backend {requestPid}: state=active wait=Lock/advisory inTransaction=True blockedBy=blocker", whileWaiting);
+        Assert.Contains($"blocker backend {blocker.ProcessID}: state=idle in transaction", whileWaiting);
+        Assert.Contains("inTransaction=True blockedBy=none", whileWaiting.Split(Environment.NewLine)[2]);
+        Assert.Contains("HoldTransition: request=granted blocker=absent", whileWaiting);
+        Assert.Contains("Inventory: request=waiting blocker=granted", whileWaiting);
+        Assert.Contains("other advisory locks of the two backends: 0", whileWaiting);
+        // Absent backend: its locks are "no backend", not "absent"; the blocker's lock is still there.
+        Assert.Contains(requestGone, afterRequestGone);
+        Assert.Contains("HoldTransition: request=n/a(no backend) blocker=absent", afterRequestGone);
+        Assert.Contains("Inventory: request=n/a(no backend) blocker=granted", afterRequestGone);
+        // Absent lock on a present backend: the blocker is still connected, outside any transaction, with nothing locked.
+        Assert.Contains($"blocker backend {blocker.ProcessID}: state=idle ", afterBlockerReleased);
+        Assert.Contains("inTransaction=False blockedBy=none", afterBlockerReleased);
+        Assert.Contains("Inventory: request=n/a(no backend) blocker=absent", afterBlockerReleased);
+        foreach (var text in new[] { whileWaiting, afterRequestGone, afterBlockerReleased })
+        {
+            Assert.StartsWith("Lock snapshot at ", text);
+            foreach (var forbidden in new[]
+            {
+                transitionLock.ToString(), inventoryLock.ToString(), factory.ConnectionString, "SELECT", "pg_advisory", "pg_locks", "ANY(", "Password", "Username", "Host="
+            })
+            {
+                Assert.DoesNotContain(forbidden, text, StringComparison.Ordinal);
+            }
+        }
+    }
+
+    private const int NoSuchBackend = 2_000_000_001; // above any Linux pid, so no backend of the server can be it
+
+    private static async Task ThrowTheOriginalAsync(Exception original)
+    {
+        await Task.Yield();
+        throw original;
+    }
+
+    [Theory]
+    [InlineData("snapshot-taken")]
+    [InlineData("snapshot-cannot-connect")]
+    [InlineData("writer-throws")]
+    public async Task A_timeout_is_rethrown_unchanged_with_its_snapshot_written_to_the_output_even_when_the_snapshot_or_the_writer_fails(string scenario)
+    {
+        var original = new TimeoutException("The confirmation operation did not release the expected advisory lock.");
+        var written = new List<string>();
+        var unreachable = new NpgsqlConnectionStringBuilder(factory.ConnectionString) { Port = 1 };
+        var connection = scenario == "snapshot-cannot-connect" ? unreachable.ConnectionString : null;
+        Action<string> write = scenario == "writer-throws"
+            ? _ => throw new InvalidOperationException("SECRET-WRITER-DOWN")
+            : written.Add;
+        var started = DateTimeOffset.UtcNow;
+
+        var thrown = await Assert.ThrowsAsync<TimeoutException>(
+            () => WaitWithLockSnapshotAsync(() => ThrowTheOriginalAsync(original), NoSuchBackend, NoSuchBackend + 1, 33L, 44L, write, connection));
+
+        Assert.True(DateTimeOffset.UtcNow - started < LockSnapshotBudget + TimeSpan.FromSeconds(3));
+        Assert.Same(original, thrown); // not a new exception: no wrapper, no inner exception, no second throw site of its own
+        Assert.Null(thrown.InnerException);
+        Assert.Equal("The confirmation operation did not release the expected advisory lock.", thrown.Message);
+        Assert.Contains(nameof(ThrowTheOriginalAsync), thrown.StackTrace); // the frame where it was first thrown survives the rethrow
+        Assert.DoesNotContain("SECRET", thrown.ToString());
+        switch (scenario)
+        {
+            case "snapshot-taken":
+                var text = Assert.Single(written); // written on its own, not carried by the exception
+                Assert.StartsWith("Lock snapshot at ", text);
+                Assert.Contains($"request backend {NoSuchBackend}: absent from pg_stat_activity", text);
+                break;
+            case "snapshot-cannot-connect":
+                text = Assert.Single(written);
+                Assert.Contains("snapshot unavailable (", text);
+                foreach (var forbidden in new[] { unreachable.ConnectionString, unreachable.Host!, "Failed to connect", "refused", "Password" })
+                {
+                    Assert.DoesNotContain(forbidden, text, StringComparison.OrdinalIgnoreCase);
+                }
+
+                break;
+            default:
+                Assert.Empty(written); // the writer threw: nothing was recorded, and still the original timeout came out
+                break;
+        }
+    }
+
+    [Fact]
+    public async Task A_wait_that_succeeds_or_fails_for_another_reason_takes_no_snapshot_and_passes_through_untouched()
+    {
+        var written = new List<string>();
+        var unreachable = new NpgsqlConnectionStringBuilder(factory.ConnectionString) { Port = 1 }.ConnectionString;
+
+        await WaitWithLockSnapshotAsync(() => Task.CompletedTask, NoSuchBackend, NoSuchBackend + 1, 33L, 44L, written.Add, unreachable);
+        var other = new InvalidOperationException("another reason");
+        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => WaitWithLockSnapshotAsync(() => ThrowTheOriginalAsync(other), NoSuchBackend, NoSuchBackend + 1, 33L, 44L, written.Add, unreachable));
+
+        Assert.Same(other, thrown);
+        Assert.Empty(written);
     }
 
     [Fact]
@@ -1072,6 +1223,148 @@ public sealed class BookingHoldConfirmationApiTests(PostgreSqlWebApplicationFact
 
         throw new TimeoutException(
             "The confirmation operation did not release the expected advisory lock.");
+    }
+
+    private static readonly TimeSpan LockSnapshotBudget = TimeSpan.FromSeconds(5);
+
+    private static (uint ClassId, uint ObjectId) SplitLockKey(long lockKey) =>
+        ((uint)((ulong)lockKey >> 32), (uint)((ulong)lockKey & uint.MaxValue));
+
+    /// <summary>
+    /// A read-only picture of two known backends and two known advisory locks, taken on a connection of its own within
+    /// <see cref="LockSnapshotBudget"/>. It tells apart a backend that is absent, a lock that is absent from a backend that is
+    /// present, and a snapshot that could not be taken. It prints no key, statement, connection string, token or message,
+    /// and it never throws.
+    /// </summary>
+    private async Task<string> ObservedLockStateAsync(
+        int requestPid,
+        int blockerPid,
+        long transitionLock,
+        long inventoryLock,
+        string? connectionString = null)
+    {
+        var header = $"Lock snapshot at {DateTime.UtcNow:O} (read-only, own connection, {LockSnapshotBudget.TotalSeconds:0} s budget):";
+        try
+        {
+            using var budget = new CancellationTokenSource(LockSnapshotBudget);
+            var builder = new NpgsqlConnectionStringBuilder(connectionString ?? factory.ConnectionString)
+            {
+                Pooling = false,
+                Timeout = 3,
+                CommandTimeout = 3,
+                ApplicationName = "o4-lock-snapshot"
+            };
+            await using var connection = new NpgsqlConnection(builder.ConnectionString);
+            await connection.OpenAsync(budget.Token);
+            var pids = new[] { requestPid, blockerPid };
+
+            var backends = new Dictionary<int, (string State, string Wait, bool InTransaction, int[] BlockedBy)>();
+            await using (var command = connection.CreateCommand())
+            {
+                command.CommandText =
+                    "SELECT pid, coalesce(state, 'none'), coalesce(wait_event_type, 'none') || '/' || coalesce(wait_event, 'none'), " +
+                    "xact_start IS NOT NULL, pg_blocking_pids(pid) FROM pg_stat_activity WHERE pid = ANY(@pids)";
+                command.Parameters.AddWithValue("pids", pids);
+                await using var reader = await command.ExecuteReaderAsync(budget.Token);
+                while (await reader.ReadAsync(budget.Token))
+                {
+                    backends[reader.GetInt32(0)] =
+                        (reader.GetString(1), reader.GetString(2), reader.GetBoolean(3), reader.GetFieldValue<int[]>(4));
+                }
+            }
+
+            var labels = new Dictionary<(uint, uint), string>
+            {
+                [SplitLockKey(transitionLock)] = "HoldTransition",
+                [SplitLockKey(inventoryLock)] = "Inventory"
+            };
+            var locks = new Dictionary<(int, string), string>();
+            var others = 0;
+            await using (var command = connection.CreateCommand())
+            {
+                command.CommandText =
+                    "SELECT pid, classid, objid, granted FROM pg_locks WHERE locktype = 'advisory' AND pid = ANY(@pids)";
+                command.Parameters.AddWithValue("pids", pids);
+                await using var reader = await command.ExecuteReaderAsync(budget.Token);
+                while (await reader.ReadAsync(budget.Token))
+                {
+                    if (labels.TryGetValue((reader.GetFieldValue<uint>(1), reader.GetFieldValue<uint>(2)), out var label))
+                    {
+                        locks[(reader.GetInt32(0), label)] = reader.GetBoolean(3) ? "granted" : "waiting";
+                    }
+                    else
+                    {
+                        others++;
+                    }
+                }
+            }
+
+            string Backend(string who, int pid) => backends.TryGetValue(pid, out var found)
+                ? $"  {who} backend {pid}: state={found.State} wait={found.Wait} inTransaction={found.InTransaction} blockedBy=" +
+                  (found.BlockedBy.Length == 0
+                      ? "none"
+                      : string.Join('+', found.BlockedBy.Select(other => other == requestPid ? "request" : other == blockerPid ? "blocker" : "other")))
+                : $"  {who} backend {pid}: absent from pg_stat_activity";
+            string Lock(int pid, string label) =>
+                locks.TryGetValue((pid, label), out var state) ? state : backends.ContainsKey(pid) ? "absent" : "n/a(no backend)";
+
+            return string.Join(
+                Environment.NewLine,
+                header,
+                Backend("request", requestPid),
+                Backend("blocker", blockerPid),
+                $"  HoldTransition: request={Lock(requestPid, "HoldTransition")} blocker={Lock(blockerPid, "HoldTransition")}",
+                $"  Inventory: request={Lock(requestPid, "Inventory")} blocker={Lock(blockerPid, "Inventory")}",
+                $"  other advisory locks of the two backends: {others}");
+        }
+        catch (Exception exception)
+        {
+            // Only the type name: the message of a failed connection can carry a host, a port or a user.
+            return header + Environment.NewLine + $"  snapshot unavailable ({exception.GetType().Name})";
+        }
+    }
+
+    /// <summary>
+    /// Runs <paramref name="wait"/>. If it times out, writes the lock snapshot through <paramref name="write"/> and rethrows the
+    /// very same timeout (<c>throw;</c>, so message and stack are the original's). Anything else, and a wait that succeeds,
+    /// passes through with no snapshot taken.
+    /// </summary>
+    private async Task WaitWithLockSnapshotAsync(
+        Func<Task> wait,
+        int requestPid,
+        int blockerPid,
+        long transitionLock,
+        long inventoryLock,
+        Action<string> write,
+        string? connectionString = null)
+    {
+        try
+        {
+            await wait();
+        }
+        catch (TimeoutException)
+        {
+            string text;
+            try
+            {
+                text = await ObservedLockStateAsync(requestPid, blockerPid, transitionLock, inventoryLock, connectionString);
+            }
+            catch (Exception exception)
+            {
+                text = $"Lock snapshot unavailable ({exception.GetType().Name})";
+            }
+
+            try
+            {
+                write(text);
+            }
+            catch (Exception)
+            {
+                // A writer that fails (for instance a finished test's output) must not hide the timeout.
+            }
+
+            throw;
+        }
     }
 
     private async Task SeedFixedAsync()
