@@ -36,17 +36,20 @@ public sealed class PaymentReconciliationWorker : BackgroundService
     private readonly Func<PaymentReconciliationCycleState, CancellationToken, Task<PaymentReconciliationCycleResult>> _cycle;
     private readonly ILogger<PaymentReconciliationWorker> _logger;
     private readonly Func<TimeSpan, CancellationToken, Task> _pause;
+    private readonly IPaymentReconciliationSchedulerLease? _lease;
 
+    /// <param name="lease">The right to run cycles (null: the worker runs its cycles with no exclusivity, as P1a did). With one, a cycle runs only while this worker holds it; see <see cref="ExecuteAsync"/>.</param>
     /// <param name="pause">How a wait is made (<see cref="Task.Delay(TimeSpan, CancellationToken)"/> when null): the seam that lets a test decide when a cycle starts.</param>
-    public PaymentReconciliationWorker(PaymentReconciliationCycle cycle, ILogger<PaymentReconciliationWorker> logger, Func<TimeSpan, CancellationToken, Task>? pause = null)
-        : this(Run(cycle), logger, pause)
+    public PaymentReconciliationWorker(PaymentReconciliationCycle cycle, ILogger<PaymentReconciliationWorker> logger, Func<TimeSpan, CancellationToken, Task>? pause = null, IPaymentReconciliationSchedulerLease? lease = null)
+        : this(Run(cycle), logger, pause, lease)
     {
     }
 
     /// <summary>The same worker over any function that answers like <see cref="PaymentReconciliationCycle.RunAsync"/>: the one seam a test needs to script what a cycle answers and to see what state it is given.</summary>
     public PaymentReconciliationWorker(
-        Func<PaymentReconciliationCycleState, CancellationToken, Task<PaymentReconciliationCycleResult>> cycle, ILogger<PaymentReconciliationWorker> logger, Func<TimeSpan, CancellationToken, Task>? pause = null)
+        Func<PaymentReconciliationCycleState, CancellationToken, Task<PaymentReconciliationCycleResult>> cycle, ILogger<PaymentReconciliationWorker> logger, Func<TimeSpan, CancellationToken, Task>? pause = null, IPaymentReconciliationSchedulerLease? lease = null)
     {
+        _lease = lease;
         _cycle = cycle ?? throw new ArgumentNullException(nameof(cycle));
         _logger = logger;
         _pause = pause ?? ((delay, token) => Task.Delay(delay, token));
@@ -58,45 +61,164 @@ public sealed class PaymentReconciliationWorker : BackgroundService
         return cycle.RunAsync;
     }
 
+    /// <summary>
+    /// With a lease (BHA-CHECKOUT-001-RECON-SCHEDULER-EXCLUSIVITY) the worker first asks for the right and holds it across the waits and the cycles; a worker that does not get it (another holds it, or the ask failed) waits <see cref="NormalPause"/> and asks again, and in that time it runs no cycle,
+    /// changes no state, and counts neither a scan fault nor an outage. Each new holding starts from <see cref="PaymentReconciliationCycleState.Empty"/>. The right is checked before every cycle and by the session itself while the worker waits or runs; a lost right cancels the cycle through its token, the cycle and its scopes are
+    /// awaited, a result that comes back after the loss is dropped, and only then does the worker ask again, as a new holder, after a <see cref="NormalPause"/>. A stop cancels the cycle, awaits it and only then lets go of the session.
+    /// </summary>
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var state = PaymentReconciliationCycleState.Empty;
         var delay = NormalPause;
         FaultChain? chain = null;
-        while (!stoppingToken.IsCancellationRequested)
+        IPaymentReconciliationSchedulerSession? session = null;
+        var asked = false;
+        try
         {
-            try
+            while (!stoppingToken.IsCancellationRequested)
             {
-                await _pause(delay, stoppingToken);
-            }
-            catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
-            {
-                // A wait that fails while the host runs is not a stop and cannot be told to try again without a loop that spins: the worker ends here, with no cycle and no second wait.
-                _logger.LogError("{Reason} while the payment reconciliation worker waited: the worker ends and no cycle is started.", exception.GetType().Name);
-                return;
-            }
-            catch (Exception)
-            {
-                return; // a stop, whatever the wait was wrapped in
-            }
+                if (_lease is not null && session is null)
+                {
+                    if (asked && !await WaitAsync(NormalPause, stoppingToken))
+                    {
+                        return;
+                    }
 
-            try
-            {
-                stoppingToken.ThrowIfCancellationRequested();
-                (state, delay, chain) = await RunCycleAsync(state, chain, stoppingToken);
+                    asked = true;
+                    session = await AcquireAsync(_lease, stoppingToken);
+                    if (session is null)
+                    {
+                        continue; // contended, failed or stopped: nothing ran and nothing changed
+                    }
+
+                    (state, delay, chain) = (PaymentReconciliationCycleState.Empty, NormalPause, null);
+                }
+
+                using var holding = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, session?.Lost ?? CancellationToken.None);
+                try
+                {
+                    await _pause(delay, holding.Token);
+                }
+                catch (Exception) when (stoppingToken.IsCancellationRequested)
+                {
+                    return; // a stop, whatever the wait was wrapped in
+                }
+                catch (Exception) when (session is { IsLost: true })
+                {
+                    // the right was lost while the worker waited
+                }
+                catch (Exception exception)
+                {
+                    // A wait that fails while the host runs is not a stop and cannot be told to try again without a loop that spins: the worker ends here, with no cycle and no second wait.
+                    _logger.LogError("{Reason} while the payment reconciliation worker waited: the worker ends and no cycle is started.", exception.GetType().Name);
+                    return;
+                }
+
+                try
+                {
+                    if (session is not null && !session.IsLost)
+                    {
+                        await session.VerifyAsync(stoppingToken);
+                    }
+
+                    if (session is { IsLost: false } or null)
+                    {
+                        stoppingToken.ThrowIfCancellationRequested();
+                        var next = await RunCycleAsync(state, chain, holding.Token);
+                        if (session is not { IsLost: true })
+                        {
+                            (state, delay, chain) = (next.State, next.Delay, next.Chain);
+                            next.Log();
+                            continue;
+                        }
+                    }
+                }
+                catch (Exception) when (stoppingToken.IsCancellationRequested)
+                {
+                    return; // a stop, whatever the exception was wrapped in: the state of the cycle that was running is the one it was given
+                }
+                catch (Exception) when (session is { IsLost: true })
+                {
+                    // cancelled by the loss of the right: nothing of it is applied
+                }
+                catch (Exception exception)
+                {
+                    _logger.LogWarning("{Reason} in the payment reconciliation worker; the next cycle tries again.", exception.GetType().Name); // not expected: a cycle classifies its own failures
+                    continue;
+                }
+
+                // only a lost right gets here: the cycle (if one ran) has left with its scopes, and its result, if any, was dropped
+                _logger.LogWarning("The payment reconciliation scheduler right was lost: the cycle was cancelled and its result is not applied; the worker asks again as a new holder.");
+                await ReleaseAsync(session);
+                session = null;
             }
-            catch (Exception) when (stoppingToken.IsCancellationRequested)
-            {
-                return; // a stop, whatever the exception was wrapped in: the state of the cycle that was running is the one it was given
-            }
-            catch (Exception exception)
-            {
-                _logger.LogWarning("{Reason} in the payment reconciliation worker; the next cycle tries again.", exception.GetType().Name); // not expected: a cycle classifies its own failures
-            }
+        }
+        finally
+        {
+            await ReleaseAsync(session); // after the cycle and its scopes have left, on every way out
         }
     }
 
-    private async Task<(PaymentReconciliationCycleState State, TimeSpan Delay, FaultChain? Chain)> RunCycleAsync(
+    private async Task<bool> WaitAsync(TimeSpan delay, CancellationToken stoppingToken)
+    {
+        try
+        {
+            await _pause(delay, stoppingToken);
+            return true;
+        }
+        catch (Exception) when (stoppingToken.IsCancellationRequested)
+        {
+            return false;
+        }
+        catch (Exception exception)
+        {
+            _logger.LogError("{Reason} while the payment reconciliation worker waited: the worker ends and no cycle is started.", exception.GetType().Name);
+            return false;
+        }
+    }
+
+    private async Task<IPaymentReconciliationSchedulerSession?> AcquireAsync(IPaymentReconciliationSchedulerLease lease, CancellationToken stoppingToken)
+    {
+        try
+        {
+            var session = await lease.TryAcquireAsync(stoppingToken);
+            if (session is null)
+            {
+                _logger.LogDebug("Another session holds the payment reconciliation scheduler right: no cycle, the next try is in {WaitSeconds} s.", NormalPause.TotalSeconds);
+            }
+
+            return session;
+        }
+        catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("{Reason} while the payment reconciliation worker asked for the scheduler right: no cycle is run, the next try is in {WaitSeconds} s.", exception.GetType().Name, NormalPause.TotalSeconds);
+            return null;
+        }
+        catch (Exception)
+        {
+            return null; // a stop
+        }
+    }
+
+    private async Task ReleaseAsync(IPaymentReconciliationSchedulerSession? session)
+    {
+        if (session is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await session.DisposeAsync();
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning("{Reason} while the payment reconciliation worker let go of its scheduler session.", exception.GetType().Name);
+        }
+    }
+
+    /// <summary>The state, the wait and the chain after a cycle, and the log of its answer: the caller writes it only for a result it applies (a result dropped after the loss of the right is not logged as if its wait were taken).</summary>
+    private async Task<(PaymentReconciliationCycleState State, TimeSpan Delay, FaultChain? Chain, Action Log)> RunCycleAsync(
         PaymentReconciliationCycleState state, FaultChain? chain, CancellationToken stoppingToken)
     {
         PaymentReconciliationCycleResult result;
@@ -111,15 +233,14 @@ public sealed class PaymentReconciliationWorker : BackgroundService
             _logger.LogWarning(
                 "{Reason} out of the payment reconciliation cycle: the state is kept; {Faults} faults in a row at this position, next wait {WaitSeconds} s ({Why}).",
                 exception.GetType().Name, faulted.Count, delay.TotalSeconds, delay == LongPause ? "faults" : "none");
-            return (state, delay, faulted);
+            return (state, delay, faulted, () => { });
         }
 
         var next = ChainAfter(result, chain);
         var faultsLong = next is { Count: >= FaultsBeforeLongPause };
         var gatewayDown = GatewayIsDown(result);
         var wait = faultsLong || gatewayDown ? LongPause : NormalPause;
-        Log(result, next?.Count ?? 0, wait, faultsLong, gatewayDown);
-        return (result.State, wait, next);
+        return (result.State, wait, next, () => Log(result, next?.Count ?? 0, wait, faultsLong, gatewayDown));
     }
 
     /// <summary>

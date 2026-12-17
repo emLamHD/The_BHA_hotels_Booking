@@ -313,6 +313,7 @@ public static class BookingAdvisoryLockKeys
     private const string ReservationUnitNamespace = "thebha:pms:reservation-unit:v1:";
     private const string RoomTypeInventoryScopeNamespace = "thebha:pms:roomtype-inventory-scope:v1:";
     private const string WebsiteSettingsNamespace = "thebha:website:settings:v1";
+    private const string PaymentReconciliationSchedulerNamespace = "thebha:payment:reconciliation-scheduler:v1";
 
     public static long ForIdempotency(string idempotencyKeyHash) =>
         HashToInt64(IdempotencyNamespace + idempotencyKeyHash);
@@ -415,6 +416,12 @@ public static class BookingAdvisoryLockKeys
     /// It shares no class with the booking locks above: no website path takes a booking lock and none takes both.
     /// </summary>
     public static long ForWebsiteSettings() => HashToInt64(WebsiteSettingsNamespace);
+
+    /// <summary>
+    /// BHA-CHECKOUT-001-RECON-SCHEDULER-EXCLUSIVITY: the SESSION lock (<c>pg_try_advisory_lock</c>, never the transaction one) that says which worker may run reconciliation cycles. One fixed key of its own namespace: no money-path
+    /// lock shares it and no money-path transaction ever asks for it, so holding it for hours cannot take part in a lock cycle.
+    /// </summary>
+    public static long ForPaymentReconciliationScheduler() => HashToInt64(PaymentReconciliationSchedulerNamespace);
 
     private static long HashToInt64(string value)
     {
