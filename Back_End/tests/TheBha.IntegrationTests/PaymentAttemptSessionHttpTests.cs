@@ -817,6 +817,79 @@ public sealed partial class PaymentAttemptHttpTests
         }
     }
 
+    private sealed class SyntheticServerFailure(string message) : Exception(message);
+
+    private sealed class SyntheticControlFailure(string message) : Exception(message);
+
+    /// <summary>
+    /// Validates the collector itself, not a historical failure: a valid request makes the fake gateway throw a synthetic exception, the host's own error handler turns it into the 500 and logs it, and the collector's summary is read
+    /// for the response's trace id. A second valid request of the same attempt fails with another exception type, so a summary that mixed the two requests' logs would show it.
+    /// </summary>
+    [Fact]
+    public async Task The_failure_collector_ties_each_synthetic_server_exception_to_the_500_it_made_and_keeps_every_marker_out_of_its_summary()
+    {
+        await SeedAsync();
+        var failures = new ServerFailureCollector();
+        var logs = new CapturingLoggerProvider(); // an independent witness that the marker really reached the host's logs
+        using var hosted = PayHostWith(more: builder => builder.ConfigureLogging(logging => logging.AddProvider(failures).AddProvider(logs)));
+        using var client = hosted.Host.CreateClient();
+        var markerA = "MARKER-" + Guid.NewGuid().ToString("N");
+        var markerB = "MARKER-" + Guid.NewGuid().ToString("N");
+        Exception next = new SyntheticServerFailure(markerA);
+        hosted.Fake.BeforeCreate = _ => throw next;
+        var token = NewToken();
+        var key = NewKey();
+
+        var first = await PostJsonAsync(client, key, token);
+        next = new SyntheticControlFailure(markerB);
+        var second = await PostJsonAsync(client, key, token); // a replay of the same attempt: Tx B asks the gateway again, under a request and a trace of its own
+
+        Assert.Equal([HttpStatusCode.InternalServerError, HttpStatusCode.InternalServerError], [first.Response.StatusCode, second.Response.StatusCode]);
+        Assert.True(first.Json.TryGetProperty("traceId", out var traceElementA), "The first 500 body carries no traceId.");
+        Assert.True(second.Json.TryGetProperty("traceId", out var traceElementB), "The second 500 body carries no traceId.");
+        var traceA = traceElementA.GetString()!;
+        var traceB = traceElementB.GetString()!;
+        Assert.NotEqual(traceA, traceB);
+        var logged = string.Join('\n', logs.Messages);
+        Assert.Contains(markerA, logged);
+        Assert.Contains(markerB, logged);
+        Assert.DoesNotContain("MARKER-", first.Json.GetRawText() + second.Json.GetRawText());
+        var typeA = typeof(SyntheticServerFailure).FullName!;
+        var typeB = typeof(SyntheticControlFailure).FullName!;
+        var reference = await AttemptAsync("ProviderReference");
+
+        var both = failures.Summarize([(first.Response.StatusCode, first.Json), (second.Response.StatusCode, second.Json)]).Split(Environment.NewLine);
+        var (header, one, two, rest) = (both[0], both[1..3], both[3..5], both[5..]);
+        Assert.StartsWith("Server-side diagnostics", header);
+        Assert.Equal(("response #1:", "exception:"), (one[0][..12], one[1].TrimStart()[..10]));
+        Assert.Contains("status=500", one[0]);
+        Assert.Contains($"traceId={traceA}", one[0]);
+        Assert.Contains("pairedExceptions=1", one[0]);
+        Assert.Contains(typeA, one[1]);
+        Assert.DoesNotContain(typeB, one[0] + one[1]);
+        Assert.Contains($"traceId={traceB}", two[0]);
+        Assert.Contains("pairedExceptions=1", two[0]);
+        Assert.Contains(typeB, two[1]);
+        Assert.DoesNotContain(typeA, two[0] + two[1]);
+        Assert.Equal(["exceptions logged by the host that no response could be paired with: 0"], rest);
+
+        // Asked about the first response only, the second request's exception must stay out of the first response's lines and appear only as an unpaired one.
+        var alone = failures.Summarize([(first.Response.StatusCode, first.Json)]).Split(Environment.NewLine);
+        Assert.Contains(typeA, alone[2]);
+        Assert.DoesNotContain(typeB, string.Join('\n', alone[..3]));
+        Assert.Equal("exceptions logged by the host that no response could be paired with: 1", alone[3]);
+        Assert.Contains(typeB, alone[4]);
+        Assert.Equal(5, alone.Length);
+
+        foreach (var summary in new[] { string.Join('\n', both), string.Join('\n', alone) })
+        {
+            foreach (var forbidden in new[] { markerA, markerB, "MARKER-", key, token, reference, ContactEmail, "Guest Name", "+84 123 4567", Factory.ConnectionString, "Password", "Username", "Host=", "INSERT", "SELECT", "UPDATE" })
+            {
+                Assert.DoesNotContain(forbidden, summary, StringComparison.Ordinal);
+            }
+        }
+    }
+
     /// <summary>
     /// Diagnostics for the concurrent create test only: keeps, per logged exception, its trace/request id, the type chain, the SQLSTATE when a database exception is in it and a few frame names, so a failing run says which request met which exception.
     /// It keeps no message, SQL, parameter, header, cookie, key or token, and it pairs an exception to a response only by the trace id the response itself carries.
