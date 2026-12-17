@@ -88,6 +88,24 @@ public sealed class PaymentReconciliationCycleState
     }
 
     /// <summary>
+    /// The slot an item the retry phase faulted on is put off: when an active slot is still EXACTLY <paramref name="faulted"/> its due time becomes the later of its own and <paramref name="notBeforeUtc"/>; candidate, group, counter and place are kept. Anything else (no such slot,
+    /// or one the scan changed meanwhile) leaves the state as it is. No slot is added and no exhausted mark is made.
+    /// </summary>
+    public PaymentReconciliationCycleState Defer(PaymentReconciliationRetryItem faulted, DateTimeOffset notBeforeUtc)
+    {
+        ArgumentNullException.ThrowIfNull(faulted);
+        var at = Retries.ToList().FindIndex(item => item == faulted);
+        if (at < 0 || faulted.DueAtUtc >= notBeforeUtc)
+        {
+            return this;
+        }
+
+        var active = Retries.ToList();
+        active[at] = faulted with { DueAtUtc = notBeforeUtc };
+        return new(Continuation, active, Exhausted);
+    }
+
+    /// <summary>
     /// The entries of finished scan pages, in order. An outcome with no retry removes the slot of that attempt. A candidate with no slot gets a new item with 0 retries done (the scan itself is not a retry), unless the cap is reached (then it is counted as rejected);
     /// a candidate that differs from the one holding the slot (the attempt changed) replaces it, an exhausted mark included, with a new item; an equal candidate keeps its due time and counter and only takes the group of the new outcome, becoming an exhausted
     /// mark when its counter is already past that group's table; an equal candidate that is exhausted keeps its mark.
@@ -180,7 +198,8 @@ public sealed record PaymentReconciliationCycleResult(
 /// cancelled (raised), the hard budget is used or the soft budget is used (the hard one first); the continuation and the exhausted marks are then kept and the retry updates that were accepted are returned. The caller's token goes to both phases as it is; the budgets
 /// reach them as durations, not as a token, so a page that finished before the deadline is returned with the cursor the scan contract gives. A deadline is a cooperative cancellation.
 /// <para>
-/// State. A retry phase that faulted keeps the updates it finished, reports the failure and the scan still runs when it has budget. Only entries of scan pages that FINISHED are admitted, in page and entry order (see <see cref="PaymentReconciliationCycleState.Admit"/>);
+/// State. A retry phase that faulted keeps the updates it finished, reports the failure and the scan still runs when it has budget. The item it faulted on (<see cref="PaymentReconciliationRetryPhaseResult.FaultedItem"/>) is put off by <see cref="RetryFaultDeferral"/> from the moment the cycle handles the failure
+/// (<see cref="PaymentReconciliationCycleState.Defer"/>, after the updates are applied, whether the scan runs or not): same candidate, group, counter and slot, a later due time, no exhausted mark. The scan does not skip that candidate and does not move its cursor for it. Only entries of scan pages that FINISHED are admitted, in page and entry order (see <see cref="PaymentReconciliationCycleState.Admit"/>);
 /// a page that failed or was stopped contributes none and moves no cursor. The slots whose window has ended are dropped before the retry phase and after the scan. A short or empty page ends the pass: its entries are handled first, then the expired slots are dropped, the exhausted
 /// marks are cleared, the active retries stay and the continuation is null. The <c>AsOfUtc</c> of a pass is read on the clock when a call starts the scan of a NEW pass, and kept by the continuation for every later call; a scan that did not run, or stopped before its first page,
 /// leaves the continuation as it was. A cancellation of the caller is raised (it wins when a budget ends at the same time): the caller keeps the state it handed in, what a lookup committed stays, and the replay goes through the lookup and the idempotent money path. Nothing here
@@ -198,6 +217,9 @@ public sealed class PaymentReconciliationCycle(PaymentReconciliationRetryFirstPh
 
     public static readonly TimeSpan Deadline = TimeSpan.FromSeconds(180);
 
+    /// <summary>How long an item is put off after the retry phase faulted on it (an unexpected failure, not an outcome of the lookup: those follow the retry tables).</summary>
+    public static readonly TimeSpan RetryFaultDeferral = TimeSpan.FromMinutes(10);
+
     public async Task<PaymentReconciliationCycleResult> RunAsync(PaymentReconciliationCycleState state, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(state);
@@ -211,6 +233,11 @@ public sealed class PaymentReconciliationCycle(PaymentReconciliationRetryFirstPh
         working = working.Apply(retry);
 
         cancellationToken.ThrowIfCancellationRequested();
+        if (retry.FaultedItem is { } faulted)
+        {
+            working = working.Defer(faulted, clock.GetUtcNow() + RetryFaultDeferral);
+        }
+
         if (breaker.IsOpen)
         {
             return new(working, retry, null, PaymentReconciliationCycleScanSkip.OutageBreakerOpen, 0, true);

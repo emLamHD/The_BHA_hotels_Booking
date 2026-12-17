@@ -101,12 +101,18 @@ public enum PaymentReconciliationRetryPhaseEnd
     /// <summary>The outage breaker of the cycle opened on the answer of the last update (or was open already): no further item is started, the items not run keep their due time and counter, and the caller does not start the scan.</summary>
     OutageBreakerOpened,
 
-    /// <summary>An item failed with something that is neither the caller's cancellation nor a budget. <see cref="PaymentReconciliationRetryPhaseResult.Failure"/> is that exception; that item and the later ones were not changed.</summary>
+    /// <summary>An item failed with something that is neither the caller's cancellation nor a budget (making its scope, resolving the lookup, the lookup, releasing the scope). <see cref="PaymentReconciliationRetryPhaseResult.Failure"/> is that exception and
+    /// <see cref="PaymentReconciliationRetryPhaseResult.FaultedItem"/> the item; that item is not in the updates, it and the later ones were not changed, and nothing was retried inline.</summary>
     Faulted
 }
 
-/// <summary>What one phase did: the items it FINISHED asking, in the order run, with the change to make to each; the reason it stopped; the failure when there was one. Items not in <see cref="Updates"/> are as they were.</summary>
-public sealed record PaymentReconciliationRetryPhaseResult(PaymentReconciliationRetryPhaseEnd End, IReadOnlyList<PaymentReconciliationRetryUpdate> Updates, Exception? Failure = null);
+/// <summary>
+/// What one phase did: the items it FINISHED asking, in the order run, with the change to make to each; the reason it stopped; the failure when there was one. Items not in <see cref="Updates"/> are as they were.
+/// <see cref="FaultedItem"/> is set only with <see cref="PaymentReconciliationRetryPhaseEnd.Faulted"/>: the item, exactly as it was handed in, that was being handled when the unexpected failure came. It is never one of the updates and never counted by the outage breaker;
+/// what to do with it (the cycle puts it off) is the caller's.
+/// </summary>
+public sealed record PaymentReconciliationRetryPhaseResult(
+    PaymentReconciliationRetryPhaseEnd End, IReadOnlyList<PaymentReconciliationRetryUpdate> Updates, Exception? Failure = null, PaymentReconciliationRetryItem? FaultedItem = null);
 
 /// <summary>
 /// BHA-CHECKOUT-001 active reconciliation, fifth part (scheduler preflight #233 §6, ADR 0012 D5.3): the RETRY-FIRST phase of one cycle, as a single call. The caller hands in the retry list it owns; the phase runs the due items one after the other, at most
@@ -115,7 +121,8 @@ public sealed record PaymentReconciliationRetryPhaseResult(PaymentReconciliation
 /// clearing when a pass changes are the integration slice's; the phase knows no cursor and no <c>AsOfUtc</c> and is independent of <see cref="PaymentReconciliationScanCycle"/>.
 /// <para>
 /// A retry counts only when it came back with a result, its scope was released AND the hard deadline had not passed when its result was handled: the counter of that item goes up by one and the next delay is chosen from the new outcome. A retry that was stopped
-/// (the budget, the caller), came back after the hard deadline or failed counts for nothing: the item keeps its due time and counter and is replayed by a later phase, which the idempotent money path makes safe. A failure other than a cancellation ends the phase with the exception reported and nothing retried inline.
+/// (the budget, the caller), came back after the hard deadline or failed counts for nothing: the item keeps its due time and counter and is replayed by a later phase, which the idempotent money path makes safe. A failure other than a cancellation or a budget ends the phase with the exception
+/// reported, the item named as <see cref="PaymentReconciliationRetryPhaseResult.FaultedItem"/> and nothing retried inline. A failure that comes once the hard deadline has been reached (a timer that has not reported yet included) is a budget stop, not a fault.
 /// </para>
 /// <para>
 /// Time. "Due" is read once on <see cref="TimeProvider.GetUtcNow"/> when the phase starts, and the next delay runs from the moment a result is handled; the budgets are measured on the monotonic <see cref="TimeProvider.GetTimestamp"/>. The phase has its own
@@ -187,7 +194,7 @@ public sealed class PaymentReconciliationRetryFirstPhase(IServiceScopeFactory sc
                 cancellationToken.ThrowIfCancellationRequested(); // the caller's own cancellation, whatever it was wrapped in
                 throw;
             }
-            catch (Exception) when (budget.IsCancellationRequested)
+            catch (Exception) when (budget.IsCancellationRequested || clock.GetElapsedTime(begun) >= hard)
             {
                 cancellationToken.ThrowIfCancellationRequested(); // a cancellation of the caller reported while the scope was released still wins
                 return Stopped(hardIsParents); // the stopped item counts for nothing: same due time, same counter
@@ -195,7 +202,7 @@ public sealed class PaymentReconciliationRetryFirstPhase(IServiceScopeFactory sc
             catch (Exception exception)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                return new PaymentReconciliationRetryPhaseResult(PaymentReconciliationRetryPhaseEnd.Faulted, updates, exception);
+                return new PaymentReconciliationRetryPhaseResult(PaymentReconciliationRetryPhaseEnd.Faulted, updates, exception, item);
             }
 
             // The scope is released and the answer is whole: only now can the retry count, and not for a caller that has been cancelled.

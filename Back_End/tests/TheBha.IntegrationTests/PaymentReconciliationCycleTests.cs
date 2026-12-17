@@ -467,8 +467,8 @@ public sealed partial class PaymentReconciliationPageRunnerTests
         Assert.Equal(PaymentReconciliationScanCycleEnd.PassFinished, result.Scan!.End);
         var wall = rig.Clock.Wall!.Value;
         Assert.Equal(
-            [Item(rig.Candidates[0], Unavailable, wall + TimeSpan.FromMinutes(2), 1), second, Item(rig.Candidates[2], Unavailable, wall + Soon)],
-            result.State.Retries); // the finished one moved on, the other stayed, the scan found both again and changed neither, and it admitted the third with no retry done
+            [Item(rig.Candidates[0], Unavailable, wall + TimeSpan.FromMinutes(2), 1), second with { DueAtUtc = wall + PaymentReconciliationCycle.RetryFaultDeferral }, Item(rig.Candidates[2], Unavailable, wall + Soon)],
+            result.State.Retries); // the finished one moved on, the faulted one stayed (since the fault deferral: put off ten minutes, counter and group kept), the scan found both again and changed neither, and it admitted the third with no retry done
         Assert.Equal(["ref_0", "ref_0", "ref_1", "ref_2"], rig.Gateway.Calls);
     }
 
