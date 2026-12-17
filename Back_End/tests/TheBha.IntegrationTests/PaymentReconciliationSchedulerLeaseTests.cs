@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using TheBha.Infrastructure.Persistence;
 
@@ -31,13 +32,13 @@ public sealed class PaymentReconciliationSchedulerLeaseTests(PostgreSqlWebApplic
     }
 
     /// <summary>The scheduler sessions, read until the count is the <paramref name="expected"/> one or three seconds have passed: PostgreSQL removes a closed backend a moment after the socket closes.</summary>
-    private async Task<long> SessionsAsync(long expected)
+    private async Task<long> SessionsAsync(long expected, TimeSpan? limit = null)
     {
         var clock = System.Diagnostics.Stopwatch.StartNew();
         while (true)
         {
             var count = await ScalarAsync<long>($"SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND application_name = '{PaymentReconciliationSchedulerLease.ApplicationName}'");
-            if (count == expected || clock.Elapsed > TimeSpan.FromSeconds(3))
+            if (count == expected || clock.Elapsed > (limit ?? TimeSpan.FromSeconds(3)))
             {
                 return count;
             }
@@ -69,6 +70,9 @@ public sealed class PaymentReconciliationSchedulerLeaseTests(PostgreSqlWebApplic
         private readonly List<TcpClient> _clients = [];
         private readonly StringBuilder _sent = new();
         private readonly List<(TcpClient To, byte[] Bytes)> _held = [];
+        private readonly TaskCompletionSource _heldArrived = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private volatile string? _holdAfter;
+        private readonly SemaphoreSlim _accepted = new(0);
 
         public Relay(string host, int port)
         {
@@ -86,6 +90,7 @@ public sealed class PaymentReconciliationSchedulerLeaseTests(PostgreSqlWebApplic
                         _clients.Add(upstream);
                     }
 
+                    _accepted.Release();
                     _ = Pump(client, upstream, toServer: true);
                     _ = Pump(upstream, client, toServer: false);
                 }
@@ -95,6 +100,15 @@ public sealed class PaymentReconciliationSchedulerLeaseTests(PostgreSqlWebApplic
         public bool Blackhole { get; set; }
 
         public bool Hold { get; set; }
+
+        /// <summary>Completes when PostgreSQL's answer to the statement chosen by <see cref="HoldAnswerTo"/> has reached the relay and is being kept: the statement has run.</summary>
+        public Task HeldArrived => _heldArrived.Task;
+
+        /// <summary>From the moment a client sends a statement that contains <paramref name="text"/>, what PostgreSQL answers is kept. Armed BEFORE that statement is forwarded, so its answer cannot slip past.</summary>
+        public void HoldAnswerTo(string text) => _holdAfter = text;
+
+        /// <summary>Completes once for every connection a client has opened through the relay, in order: how a test knows that the driver opened another one (a cancel request is a connection of its own).</summary>
+        public Task NextConnectionAsync() => _accepted.WaitAsync();
 
         public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
 
@@ -147,9 +161,16 @@ public sealed class PaymentReconciliationSchedulerLeaseTests(PostgreSqlWebApplic
 
                     if (toServer)
                     {
+                        var text = Encoding.Latin1.GetString(buffer, 0, read);
                         lock (_sent)
                         {
-                            _sent.Append(Encoding.Latin1.GetString(buffer, 0, read));
+                            _sent.Append(text);
+                        }
+
+                        if (_holdAfter is { } armed && text.Contains(armed, StringComparison.Ordinal))
+                        {
+                            _holdAfter = null;
+                            Hold = true;
                         }
                     }
 
@@ -164,6 +185,8 @@ public sealed class PaymentReconciliationSchedulerLeaseTests(PostgreSqlWebApplic
                         {
                             _held.Add((to, buffer.AsSpan(0, read).ToArray()));
                         }
+
+                        _heldArrived.TrySetResult();
 
                         continue;
                     }
@@ -501,5 +524,135 @@ public sealed class PaymentReconciliationSchedulerLeaseTests(PostgreSqlWebApplic
         Assert.Equal(1, commands.Count(command => command.Contains("pg_advisory_unlock")));
         Assert.Equal(seen, commands.Count);
         await AssertClosedForRealAsync();
+    }
+
+    // ---------- abandoned acquire: the lock was granted, the answer was not yet delivered, the caller left ----------
+    // Two ways the ask can end, and each has its own test. (1) The driver gives up on the command it was cancelled in and closes the connection: no holder ever exists. (2) The answer arrives while the driver's cancel callback is still running: the ask succeeds
+    // AFTER the caller was told it was cancelled, and only TryAcquireAsync's own cleanup stands between that holder and a lock nobody serves. The second is ordered by a wire event, not by time: the driver's cancel request is a connection of its own.
+
+    private static PaymentReconciliationSchedulerSettings Abandoned(ConcurrentQueue<string> commands) =>
+        new(TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(1), null, commands.Enqueue); // no probe ever runs; a 1 s timeout keeps the driver's own wait short
+
+    /// <summary>PostgreSQL has run <c>pg_try_advisory_lock</c> for the ask's backend and the relay keeps the answer: the lock is granted, seen from a connection of the test, and nothing has reached the caller.</summary>
+    private async Task AssertGrantedButNotAnsweredAsync(Relay relay)
+    {
+        await relay.NextConnectionAsync().WaitAsync(FailSafe); // the ask's own connection
+        await relay.HeldArrived.WaitAsync(FailSafe); // the statement has run
+        Assert.Equal((1L, 1L), (await SessionsAsync(1), await SchedulerLocksAsync()));
+    }
+
+    private async Task AssertNothingLeftAsync()
+    {
+        Assert.Equal(0L, await SessionsAsync(0, FailSafe));
+        Assert.Equal(0L, await SchedulerLocksAsync());
+        await using var contender = await Lease().TryAcquireAsync(CancellationToken.None);
+        Assert.NotNull(contender); // a contender gets the right
+        Assert.Equal((1L, 1L), (await SessionsAsync(1), await SchedulerLocksAsync()));
+    }
+
+    [Fact]
+    public async Task An_ask_the_caller_left_while_its_answer_is_held_throws_the_cancellation_and_the_driver_closes_the_session_so_that_no_holder_exists_and_a_contender_gets_the_right()
+    {
+        var commands = new ConcurrentQueue<string>();
+        var (host, port) = Upstream();
+        using var relay = new Relay(host, port);
+        relay.HoldAnswerTo("pg_try_advisory_lock");
+        using var cancellation = new CancellationTokenSource();
+        var asking = Lease(Abandoned(commands), ThroughRelay(relay)).TryAcquireAsync(cancellation.Token);
+        await AssertGrantedButNotAnsweredAsync(relay); // 1: granted
+
+        var cancelling = Task.Run(cancellation.Cancel); // 2: the caller leaves; the driver's cancel callback holds this call until the held answer gives up
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => asking.WaitAsync(FailSafe));
+        await cancelling;
+        Assert.True(relay.Hold); // the answer was never released: this is the first of the two endings
+
+        Assert.Equal(0L, await SessionsAsync(0, FailSafe)); // 3 and 4: the ask ended, the session and the lock are gone
+        Assert.Empty(commands); // no holder was ever handed over: no probe, no work, no unlock
+        Assert.DoesNotContain("pg_advisory_unlock", relay.Sent);
+        await AssertNothingLeftAsync(); // 5
+    }
+
+    [Fact]
+    public async Task An_ask_that_succeeds_after_the_caller_was_told_it_is_cancelled_is_closed_by_the_asks_own_cleanup_and_never_serves_anybody()
+    {
+        for (var attempt = 1; attempt <= 20; attempt++)
+        {
+            var commands = new ConcurrentQueue<string>();
+            var (host, port) = Upstream();
+            using var relay = new Relay(host, port);
+            relay.HoldAnswerTo("pg_try_advisory_lock");
+            using var cancellation = new CancellationTokenSource();
+            var asking = Lease(Abandoned(commands), ThroughRelay(relay)).TryAcquireAsync(cancellation.Token);
+            await AssertGrantedButNotAnsweredAsync(relay); // 1: granted
+
+            var cancelling = Task.Run(cancellation.Cancel); // 2: the caller leaves
+            await relay.NextConnectionAsync().WaitAsync(FailSafe); // the driver's cancel request is on the wire and its callback still waits for the answer
+            await relay.ReleaseHeld(); // 3: the answer arrives late, so the command can end with the lock granted
+
+            IPaymentReconciliationSchedulerSession? served = null;
+            var cancelled = false;
+            try
+            {
+                served = await asking.WaitAsync(FailSafe);
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled = true;
+            }
+
+            await cancelling;
+            if (!cancelled)
+            {
+                // The ask won the race against the cancellation and the caller was given the holder: that is not an abandoned ask. Close it and look again.
+                await served!.DisposeAsync();
+                Assert.Equal(0L, await SessionsAsync(0, FailSafe));
+                continue;
+            }
+
+            Assert.Equal(0L, await SessionsAsync(0, FailSafe)); // 4: the late holder was disposed by the cleanup: session and lock are gone
+            Assert.Equal(["SELECT pg_advisory_unlock(@key)"], commands.ToArray()); // one unlock, no probe, nothing else
+            Assert.Equal(1, Occurrences(relay.Sent, "pg_advisory_unlock")); // and it reached the wire
+            await AssertNothingLeftAsync(); // 5
+            return;
+        }
+
+        Assert.Fail("In twenty tries the ask never ended after the cancellation: the late-success ending was not reached.");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_worker_stopped_while_its_acquire_is_abandoned_runs_no_cycle_and_leaves_no_session_or_lock(bool answerArrivesLate)
+    {
+        var commands = new ConcurrentQueue<string>();
+        var cycles = 0;
+        var (host, port) = Upstream();
+        using var relay = new Relay(host, port);
+        relay.HoldAnswerTo("pg_try_advisory_lock");
+        using var worker = new PaymentReconciliationWorker(
+            (_, _) =>
+            {
+                Interlocked.Increment(ref cycles);
+                throw new InvalidOperationException("a cycle ran");
+            },
+            NullLogger<PaymentReconciliationWorker>.Instance,
+            (_, token) => Task.Delay(Timeout.InfiniteTimeSpan, token),
+            Lease(Abandoned(commands), ThroughRelay(relay)));
+        await worker.StartAsync(CancellationToken.None); // the worker's first ask is immediate
+        await AssertGrantedButNotAnsweredAsync(relay); // 1: granted, the worker has been told nothing
+
+        var stopping = Task.Run(() => worker.StopAsync(CancellationToken.None)); // 2: the host stops
+        if (answerArrivesLate)
+        {
+            await relay.NextConnectionAsync().WaitAsync(FailSafe); // the driver's cancel request is on the wire
+            await relay.ReleaseHeld(); // 3: the answer arrives late
+        }
+
+        await stopping.WaitAsync(FailSafe);
+
+        Assert.Equal(0, Volatile.Read(ref cycles)); // no cycle ran from the abandoned ask
+        Assert.Equal(0L, await SessionsAsync(0, FailSafe)); // 4
+        Assert.Equal(answerArrivesLate ? ["SELECT pg_advisory_unlock(@key)"] : [], commands.ToArray()); // a late holder is unlocked once; a driver that closed the session leaves nothing to unlock
+        await AssertNothingLeftAsync(); // 5
     }
 }
