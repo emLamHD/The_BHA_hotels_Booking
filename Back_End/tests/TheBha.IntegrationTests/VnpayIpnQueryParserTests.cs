@@ -114,11 +114,17 @@ public sealed class VnpayIpnQueryParserTests
     [InlineData("?a=ñ")] // raw non-ASCII
     [InlineData("?a=1\u0085b")]
     [InlineData("?ñ=1")]
-    [InlineData("?a=1\ud83d\ude00")]
     [InlineData("?a=1\n")] // a trailing line feed
     public void A_raw_space_control_character_hash_or_non_ascii_character_is_malformed(string raw)
     {
         Assert.Equal(VnpayIpnQueryFailure.Malformed, Refused(raw));
+    }
+
+    [Fact]
+    public void A_raw_emoji_is_malformed()
+    {
+        // Kept out of the theory above: a theory row is named after its data, and the gate that compares what the build lists with what ran needs ASCII names.
+        Assert.Equal(VnpayIpnQueryFailure.Malformed, Refused("?a=1\ud83d\ude00")); // U+1F600, a surrogate pair in the string passed to the parser
     }
 
     [Fact]
