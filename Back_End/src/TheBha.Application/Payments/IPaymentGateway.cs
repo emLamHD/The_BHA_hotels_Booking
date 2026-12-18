@@ -34,8 +34,15 @@ public interface IPaymentCheckoutGateway : IPaymentGateway
     /// <summary>The one HTTPS origin (scheme, host, effective port; no user information, path, query or fragment) every checkout link of this provider lives on. Fixed by the adapter, never taken from a request.</summary>
     string CheckoutOrigin { get; }
 
-    /// <summary>The checkout link of one session. Pure: no I/O, no clock, the same answer for the same reference.</summary>
+    /// <summary>The checkout link of one session. Pure: no I/O, no clock, the same answer for the same reference. Not used by a gateway that <see cref="StoresCheckoutUrl"/>.</summary>
     string BuildCheckoutUrl(string providerSessionRef);
+
+    /// <summary>
+    /// BHA-CHECKOUT-001-PR17A4: how this provider's link is issued, declared by the adapter and never inferred from stored data or from the provider's name. False (the default, and every adapter written before this) means the link is rebuilt from the stored session
+    /// reference by <see cref="BuildCheckoutUrl"/> and must equal the link the gateway returned. True means the link is signed, cannot be rebuilt, and is stored whole: <see cref="PaymentSessionCreated.TransactionDate"/> must come with it, both are kept as received and the
+    /// stored copy is what a guest is sent to. <see cref="BuildCheckoutUrl"/> is never called for such a gateway.
+    /// </summary>
+    bool StoresCheckoutUrl => false;
 }
 
 /// <summary>The gateway could not (yet) say whether a session exists: a timeout, a temporary error or an outcome the adapter cannot judge. The attempt and its hold stay as they are and the caller may ask again with the same key.</summary>
@@ -55,8 +62,11 @@ public sealed class PaymentGatewayUnavailableException : Exception
 /// <summary>What is needed to open a session. The amount is whole đồng that the server decided; no card or guest-chosen number reaches here.</summary>
 public sealed record CreatePaymentSession(Guid AttemptId, string ProviderReference, long AmountVnd, DateTimeOffset ExpiresAtUtc);
 
-/// <summary>The provider's answer: its own id of the session and the page to send the guest to.</summary>
-public sealed record PaymentSessionCreated(string ProviderSessionRef, string CheckoutUrl);
+/// <summary>
+/// The provider's answer: its own id of the session and the page to send the guest to. <paramref name="TransactionDate"/> (PR17A4) is the date text the stored link was signed with, 14 digits (yyyyMMddHHmmss), exactly as the adapter signed it: required of a gateway that
+/// <see cref="IPaymentCheckoutGateway.StoresCheckoutUrl"/> and null for any other.
+/// </summary>
+public sealed record PaymentSessionCreated(string ProviderSessionRef, string CheckoutUrl, string? TransactionDate = null);
 
 /// <summary>An HTTP notification as received: the exact bytes (a signature is over them) and the header values by name.</summary>
 public sealed record GatewayNotificationEnvelope(ReadOnlyMemory<byte> RawBody, IReadOnlyDictionary<string, string> Headers);

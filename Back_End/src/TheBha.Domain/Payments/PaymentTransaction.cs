@@ -9,6 +9,8 @@ public static class PaymentFieldLimits
     public const int ProviderReference = 64;
     public const int ProviderTransactionId = 128;
     public const int ProviderSessionRef = 256;
+    public const int CheckoutUrl = 2048;
+    public const int CheckoutTransactionDate = 14;
     public const int ProviderEventId = 128;
     public const int RefundRequestKey = 128;
 }

@@ -125,6 +125,14 @@ public sealed class PaymentAttempt
     public string ProviderReference { get; private set; } = string.Empty;
 
     public string? ProviderSessionRef { get; private set; }
+
+    /// <summary>
+    /// BHA-CHECKOUT-001-PR17A4: for a gateway that issues a signed link the server cannot rebuild, the final link exactly as the gateway returned it, and the transaction date text (14 digits) it was signed with, as received. Both set together with
+    /// <see cref="ProviderSessionRef"/> or both null; never changed once set. Null on every row that was written before this existed and on every gateway that rebuilds its link from the reference.
+    /// </summary>
+    public string? CheckoutUrl { get; private set; }
+
+    public string? CheckoutTransactionDate { get; private set; }
     public PaymentAttemptStatus Status { get; private set; }
 
     /// <summary>The gateway says more was collected than the known <see cref="PaymentTransaction"/> charges add up to. A flag only (it never rises and falls with a row of money); null and <see cref="ObservedAtUtc"/> go together.</summary>
@@ -143,11 +151,33 @@ public sealed class PaymentAttempt
     /// <summary>The frozen amounts hold until the attempt's own expiry (D2). After it, what happens to money that still arrives is the late-money policy (D5), not a recalculation.</summary>
     public bool SnapshotAppliesAt(DateTimeOffset utcNow) => BookingGuard.RequireUtc(utcNow, nameof(utcNow)) < ExpiresAtUtc;
 
-    /// <summary>Keeps the gateway's session reference (once; the same value again is a no-op) and moves <see cref="PaymentAttemptStatus.Initiated"/> to <see cref="PaymentAttemptStatus.AwaitingPayment"/>. In any other status the reference is kept and the status is not touched.</summary>
-    public void RecordSession(string providerSessionRef, DateTimeOffset utcNow)
+    /// <summary>
+    /// Keeps the gateway's session (once; the same one again is a no-op) and moves <see cref="PaymentAttemptStatus.Initiated"/> to <see cref="PaymentAttemptStatus.AwaitingPayment"/>. In any other status the session is kept and the status is not touched.
+    /// The session is the reference, and for a stored-link gateway the link and its transaction date as a pair: another reference, another link or another date than the stored ones is refused, and so is a link offered for a row that has none.
+    /// </summary>
+    public void RecordSession(string providerSessionRef, DateTimeOffset utcNow, string? checkoutUrl = null, string? checkoutTransactionDate = null)
     {
         var reference = DomainGuard.Required(providerSessionRef, nameof(providerSessionRef), PaymentFieldLimits.ProviderSessionRef);
-        if (ProviderSessionRef is not null && ProviderSessionRef != reference)
+        if ((checkoutUrl is null) != (checkoutTransactionDate is null))
+        {
+            throw new DomainException("checkoutUrl and checkoutTransactionDate go together.");
+        }
+
+        if (checkoutUrl is not null)
+        {
+            // Kept untouched: a link is signed text, so it is neither trimmed nor reformatted.
+            if (checkoutUrl.Length is 0 or > PaymentFieldLimits.CheckoutUrl || string.IsNullOrWhiteSpace(checkoutUrl))
+            {
+                throw new DomainException("checkoutUrl is not storable.");
+            }
+
+            if (checkoutTransactionDate!.Length != PaymentFieldLimits.CheckoutTransactionDate || !checkoutTransactionDate.All(char.IsAsciiDigit))
+            {
+                throw new DomainException("checkoutTransactionDate is not storable.");
+            }
+        }
+
+        if (ProviderSessionRef is not null && !HoldsSession(reference, checkoutUrl, checkoutTransactionDate))
         {
             throw new DomainException("providerSessionRef is already set to another value.");
         }
@@ -157,12 +187,19 @@ public sealed class PaymentAttempt
         {
             Touch(utcNow);
             ProviderSessionRef = reference;
+            CheckoutUrl = checkoutUrl;
+            CheckoutTransactionDate = checkoutTransactionDate;
             if (moves)
             {
                 Status = PaymentAttemptStatus.AwaitingPayment;
             }
         }
     }
+
+    /// <summary>Whether the stored session is exactly this one: the same reference and the same link and date (all text compared as it is), a missing link matching only a missing link.</summary>
+    public bool HoldsSession(string providerSessionRef, string? checkoutUrl, string? checkoutTransactionDate) =>
+        string.Equals(ProviderSessionRef, providerSessionRef, StringComparison.Ordinal) && string.Equals(CheckoutUrl, checkoutUrl, StringComparison.Ordinal) &&
+        string.Equals(CheckoutTransactionDate, checkoutTransactionDate, StringComparison.Ordinal);
 
     /// <summary>The booking exists: the attempt is confirmed and points at it in the same step.</summary>
     public void Confirm(Guid reservationId, DateTimeOffset utcNow)

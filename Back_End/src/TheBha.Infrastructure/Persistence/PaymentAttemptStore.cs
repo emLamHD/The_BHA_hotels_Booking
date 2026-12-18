@@ -196,7 +196,7 @@ public sealed class PaymentAttemptStore(TheBhaDbContext dbContext, TimeProvider 
         }
     }
 
-    public async Task<PaymentSessionRecordResult> RecordSessionAsync(Guid attemptId, string providerSessionRef, CancellationToken cancellationToken)
+    public async Task<PaymentSessionRecordResult> RecordSessionAsync(Guid attemptId, string providerSessionRef, StoredCheckoutLink? link, CancellationToken cancellationToken)
     {
         // The scoped context still tracks the rows Tx A wrote. Forget them: the row read under the lock below must be the latest committed one, not a copy kept from before another request changed it.
         dbContext.ChangeTracker.Clear();
@@ -213,7 +213,8 @@ public sealed class PaymentAttemptStore(TheBhaDbContext dbContext, TimeProvider 
 
             // The clock is read after the lock: waiting for it can outlast the attempt's life.
             var utcNow = timeProvider.GetUtcNow().ToUniversalTime();
-            if (attempt.ProviderSessionRef is { } stored && !string.Equals(stored, providerSessionRef, StringComparison.Ordinal))
+            // The first valid commit owns the session: another reference, another link or another date than the stored ones changes nothing, and the answer carries what is stored.
+            if (attempt.ProviderSessionRef is not null && !attempt.HoldsSession(providerSessionRef, link?.Url, link?.TransactionDate))
             {
                 await transaction.RollbackAsync(cancellationToken);
                 return new PaymentSessionRecordResult(PaymentSessionRecordStatus.ReferenceConflict, Map(attempt));
@@ -225,7 +226,7 @@ public sealed class PaymentAttemptStore(TheBhaDbContext dbContext, TimeProvider 
                 attempt.Expire(utcNow);
             }
 
-            attempt.RecordSession(providerSessionRef, utcNow);
+            attempt.RecordSession(providerSessionRef, utcNow, link?.Url, link?.TransactionDate);
             await dbContext.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return new PaymentSessionRecordResult(PaymentSessionRecordStatus.Recorded, Map(attempt));
@@ -277,7 +278,8 @@ public sealed class PaymentAttemptStore(TheBhaDbContext dbContext, TimeProvider 
 
     private static PaymentAttemptView Map(PaymentAttempt attempt) => new(
         attempt.Id, attempt.Status, attempt.CurrencyCode, attempt.TotalAmount, attempt.PayableAmount, attempt.CreatedAtUtc, attempt.ExpiresAtUtc,
-        attempt.Provider, attempt.ProviderReference, attempt.ProviderSessionRef);
+        attempt.Provider, attempt.ProviderReference, attempt.ProviderSessionRef,
+        attempt.CheckoutUrl is { } url && attempt.CheckoutTransactionDate is { } date ? new StoredCheckoutLink(url, date) : null);
 
     private static async Task<PaymentAttemptCreationResult> RollbackResultAsync(
         Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction transaction, PaymentAttemptCreationResult result, CancellationToken cancellationToken)

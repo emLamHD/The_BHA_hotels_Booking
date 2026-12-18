@@ -22,6 +22,12 @@ public sealed class FakeCheckoutGateway(string connectionString) : IPaymentCheck
 
     public string CheckoutOrigin { get; init; } = "https://pay.fake.test";
 
+    /// <summary>PR17A4 opt-in: the fake issues a signed link that cannot be rebuilt from its reference and says so through the port. Off by default, so every earlier test keeps the rebuilt-link contract.</summary>
+    public bool StoresCheckoutUrl { get; init; }
+
+    /// <summary>The date text the stored-link mode signs with: a fixed fixture, apart from the test clock, the attempt's creation time and its expiry.</summary>
+    public string TransactionDate { get; init; } = "20250102030405";
+
     /// <summary>Awaited at the start of every call, before the session exists (a barrier, a clock change).</summary>
     public Func<CreatePaymentSession, Task>? BeforeCreate { get; set; }
 
@@ -50,7 +56,20 @@ public sealed class FakeCheckoutGateway(string connectionString) : IPaymentCheck
     public static string SessionRefOf(string providerReference) =>
         "fsess_" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(providerReference)))[..24].ToLowerInvariant();
 
-    public string BuildCheckoutUrl(string providerSessionRef) => $"{CheckoutOrigin}/checkout/{Uri.EscapeDataString(providerSessionRef)}";
+    /// <summary>
+    /// A stored-link session as a VNPAY-shaped adapter would answer: the reference, amount and date go into the link's query and into a hash standing for the signature, so a test can see that the stored link and the stored date belong together.
+    /// Pure and keyed by every argument, so two different sessions never share a link or a date.
+    /// </summary>
+    public string StoredUrl(CreatePaymentSession request, string sessionRef, string date)
+    {
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{sessionRef}|{request.AmountVnd}|{date}"))).ToLowerInvariant();
+        return $"{CheckoutOrigin}/pay?txn={Uri.EscapeDataString(sessionRef)}&amount={request.AmountVnd * 100}&created={date}&hash={hash}";
+    }
+
+    public PaymentSessionCreated StoredSession(CreatePaymentSession request, string sessionRef, string date) => new(sessionRef, StoredUrl(request, sessionRef, date), date);
+
+    public string BuildCheckoutUrl(string providerSessionRef) =>
+        StoresCheckoutUrl ? throw new InvalidOperationException("A stored-link gateway's link cannot be rebuilt.") : $"{CheckoutOrigin}/checkout/{Uri.EscapeDataString(providerSessionRef)}";
 
     public async Task<PaymentSessionCreated> CreateSessionAsync(CreatePaymentSession request, CancellationToken cancellationToken)
     {
@@ -83,7 +102,9 @@ public sealed class FakeCheckoutGateway(string connectionString) : IPaymentCheck
             throw new PaymentGatewayUnavailableException();
         }
 
-        var answer = new PaymentSessionCreated(SessionRefOf(request.ProviderReference), BuildCheckoutUrl(SessionRefOf(request.ProviderReference)));
+        var answer = StoresCheckoutUrl
+            ? StoredSession(request, SessionRefOf(request.ProviderReference), TransactionDate)
+            : new PaymentSessionCreated(SessionRefOf(request.ProviderReference), BuildCheckoutUrl(SessionRefOf(request.ProviderReference)));
         return Answer is { } change ? change(ordinal, answer) : answer;
     }
 

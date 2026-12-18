@@ -135,7 +135,7 @@ public sealed partial class PaymentReconciliationWorkerHostTests(PostgreSqlWebAp
             {
                 Factory.Clock.UtcNow = attempts[i].ExpiresAtUtc;
                 await using var context = NewContext();
-                Assert.Equal(PaymentAttemptStatus.Expired, (await new PaymentAttemptStore(context, Factory.Clock, Open()).RecordSessionAsync(attempts[i].AttemptId, "fsess_1", CancellationToken.None)).Attempt!.Status);
+                Assert.Equal(PaymentAttemptStatus.Expired, (await new PaymentAttemptStore(context, Factory.Clock, Open()).RecordSessionAsync(attempts[i].AttemptId, "fsess_1", null, CancellationToken.None)).Attempt!.Status);
             }
             else
             {

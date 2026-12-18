@@ -69,7 +69,7 @@ public sealed class PaymentChargeSettlementStoreTests(PostgreSqlWebApplicationFa
     {
         Factory.Clock.UtcNow = at;
         await using var context = NewContext();
-        return await new PaymentAttemptStore(context, Factory.Clock, Open()).RecordSessionAsync(attemptId, reference, CancellationToken.None);
+        return await new PaymentAttemptStore(context, Factory.Clock, Open()).RecordSessionAsync(attemptId, reference, null, CancellationToken.None);
     }
 
     private async Task AttemptInAsync(PaymentAttemptView attempt, string status)
