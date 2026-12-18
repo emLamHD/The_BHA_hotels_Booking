@@ -35,7 +35,7 @@ public sealed record VnpayQueryDrExpectation(string TmnCode, string ProviderRefe
 
 /// <summary>
 /// BHA-CHECKOUT-001-PR17A7B: what an authentic QueryDR response says about ONE transaction, exactly as it says it. It is NOT a payment verdict: <see cref="ResponseCode"/> (<c>vnp_ResponseCode</c>, always "00" here: the query itself worked) and <see cref="TransactionStatus"/> (<c>vnp_TransactionStatus</c>)
-/// are kept apart and unread; <see cref="TransactionType"/> is the vendor's code; <see cref="TransactionNo"/> is the provider's number as text, exactly as sent and never all zeros; <see cref="PayDate"/> is the vendor's 14 digits (GMT+7 by the docs, not converted, null when sent empty);
+/// are kept apart and unread; <see cref="TransactionType"/> is the vendor's code; <see cref="TransactionNo"/> is the provider's number as text, exactly as sent and never all zeros; <see cref="PayDate"/> is the vendor's 14 digits, not converted and with NO time zone assumed (null when sent empty): the QueryDR response tables of the web page and of the PDF name none; the PDF's "GMT+7" is in the PAY return/IPN table, a different message;
 /// <see cref="AmountVnd"/> is whole VND (<c>vnp_Amount / 100</c>). <see cref="object.ToString"/> prints no member.
 /// </summary>
 public sealed record VnpayQueryDrTransaction(
