@@ -514,17 +514,38 @@ public sealed class PaymentReconciliationSchedulerLeaseTests(PostgreSqlWebApplic
     public async Task A_healthy_shutdown_unlocks_once_even_when_it_is_asked_for_twice_at_once_and_sends_nothing_afterwards()
     {
         var commands = new ConcurrentQueue<string>();
-        var session = (await Lease(new PaymentReconciliationSchedulerSettings(TimeSpan.FromMilliseconds(50), TimeSpan.FromSeconds(5), null, commands.Enqueue)).TryAcquireAsync(CancellationToken.None))!;
-        await Task.Delay(300); // the monitor has probed a few times
+        var parked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waits = 0;
+        // The first wait ends at once, so exactly one probe runs and ends; the next wait is the one the monitor is parked in until the shutdown cancels it. The shutdown therefore starts with no probe in flight: a probe the shutdown cancels
+        // makes the session terminal, and a terminal session is closed without an unlock (that path has its own tests).
+        Task Wait(TimeSpan interval, CancellationToken token)
+        {
+            if (Interlocked.Increment(ref waits) == 1)
+            {
+                return Task.CompletedTask;
+            }
+
+            parked.TrySetResult();
+            return Task.Delay(Timeout.Infinite, token);
+        }
+
+        var session = (await Lease(new PaymentReconciliationSchedulerSettings(TimeSpan.FromMilliseconds(50), TimeSpan.FromSeconds(5), Wait, commands.Enqueue)).TryAcquireAsync(CancellationToken.None))!;
+        await parked.Task.WaitAsync(FailSafe); // the monitor has ended its probe and is waiting for the next one
+        var lostBefore = session.IsLost;
+        Assert.True(!lostBefore && KindsOf(commands) == "probe", $"before the shutdown: IsLost={lostBefore}, commands={KindsOf(commands)}");
 
         await Task.WhenAll(session.DisposeAsync().AsTask(), session.DisposeAsync().AsTask()).WaitAsync(FailSafe);
-        var seen = commands.Count;
-        await Task.Delay(300);
 
-        Assert.Equal(1, commands.Count(command => command.Contains("pg_advisory_unlock")));
+        Assert.True(KindsOf(commands) == "probe,unlock", $"IsLost before the shutdown={lostBefore}, commands={KindsOf(commands)}"); // one unlock, and nothing sent after it
+        var seen = commands.Count;
+        Assert.False(await session.VerifyAsync(CancellationToken.None)); // a check after the shutdown finds the session disposed and sends nothing
         Assert.Equal(seen, commands.Count);
         await AssertClosedForRealAsync();
     }
+
+    /// <summary>The kinds of the statements a session was about to send, in order, and nothing else of them.</summary>
+    private static string KindsOf(IEnumerable<string> commands) =>
+        string.Join(',', commands.Select(command => command.Contains("pg_advisory_unlock") ? "unlock" : command.Contains("pg_locks") ? "probe" : "other"));
 
     // ---------- abandoned acquire: the lock was granted, the answer was not yet delivered, the caller left ----------
     // Two ways the ask can end, and each has its own test. (1) The driver gives up on the command it was cancelled in and closes the connection: no holder ever exists. (2) The answer arrives while the driver's cancel callback is still running: the ask succeeds
