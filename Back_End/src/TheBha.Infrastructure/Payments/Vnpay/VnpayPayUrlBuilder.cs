@@ -37,7 +37,6 @@ public static class VnpayPayUrlBuilder
 {
     private const string Version = "2.1.0";
     private const long MaxAmountField = 999_999_999_999; // vnp_Amount is Numeric[1,12]
-    private static readonly TimeSpan GmtPlus7 = TimeSpan.FromHours(7); // Vietnam has no DST
     private static readonly DateTimeOffset EarliestInstant = new(2000, 1, 1, 0, 0, 0, TimeSpan.Zero);
     private static readonly DateTimeOffset LatestInstant = new(9998, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
@@ -63,8 +62,8 @@ public static class VnpayPayUrlBuilder
         Require(request.CreatedAt >= EarliestInstant && request.CreatedAt < LatestInstant, nameof(request.CreatedAt), "must lie in 2000..9997");
         Require(request.ExpiresAt >= EarliestInstant && request.ExpiresAt < LatestInstant, nameof(request.ExpiresAt), "must lie in 2000..9997");
 
-        var created = Stamp(request.CreatedAt);
-        var expires = Stamp(request.ExpiresAt);
+        var created = VnpayTimestamp.Format(request.CreatedAt);
+        var expires = VnpayTimestamp.Format(request.ExpiresAt);
         Require(string.CompareOrdinal(expires, created) > 0, nameof(request.ExpiresAt), "must be later than CreatedAt at one-second resolution");
 
         var fields = new SortedDictionary<string, string>(StringComparer.Ordinal)
@@ -88,9 +87,6 @@ public static class VnpayPayUrlBuilder
         var signature = Convert.ToHexString(HMACSHA512.HashData(Encoding.UTF8.GetBytes(hashSecret), Encoding.UTF8.GetBytes(query))).ToLowerInvariant();
         return $"{request.PayUrl}?{query}&vnp_SecureHash={signature}";
     }
-
-    /// <summary>GMT+7 wall clock, truncated (not rounded) to the second; invariant culture so no calendar or digit set of the machine can leak in.</summary>
-    private static string Stamp(DateTimeOffset instant) => instant.ToOffset(GmtPlus7).ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
 
     /// <summary>PHP <c>urlencode</c> for the characters the validators let through (all ASCII); <c>~ ! * ' ( )</c> never get here.</summary>
     private static string Encode(string value)
