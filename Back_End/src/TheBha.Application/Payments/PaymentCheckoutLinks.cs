@@ -40,6 +40,52 @@ public static class PaymentCheckoutLinks
         return true;
     }
 
+    /// <summary>
+    /// PR17A4, a gateway that <see cref="IPaymentCheckoutGateway.StoresCheckoutUrl"/>: the session reference and the stored link of a gateway answer, only when the reference is storable, the date is a real 14-digit yyyyMMddHHmmss moment and the link passes
+    /// <see cref="TryPublishStored"/>. The link is kept as the gateway wrote it: it is not rebuilt, compared with a built one, normalised or signed again.
+    /// </summary>
+    public static bool TryAcceptStored(IPaymentCheckoutGateway gateway, PaymentSessionCreated? created, out string providerSessionRef, out StoredCheckoutLink link)
+    {
+        providerSessionRef = string.Empty;
+        link = null!;
+        if (created is null || !gateway.StoresCheckoutUrl || !IsValidSessionRef(created.ProviderSessionRef) || created.TransactionDate is not { } date)
+        {
+            return false;
+        }
+
+        var offered = new StoredCheckoutLink(created.CheckoutUrl, date);
+        if (!TryPublishStored(gateway, offered, out _))
+        {
+            return false;
+        }
+
+        providerSessionRef = created.ProviderSessionRef;
+        link = offered;
+        return true;
+    }
+
+    /// <summary>
+    /// PR17A4: the stored link of a session, as stored, when it may be shown: the gateway declares stored links, the pair is whole and its date is a real moment, and the link is absolute HTTPS on the adapter's own origin with no user information or fragment,
+    /// within the column, printable ASCII (so its UTF-8 bytes are its characters) and free of anything a second parser could read differently. The same check runs before a link is written and again before one is shown, whatever was stored.
+    /// </summary>
+    public static bool TryPublishStored(IPaymentCheckoutGateway gateway, StoredCheckoutLink? stored, out string url)
+    {
+        url = string.Empty;
+        if (!gateway.StoresCheckoutUrl || stored is null || !IsValidTransactionDate(stored.TransactionDate) || stored.Url is not { Length: > 0 and <= PaymentFieldLimits.CheckoutUrl } text ||
+            !text.All(char.IsAscii) || !TryParseOrigin(gateway.CheckoutOrigin, out var origin) || !TryParseLink(text, origin, out _))
+        {
+            return false;
+        }
+
+        url = text;
+        return true;
+    }
+
+    /// <summary>Exactly 14 ASCII digits that read as a calendar date and a time of day (yyyyMMddHHmmss).</summary>
+    public static bool IsValidTransactionDate(string? value) =>
+        value is { Length: PaymentFieldLimits.CheckoutTransactionDate } && value.All(char.IsAsciiDigit) &&
+        DateTime.TryParseExact(value, "yyyyMMddHHmmss", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out _);
+
     /// <summary>An origin is authority only: HTTPS, a host, no user information, no query, no fragment and no path beyond the root slash.</summary>
     public static bool TryParseOrigin(string? origin, out Uri uri)
     {

@@ -53,7 +53,17 @@ public sealed record PaymentAttemptView(
     DateTimeOffset ExpiresAtUtc,
     string Provider,
     string ProviderReference,
-    string? ProviderSessionRef);
+    string? ProviderSessionRef,
+    StoredCheckoutLink? StoredLink = null);
+
+/// <summary>
+/// BHA-CHECKOUT-001-PR17A4: the final checkout link of a gateway whose link cannot be rebuilt from its session reference, together with the transaction date text it was signed with. The two travel as one value: a link without its date, or a date without its link, is not a
+/// session. Both are kept exactly as the gateway returned them. A signed link must not reach a log or a snapshot, so what a record prints for it is nothing.
+/// </summary>
+public sealed record StoredCheckoutLink(string Url, string TransactionDate)
+{
+    private bool PrintMembers(System.Text.StringBuilder builder) => false;
+}
 
 public enum PaymentAttemptCreationStatus
 {
@@ -155,7 +165,7 @@ public enum PaymentSessionRecordStatus
     /// <summary>The reference is the stored one now (kept as it was, or stored for the first time).</summary>
     Recorded,
 
-    /// <summary>Another reference was stored first and is kept; the one offered was not stored.</summary>
+    /// <summary>Another session (reference, link or date) was stored first and is kept; the one offered was not stored.</summary>
     ReferenceConflict,
     NotFound
 }
@@ -170,8 +180,9 @@ public interface IPaymentAttemptStore
     /// <summary>
     /// Tx C1: one short READ COMMITTED transaction under the attempt's own lock that keeps the gateway's session reference (once; the same one again changes nothing) and, only while the attempt is still Initiated and unexpired, moves it to AwaitingPayment.
     /// An Initiated attempt found at or after its expiry becomes Expired (the hold is not touched) and still keeps the reference; an attempt that has moved on (Confirmed, NeedsReview, …) keeps its status.
+    /// <paramref name="link"/> (PR17A4) is the stored link and its date of a gateway that issues one; it is written with the reference in the same step, the first valid commit wins, and a later offer of another reference, link or date changes nothing (<see cref="PaymentSessionRecordStatus.ReferenceConflict"/>).
     /// </summary>
-    Task<PaymentSessionRecordResult> RecordSessionAsync(Guid attemptId, string providerSessionRef, CancellationToken cancellationToken);
+    Task<PaymentSessionRecordResult> RecordSessionAsync(Guid attemptId, string providerSessionRef, StoredCheckoutLink? link, CancellationToken cancellationToken);
 
     Task<PaymentAttemptReadResult> ReadAsync(Guid attemptId, Guid? customerAccountId, string? guestAccessTokenHash, CancellationToken cancellationToken);
 }

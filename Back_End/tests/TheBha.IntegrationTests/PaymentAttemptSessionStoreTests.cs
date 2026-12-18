@@ -19,8 +19,16 @@ public sealed class PaymentAttemptSessionStoreTests(PostgreSqlWebApplicationFact
     private async Task<PaymentSessionRecordResult> RecordAsync(Guid id, string reference)
     {
         await using var context = NewContext();
-        return await new PaymentAttemptStore(context, Factory.Clock, Open()).RecordSessionAsync(id, reference, CancellationToken.None);
+        return await new PaymentAttemptStore(context, Factory.Clock, Open()).RecordSessionAsync(id, reference, null, CancellationToken.None);
     }
+
+    private async Task<PaymentSessionRecordResult> RecordLinkAsync(Guid id, string reference, StoredCheckoutLink? link)
+    {
+        await using var context = NewContext();
+        return await new PaymentAttemptStore(context, Factory.Clock, Open()).RecordSessionAsync(id, reference, link, CancellationToken.None);
+    }
+
+    private static readonly StoredCheckoutLink FirstLink = new("https://pay.fake.test/pay?txn=1&created=20250102030405", "20250102030405");
 
     private Task<string> ColumnAsync(string column) => ScalarAsync<string>($"""SELECT coalesce("{column}"::text, '') AS "Value" FROM "PaymentAttempts" """);
 
@@ -43,6 +51,79 @@ public sealed class PaymentAttemptSessionStoreTests(PostgreSqlWebApplicationFact
         Assert.Equal(FirstRef, other.Attempt!.ProviderSessionRef); // the stored one is kept and reported
         Assert.Equal((written, FirstRef, "AwaitingPayment"), (await WrittenAsync(), await ColumnAsync("ProviderSessionRef"), await ColumnAsync("Status"))); // neither call wrote anything
         Assert.Equal(PaymentSessionRecordStatus.NotFound, (await RecordAsync(Guid.NewGuid(), FirstRef)).Status);
+    }
+
+    [Fact]
+    public async Task Tx_C1_writes_the_reference_the_link_and_the_date_together_the_first_commit_wins_and_no_later_offer_changes_any_part_of_it()
+    {
+        await SeedAsync();
+        var id = await NewAttemptAsync();
+
+        var first = await RecordLinkAsync(id, FirstRef, FirstLink);
+
+        Assert.Equal((PaymentSessionRecordStatus.Recorded, PaymentAttemptStatus.AwaitingPayment, FirstLink), (first.Status, first.Attempt!.Status, first.Attempt.StoredLink));
+        Assert.Equal((FirstLink.Url, FirstLink.TransactionDate, FirstRef), (await ColumnAsync("CheckoutUrl"), await ColumnAsync("CheckoutTransactionDate"), await ColumnAsync("ProviderSessionRef")));
+        var written = await WrittenAsync();
+
+        var same = await RecordLinkAsync(id, FirstRef, FirstLink);
+        Assert.Equal((PaymentSessionRecordStatus.Recorded, FirstLink), (same.Status, same.Attempt!.StoredLink));
+        foreach (var (reference, link) in new (string, StoredCheckoutLink?)[]
+                 {
+                     (FirstRef, FirstLink with { Url = FirstLink.Url + "&x=1" }), // the same reference with another link
+                     (FirstRef, FirstLink with { TransactionDate = "20260708091011" }), // or another date
+                     ("fsess_other", FirstLink), // another reference with the same pair
+                     ("fsess_other", new StoredCheckoutLink("https://pay.fake.test/pay?txn=2", "20260708091011")), // a whole other session
+                     (FirstRef, null) // the same reference without any link
+                 })
+        {
+            var refused = await RecordLinkAsync(id, reference, link);
+            Assert.Equal((PaymentSessionRecordStatus.ReferenceConflict, FirstRef, FirstLink), (refused.Status, refused.Attempt!.ProviderSessionRef, refused.Attempt.StoredLink)); // the stored session is reported
+        }
+
+        Assert.Equal((written, FirstLink.Url, FirstLink.TransactionDate, FirstRef), (await WrittenAsync(), await ColumnAsync("CheckoutUrl"), await ColumnAsync("CheckoutTransactionDate"), await ColumnAsync("ProviderSessionRef")));
+    }
+
+    [Fact]
+    public async Task Tx_C1_does_not_give_a_row_that_holds_only_a_reference_a_link_later()
+    {
+        await SeedAsync();
+        var id = await NewAttemptAsync();
+        await RecordLinkAsync(id, FirstRef, null);
+
+        var late = await RecordLinkAsync(id, FirstRef, FirstLink);
+
+        Assert.Equal((PaymentSessionRecordStatus.ReferenceConflict, null), (late.Status, late.Attempt!.StoredLink));
+        Assert.Equal(("", ""), (await ColumnAsync("CheckoutUrl"), await ColumnAsync("CheckoutTransactionDate")));
+    }
+
+    [Fact]
+    public async Task Tx_C1_keeps_the_stored_link_of_a_late_answer_that_expires_the_attempt_and_the_database_refuses_half_a_pair_or_a_pair_without_a_reference()
+    {
+        await SeedAsync();
+        var id = await NewAttemptAsync();
+        try
+        {
+            Factory.Clock.UtcNow = FixedUtc.AddMinutes(15);
+            var late = await RecordLinkAsync(id, FirstRef, FirstLink);
+            Assert.Equal((PaymentSessionRecordStatus.Recorded, PaymentAttemptStatus.Expired, FirstLink), (late.Status, late.Attempt!.Status, late.Attempt.StoredLink));
+        }
+        finally
+        {
+            Factory.Clock.UtcNow = FixedUtc;
+        }
+
+        foreach (var set in new[]
+                 {
+                     "\"CheckoutUrl\" = NULL", "\"CheckoutTransactionDate\" = NULL", // half a pair, either half
+                     "\"CheckoutTransactionDate\" = '2025010203040a'", "\"CheckoutTransactionDate\" = '20251302030405'", "\"CheckoutTransactionDate\" = '20250102250405'", // not a date
+                     "\"CheckoutUrl\" = '  '", "\"ProviderSessionRef\" = NULL" // blank, or a pair without a reference
+                 })
+        {
+            var failure = await Assert.ThrowsAnyAsync<PostgresException>(() => ExecuteAsync($"""UPDATE "PaymentAttempts" SET {set} """));
+            Assert.Equal("23514", failure.SqlState); // check_violation
+        }
+
+        Assert.Equal((FirstLink.Url, FirstLink.TransactionDate), (await ColumnAsync("CheckoutUrl"), await ColumnAsync("CheckoutTransactionDate")));
     }
 
     [Fact]
@@ -88,7 +169,7 @@ public sealed class PaymentAttemptSessionStoreTests(PostgreSqlWebApplicationFact
 
         // Another request moves the row on after Tx A and before Tx C1, while this context still holds the Initiated copy it wrote.
         await ExecuteAsync("""UPDATE "PaymentAttempts" SET "Status" = 'Failed' """);
-        var result = await store.RecordSessionAsync(created.Attempt.AttemptId, FirstRef, CancellationToken.None);
+        var result = await store.RecordSessionAsync(created.Attempt.AttemptId, FirstRef, null, CancellationToken.None);
 
         Assert.Equal((PaymentSessionRecordStatus.Recorded, PaymentAttemptStatus.Failed), (result.Status, result.Attempt!.Status));
         Assert.Equal(("Failed", FirstRef), (await ColumnAsync("Status"), await ColumnAsync("ProviderSessionRef")));

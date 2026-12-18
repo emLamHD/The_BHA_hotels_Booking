@@ -94,7 +94,7 @@ public sealed class PaymentReconciliationOverdueTests(PostgreSqlWebApplicationFa
                     Factory.Clock.UtcNow = Base.AddMinutes(minutes?[i] ?? i).AddMinutes(1);
                     await using (var context = NewContext())
                     {
-                        Assert.Equal(PaymentAttemptStatus.AwaitingPayment, (await new PaymentAttemptStore(context, Factory.Clock, Open()).RecordSessionAsync(attempts[i].AttemptId, "fsess_1", CancellationToken.None)).Attempt!.Status);
+                        Assert.Equal(PaymentAttemptStatus.AwaitingPayment, (await new PaymentAttemptStore(context, Factory.Clock, Open()).RecordSessionAsync(attempts[i].AttemptId, "fsess_1", null, CancellationToken.None)).Attempt!.Status);
                     }
 
                     break;
@@ -102,7 +102,7 @@ public sealed class PaymentReconciliationOverdueTests(PostgreSqlWebApplicationFa
                     Factory.Clock.UtcNow = attempts[i].ExpiresAtUtc;
                     await using (var context = NewContext())
                     {
-                        Assert.Equal(PaymentAttemptStatus.Expired, (await new PaymentAttemptStore(context, Factory.Clock, Open()).RecordSessionAsync(attempts[i].AttemptId, "fsess_1", CancellationToken.None)).Attempt!.Status);
+                        Assert.Equal(PaymentAttemptStatus.Expired, (await new PaymentAttemptStore(context, Factory.Clock, Open()).RecordSessionAsync(attempts[i].AttemptId, "fsess_1", null, CancellationToken.None)).Attempt!.Status);
                     }
 
                     break;

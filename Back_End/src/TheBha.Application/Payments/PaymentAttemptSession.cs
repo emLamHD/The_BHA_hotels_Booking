@@ -42,7 +42,8 @@ public sealed class PaymentAttemptSessionCreation(IPaymentAttemptCreation inner,
 
         if (attempt is { Status: PaymentAttemptStatus.AwaitingPayment, ProviderSessionRef: { } stored })
         {
-            return Publish(createdNow, attempt, stored);
+            // A stored-link gateway never falls back to rebuilding: a row without a whole, acceptable stored link shows none.
+            return gateway.StoresCheckoutUrl ? PublishStored(createdNow, attempt) : Publish(createdNow, attempt, stored);
         }
 
         // Tx B: no transaction and no lock is open here.
@@ -56,12 +57,23 @@ public sealed class PaymentAttemptSessionCreation(IPaymentAttemptCreation inner,
             return PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.SessionUnavailable, SessionUnavailable);
         }
 
-        if (!PaymentCheckoutLinks.TryAccept(gateway, answer, out var reference))
+        string reference;
+        StoredCheckoutLink? link = null;
+        if (gateway.StoresCheckoutUrl)
+        {
+            if (!PaymentCheckoutLinks.TryAcceptStored(gateway, answer, out reference, out var accepted))
+            {
+                return PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.SessionUnavailable, SessionUnavailable);
+            }
+
+            link = accepted;
+        }
+        else if (!PaymentCheckoutLinks.TryAccept(gateway, answer, out reference))
         {
             return PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.SessionUnavailable, SessionUnavailable);
         }
 
-        var recorded = await store.RecordSessionAsync(attempt.AttemptId, reference, cancellationToken);
+        var recorded = await store.RecordSessionAsync(attempt.AttemptId, reference, link, cancellationToken);
         if (recorded.Attempt is not { } after)
         {
             return PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.SessionUnavailable, SessionUnavailable);
@@ -70,6 +82,8 @@ public sealed class PaymentAttemptSessionCreation(IPaymentAttemptCreation inner,
         return after.Status switch
         {
             PaymentAttemptStatus.Expired => PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.AttemptExpired, AttemptExpired),
+            // A stored-link gateway: whoever committed first owns the session, and every request (its own or a later one with another answer) is shown what was committed, never what it offered.
+            PaymentAttemptStatus.AwaitingPayment when link is not null && recorded.Status is PaymentSessionRecordStatus.Recorded or PaymentSessionRecordStatus.ReferenceConflict => PublishStored(createdNow, after),
             PaymentAttemptStatus.AwaitingPayment when recorded.Status == PaymentSessionRecordStatus.Recorded && after.ProviderSessionRef == reference => Publish(createdNow, after, reference),
             { } status when IsAdvanced(status) => PaymentAttemptCreationResult.Replayed(after),
             _ => PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.SessionUnavailable, SessionUnavailable)
@@ -85,6 +99,22 @@ public sealed class PaymentAttemptSessionCreation(IPaymentAttemptCreation inner,
         }
 
         if (!PaymentCheckoutLinks.TryBuild(gateway!, reference, out var url))
+        {
+            return PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.SessionUnavailable, SessionUnavailable);
+        }
+
+        return (createdNow ? PaymentAttemptCreationResult.Created(attempt) : PaymentAttemptCreationResult.Replayed(attempt)) with { CheckoutUrl = url };
+    }
+
+    /// <summary>The last look before a stored link is shown: still inside the attempt's life, and the link read back from the store passes the provider's link policy as it is.</summary>
+    private PaymentAttemptCreationResult PublishStored(bool createdNow, PaymentAttemptView attempt)
+    {
+        if (Now() >= attempt.ExpiresAtUtc)
+        {
+            return PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.AttemptExpired, AttemptExpired);
+        }
+
+        if (!PaymentCheckoutLinks.IsValidSessionRef(attempt.ProviderSessionRef) || !PaymentCheckoutLinks.TryPublishStored(gateway!, attempt.StoredLink, out var url))
         {
             return PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.SessionUnavailable, SessionUnavailable);
         }
@@ -110,6 +140,10 @@ public sealed class PaymentAttemptSessionRead(IPaymentAttemptRead inner, IPaymen
             return read;
         }
 
-        return PaymentCheckoutLinks.TryBuild(gateway, reference, out var url) ? read with { CheckoutUrl = url } : read;
+        // A stored-link gateway shows the stored link or nothing; it never rebuilds one.
+        var shown = gateway.StoresCheckoutUrl
+            ? PaymentCheckoutLinks.IsValidSessionRef(reference) && PaymentCheckoutLinks.TryPublishStored(gateway, attempt.StoredLink, out var stored) ? stored : null
+            : PaymentCheckoutLinks.TryBuild(gateway, reference, out var built) ? built : null;
+        return shown is null ? read : read with { CheckoutUrl = shown };
     }
 }

@@ -1906,6 +1906,15 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<string>("CheckoutTransactionDate")
+                        .HasMaxLength(14)
+                        .HasColumnType("character(14)")
+                        .IsFixedLength();
+
+                    b.Property<string>("CheckoutUrl")
+                        .HasMaxLength(2048)
+                        .HasColumnType("character varying(2048)");
+
                     b.Property<DateTimeOffset>("CreatedAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -2048,6 +2057,8 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                             t.HasCheckConstraint("CK_PaymentAttempts_Session", "\"Status\" <> 'AwaitingPayment' OR \"ProviderSessionRef\" IS NOT NULL");
 
                             t.HasCheckConstraint("CK_PaymentAttempts_Status", "\"Status\" IN ('Initiated', 'AwaitingPayment', 'Confirmed', 'Expired', 'Cancelled', 'Failed', 'NeedsReview')");
+
+                            t.HasCheckConstraint("CK_PaymentAttempts_StoredLink", "(\"CheckoutUrl\" IS NULL) = (\"CheckoutTransactionDate\" IS NULL) AND (\"CheckoutUrl\" IS NULL OR (\"ProviderSessionRef\" IS NOT NULL AND btrim(\"CheckoutUrl\") <> '' AND \"CheckoutTransactionDate\" ~ '^[0-9]{4}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])([01][0-9]|2[0-3])[0-5][0-9][0-5][0-9]$'))");
 
                             t.HasCheckConstraint("CK_PaymentAttempts_Times", "\"ExpiresAtUtc\" = \"CreatedAtUtc\" + INTERVAL '15 minutes' AND \"UpdatedAtUtc\" >= \"CreatedAtUtc\" AND \"Version\" >= 0");
                         });

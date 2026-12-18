@@ -50,6 +50,10 @@ internal sealed class PaymentAttemptConfiguration : IEntityTypeConfiguration<Pay
             table.HasCheckConstraint(
                 "CK_PaymentAttempts_Provider",
                 "btrim(\"Provider\") <> '' AND btrim(\"ProviderReference\") <> '' AND (\"ProviderSessionRef\" IS NULL OR btrim(\"ProviderSessionRef\") <> '')");
+            // PR17A4: a stored link and its transaction date come together, with a session reference; the date is 14 digits that spell a month, day and time of day.
+            table.HasCheckConstraint(
+                "CK_PaymentAttempts_StoredLink",
+                "(\"CheckoutUrl\" IS NULL) = (\"CheckoutTransactionDate\" IS NULL) AND (\"CheckoutUrl\" IS NULL OR (\"ProviderSessionRef\" IS NOT NULL AND btrim(\"CheckoutUrl\") <> '' AND \"CheckoutTransactionDate\" ~ '^[0-9]{4}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])([01][0-9]|2[0-3])[0-5][0-9][0-5][0-9]$'))");
             table.HasCheckConstraint(
                 "CK_PaymentAttempts_Observed",
                 "(\"ObservedPaidTotal\" IS NULL) = (\"ObservedAtUtc\" IS NULL) AND (\"ObservedPaidTotal\" IS NULL OR \"ObservedPaidTotal\" > 0)");
@@ -70,6 +74,8 @@ internal sealed class PaymentAttemptConfiguration : IEntityTypeConfiguration<Pay
         builder.Property(attempt => attempt.Provider).HasMaxLength(PaymentFieldLimits.Provider).IsRequired();
         builder.Property(attempt => attempt.ProviderReference).HasMaxLength(PaymentFieldLimits.ProviderReference).IsRequired();
         builder.Property(attempt => attempt.ProviderSessionRef).HasMaxLength(PaymentFieldLimits.ProviderSessionRef);
+        builder.Property(attempt => attempt.CheckoutUrl).HasMaxLength(PaymentFieldLimits.CheckoutUrl);
+        builder.Property(attempt => attempt.CheckoutTransactionDate).HasMaxLength(PaymentFieldLimits.CheckoutTransactionDate).IsFixedLength();
         builder.Property(attempt => attempt.Status).HasConversion<string>().HasMaxLength(20).IsRequired();
         builder.Property(attempt => attempt.ObservedPaidTotal).HasColumnType("bigint");
         builder.Property(attempt => attempt.ObservedAtUtc).HasColumnType("timestamp with time zone");

@@ -147,6 +147,36 @@ public sealed class PaymentDomainTests
     }
 
     [Fact]
+    public void A_stored_link_and_its_date_are_kept_with_the_reference_exactly_as_given_once_and_only_as_a_pair()
+    {
+        const string Url = "https://pay.example/p?a=1&b=%2F";
+        var attempt = NewAttempt();
+        Assert.Throws<DomainException>(() => attempt.RecordSession("sess-1", Now.AddSeconds(1), Url, null)); // half a pair, either half
+        Assert.Throws<DomainException>(() => attempt.RecordSession("sess-1", Now.AddSeconds(1), null, "20250102030405"));
+        Assert.Throws<DomainException>(() => attempt.RecordSession("sess-1", Now.AddSeconds(1), Url, "2025010203040"));
+        Assert.Throws<DomainException>(() => attempt.RecordSession("sess-1", Now.AddSeconds(1), Url, "2025010203040x"));
+        Assert.Throws<DomainException>(() => attempt.RecordSession("sess-1", Now.AddSeconds(1), " ", "20250102030405"));
+        Assert.Throws<DomainException>(() => attempt.RecordSession("sess-1", Now.AddSeconds(1), new string('a', 2049), "20250102030405"));
+        Assert.Equal((PaymentAttemptStatus.Initiated, null, null, 0), (attempt.Status, attempt.CheckoutUrl, attempt.CheckoutTransactionDate, attempt.Version)); // nothing was kept
+
+        attempt.RecordSession("sess-1", Now.AddSeconds(1), Url, "20250102030405");
+        Assert.Equal((PaymentAttemptStatus.AwaitingPayment, Url, "20250102030405", 1), (attempt.Status, attempt.CheckoutUrl, attempt.CheckoutTransactionDate, attempt.Version));
+        attempt.RecordSession("sess-1", Now.AddSeconds(2), Url, "20250102030405"); // the same session again changes nothing
+        Assert.Equal(1, attempt.Version);
+        Assert.True(attempt.HoldsSession("sess-1", Url, "20250102030405"));
+        Assert.False(attempt.HoldsSession("sess-1", null, null));
+        Assert.Throws<DomainException>(() => attempt.RecordSession("sess-1", Now.AddSeconds(3), Url + "&x=1", "20250102030405"));
+        Assert.Throws<DomainException>(() => attempt.RecordSession("sess-1", Now.AddSeconds(3), Url, "20260102030405"));
+        Assert.Throws<DomainException>(() => attempt.RecordSession("sess-1", Now.AddSeconds(3)));
+        Assert.Equal((Url, "20250102030405", 1), (attempt.CheckoutUrl, attempt.CheckoutTransactionDate, attempt.Version));
+
+        var plain = NewAttempt(); // a reference-only session cannot be given a link later
+        plain.RecordSession("sess-1", Now.AddSeconds(1));
+        Assert.Throws<DomainException>(() => plain.RecordSession("sess-1", Now.AddSeconds(2), Url, "20250102030405"));
+        Assert.Null(plain.CheckoutUrl);
+    }
+
+    [Fact]
     public void An_attempt_moves_forward_only_confirms_with_its_reservation_and_a_wrong_move_changes_nothing()
     {
         var attempt = NewAttempt();

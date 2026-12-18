@@ -63,7 +63,7 @@ public sealed class PaymentReconciliationLookupTests(PostgreSqlWebApplicationFac
         {
             Factory.Clock.UtcNow = attempt.ExpiresAtUtc;
             await using var context = NewContext();
-            Assert.Equal(PaymentAttemptStatus.Expired, (await new PaymentAttemptStore(context, Factory.Clock, Open()).RecordSessionAsync(attempt.AttemptId, "fsess_1", CancellationToken.None)).Attempt!.Status);
+            Assert.Equal(PaymentAttemptStatus.Expired, (await new PaymentAttemptStore(context, Factory.Clock, Open()).RecordSessionAsync(attempt.AttemptId, "fsess_1", null, CancellationToken.None)).Attempt!.Status);
         }
         else
         {
