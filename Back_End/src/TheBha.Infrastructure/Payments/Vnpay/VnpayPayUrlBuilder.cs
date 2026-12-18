@@ -123,7 +123,7 @@ public static class VnpayPayUrlBuilder
         }
     }
 
-    private static bool IsIpAddress(string value)
+    internal static bool IsIpAddress(string value)
     {
         if (value.Length is < 7 or > 45 || !IPAddress.TryParse(value, out var ip))
         {
