@@ -59,8 +59,14 @@ public sealed class PaymentGatewayUnavailableException : Exception
     }
 }
 
-/// <summary>What is needed to open a session. The amount is whole đồng that the server decided; no card or guest-chosen number reaches here.</summary>
-public sealed record CreatePaymentSession(Guid AttemptId, string ProviderReference, long AmountVnd, DateTimeOffset ExpiresAtUtc);
+/// <summary>
+/// What is needed to open a session. The amount is whole đồng that the server decided; no card or guest-chosen number reaches here. <paramref name="ClientAddress"/> (PR17A5) is the connection address the edge saw after the forwarded-headers middleware, for a provider
+/// that signs it into its link: null when there is none, never a default and never part of the request's fingerprint. <see cref="object.ToString"/> prints no member, so a logged request shows neither the address nor the reference.
+/// </summary>
+public sealed record CreatePaymentSession(Guid AttemptId, string ProviderReference, long AmountVnd, DateTimeOffset ExpiresAtUtc, System.Net.IPAddress? ClientAddress = null)
+{
+    private bool PrintMembers(System.Text.StringBuilder builder) => false;
+}
 
 /// <summary>
 /// The provider's answer: its own id of the session and the page to send the guest to. <paramref name="TransactionDate"/> (PR17A4) is the date text the stored link was signed with, 14 digits (yyyyMMddHHmmss), exactly as the adapter signed it: required of a gateway that

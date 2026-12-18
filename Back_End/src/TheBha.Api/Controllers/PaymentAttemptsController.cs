@@ -71,7 +71,9 @@ public sealed class PaymentAttemptsController(
             new PaymentAttemptRequest(
                 request.PropertyId, request.RoomTypeId, request.RatePlanId, request.CheckIn, request.CheckOut, request.Adults, request.Children, request.Rooms,
                 request.FullName, request.Email, request.Phone, option, total, payable),
-            cancellationToken);
+            cancellationToken,
+            // The socket address as the forwarded-headers middleware left it (it only rewrites it for a configured proxy); no header, query or body is read for it.
+            HttpContext.Connection.RemoteIpAddress);
         // Every status has one answer, chosen from the status (and, for a conflict, from the reason the store reported as a value) with a fixed public detail: nothing is classified from a message.
         switch (result.Status)
         {

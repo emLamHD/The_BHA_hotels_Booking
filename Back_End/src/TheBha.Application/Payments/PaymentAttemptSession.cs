@@ -14,15 +14,16 @@ public sealed class PaymentAttemptSessionCreation(IPaymentAttemptCreation inner,
     private const string SessionUnavailable = "The payment session is not available right now. Send the same request again.";
     private const string AttemptExpired = "The payment attempt has expired.";
 
-    public async Task<PaymentAttemptCreationResult> CreateAsync(string? idempotencyKey, string? guestAttemptToken, PaymentAttemptRequest request, CancellationToken cancellationToken)
+    public async Task<PaymentAttemptCreationResult> CreateAsync(string? idempotencyKey, string? guestAttemptToken, PaymentAttemptRequest request, CancellationToken cancellationToken, System.Net.IPAddress? clientAddress = null)
     {
+        // The address is not passed to the wrapped creation: it is no part of what makes two requests the same.
         var made = await inner.CreateAsync(idempotencyKey, guestAttemptToken, request, cancellationToken);
         return made.Status is PaymentAttemptCreationStatus.Created or PaymentAttemptCreationStatus.Replayed && made.Attempt is { } attempt
-            ? await CompleteAsync(made.Status == PaymentAttemptCreationStatus.Created, attempt, cancellationToken)
+            ? await CompleteAsync(made.Status == PaymentAttemptCreationStatus.Created, attempt, clientAddress, cancellationToken)
             : made;
     }
 
-    private async Task<PaymentAttemptCreationResult> CompleteAsync(bool createdNow, PaymentAttemptView attempt, CancellationToken cancellationToken)
+    private async Task<PaymentAttemptCreationResult> CompleteAsync(bool createdNow, PaymentAttemptView attempt, System.Net.IPAddress? clientAddress, CancellationToken cancellationToken)
     {
         if (IsAdvanced(attempt.Status))
         {
@@ -50,7 +51,7 @@ public sealed class PaymentAttemptSessionCreation(IPaymentAttemptCreation inner,
         PaymentSessionCreated? answer;
         try
         {
-            answer = await gateway.CreateSessionAsync(new CreatePaymentSession(attempt.AttemptId, attempt.ProviderReference, attempt.PayableAmount, attempt.ExpiresAtUtc), cancellationToken);
+            answer = await gateway.CreateSessionAsync(new CreatePaymentSession(attempt.AttemptId, attempt.ProviderReference, attempt.PayableAmount, attempt.ExpiresAtUtc, clientAddress), cancellationToken);
         }
         catch (Exception exception) when (exception is PaymentGatewayUnavailableException or TimeoutException || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
