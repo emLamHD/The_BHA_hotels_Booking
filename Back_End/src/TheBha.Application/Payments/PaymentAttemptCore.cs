@@ -189,7 +189,8 @@ public interface IPaymentAttemptStore
 
 public interface IPaymentAttemptCreation
 {
-    Task<PaymentAttemptCreationResult> CreateAsync(string? idempotencyKey, string? guestAttemptToken, PaymentAttemptRequest request, CancellationToken cancellationToken);
+    /// <summary><paramref name="clientAddress"/> (PR17A5) is the connection address from the edge, used only by a provider that signs it into its link; it is not part of the request, its fingerprint or anything stored.</summary>
+    Task<PaymentAttemptCreationResult> CreateAsync(string? idempotencyKey, string? guestAttemptToken, PaymentAttemptRequest request, CancellationToken cancellationToken, System.Net.IPAddress? clientAddress = null);
 }
 
 public interface IPaymentAttemptRead
@@ -274,7 +275,7 @@ public static class PaymentAttemptSecurity
 /// </summary>
 public sealed class PaymentAttemptCreation(ICurrentCustomer currentCustomer, IPaymentAttemptStore store) : IPaymentAttemptCreation
 {
-    public async Task<PaymentAttemptCreationResult> CreateAsync(string? idempotencyKey, string? guestAttemptToken, PaymentAttemptRequest request, CancellationToken cancellationToken)
+    public async Task<PaymentAttemptCreationResult> CreateAsync(string? idempotencyKey, string? guestAttemptToken, PaymentAttemptRequest request, CancellationToken cancellationToken, System.Net.IPAddress? clientAddress = null)
     {
         ArgumentNullException.ThrowIfNull(request);
         if (!PaymentAttemptSecurity.IsValidKey(idempotencyKey))

@@ -701,7 +701,7 @@ public sealed partial class PaymentAttemptHttpTests
 
     private sealed class StubCreation(PaymentAttemptCreationResult result) : IPaymentAttemptCreation
     {
-        public Task<PaymentAttemptCreationResult> CreateAsync(string? idempotencyKey, string? guestAttemptToken, PaymentAttemptRequest request, CancellationToken cancellationToken) => Task.FromResult(result);
+        public Task<PaymentAttemptCreationResult> CreateAsync(string? idempotencyKey, string? guestAttemptToken, PaymentAttemptRequest request, CancellationToken cancellationToken, System.Net.IPAddress? clientAddress = null) => Task.FromResult(result);
     }
 
     public static TheoryData<PaymentAttemptCreationStatus, PaymentAttemptConflictReason?, int, string> Mapping => new()
