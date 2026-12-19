@@ -50,6 +50,69 @@ public sealed partial class ReservationCheckInTests
         return body;
     }
 
+    private static readonly string[] ForbiddenNameParts = ["token", "Hash", "email", "phone", "payment", "staff", "reason", "version", "customerAccount", "folio", "balance"];
+
+    /// <summary>Every property name of the document, at any depth: objects inside objects, and inside array elements.</summary>
+    private static IEnumerable<string> PropertyNames(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var property in element.EnumerateObject())
+            {
+                yield return property.Name;
+                foreach (var name in PropertyNames(property.Value))
+                {
+                    yield return name;
+                }
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var name in element.EnumerateArray().SelectMany(PropertyNames))
+            {
+                yield return name;
+            }
+        }
+    }
+
+    /// <summary>Every string value of the document, decoded (so "+84" is "+84", not its JSON escape), at any depth.</summary>
+    private static IEnumerable<string> StringValues(JsonElement element) => element.ValueKind switch
+    {
+        JsonValueKind.String => [element.GetString()!],
+        JsonValueKind.Object => element.EnumerateObject().SelectMany(property => StringValues(property.Value)),
+        JsonValueKind.Array => element.EnumerateArray().SelectMany(StringValues),
+        _ => [],
+    };
+
+    /// <summary>The property names that name a forbidden thing, compared without regard to case. Only names: a value that spells one of the words (a confirmation number can) is not a finding.</summary>
+    private static string[] ForbiddenNamesIn(JsonElement body) =>
+        PropertyNames(body).Where(name => ForbiddenNameParts.Any(part => name.Contains(part, StringComparison.OrdinalIgnoreCase))).ToArray();
+
+    /// <summary>The protected values that appear inside any string of the document, under whatever property, compared without regard to case.</summary>
+    private static string[] LeakedValuesIn(JsonElement body, IEnumerable<string> protectedValues)
+    {
+        var strings = StringValues(body).ToList();
+        return protectedValues.Where(value => strings.Any(text => text.Contains(value, StringComparison.OrdinalIgnoreCase))).ToArray();
+    }
+
+    [Fact]
+    public void The_sensitive_checks_pass_a_confirmation_number_that_spells_hash_and_still_catch_a_forbidden_property_name_at_any_depth_and_a_protected_value_under_a_valid_property()
+    {
+        // 1. The value that failed CI: a valid confirmation number that contains HASH. Names are clean and no protected value is in it.
+        var spellsHash = JsonDocument.Parse("""{"items":[{"reservationId":"6f1d8a8e-5d4b-4a35-9b4a-3c2f4a6d7e10","confirmationNumber":"BHASHDOTPP65OV4Q6NUQSB"}]}""").RootElement;
+        Assert.Empty(ForbiddenNamesIn(spellsHash));
+        Assert.Empty(LeakedValuesIn(spellsHash, ["FAKE-SECRET-MARKER-ARR1", "guest@example.com"]));
+
+        // 2. A forbidden property NAME is found, whatever its case, in an object, inside an object and inside an array element.
+        Assert.Equal(["Email"], ForbiddenNamesIn(JsonDocument.Parse("""{"Email":"a"}""").RootElement));
+        Assert.Equal(["customerAccountId"], ForbiddenNamesIn(JsonDocument.Parse("""{"items":[{"estimatedArrival":{"customerAccountId":"a"}}]}""").RootElement));
+        Assert.Equal(["GuestAccessTokenHash", "PHONE"], ForbiddenNamesIn(JsonDocument.Parse("""{"items":[{"x":1},{"y":{"GuestAccessTokenHash":"a"},"z":[{"PHONE":"b"}]}]}""").RootElement).Order(StringComparer.Ordinal));
+
+        // 3. A protected VALUE is found under a perfectly valid property name, inside a longer text, in any case, in an array element, and once the JSON escape of "+" is decoded.
+        Assert.Equal(["FAKE-SECRET-MARKER-ARR1"], LeakedValuesIn(JsonDocument.Parse("""{"items":[{"confirmationNumber":"xfake-secret-marker-arr1y"}]}""").RootElement, ["FAKE-SECRET-MARKER-ARR1", "other"]));
+        Assert.Equal(["+84 123 4567"], LeakedValuesIn(JsonDocument.Parse("""{"items":[{"guestDisplayName":"call \u002B84 123 4567 now"}]}""").RootElement, ["+84 123 4567"]));
+    }
+
     private static Guid[] ArrivalIds(JsonElement body) => body.GetProperty("items").EnumerateArray().Select(item => item.GetProperty("reservationId").GetGuid()).ToArray();
 
     private static Guid[] InListOrder(params (DateOnly CheckIn, Guid Id)[] rows) => rows.OrderBy(row => row.CheckIn).ThenBy(row => row.Id.ToString("D"), StringComparer.Ordinal).Select(row => row.Id).ToArray();
@@ -147,9 +210,9 @@ public sealed partial class ReservationCheckInTests
     public async Task Today_and_yesterday_Hold_sourced_and_Direct_one_row_per_booking_in_a_stable_order_with_exactly_the_published_data()
     {
         using var rig = await StartAsync();
-        var (direct, _) = await BookingAsync(rig, false, "arr-direct", startOffset: 3);
-        var (held, _) = await BookingAsync(rig, true, "arr-hold"); // a Hold-sourced booking is always local today + 3
-        var (multi, _) = await BookingAsync(rig, false, "arr-multi", rooms: 2, startOffset: 4);
+        var (direct, directToken) = await BookingAsync(rig, false, "arr-direct", startOffset: 3);
+        var (held, heldToken) = await BookingAsync(rig, true, "arr-hold"); // a Hold-sourced booking is always local today + 3
+        var (multi, multiToken) = await BookingAsync(rig, false, "arr-multi", rooms: 2, startOffset: 4);
         var (tooEarly, _) = await BookingAsync(rig, false, "arr-early", startOffset: 2); // two days before "today" once the clock moves
         var (tomorrow, _) = await BookingAsync(rig, false, "arr-tomorrow", startOffset: 5);
         var openHold = await OpenHoldAsync(rig); // an unconfirmed Hold is not a booking at all
@@ -181,12 +244,17 @@ public sealed partial class ReservationCheckInTests
         var noEstimate = body.GetProperty("items").EnumerateArray().Single(item => item.GetProperty("reservationId").GetGuid() == multi);
         Assert.Equal(JsonValueKind.Null, noEstimate.GetProperty("estimatedArrival").ValueKind);
 
-        // No contact, account, token, payment, Staff, note or version anywhere in it.
-        var text = body.GetRawText();
-        foreach (var secret in new[] { "guest@example.com", "+84 123 4567", "token", "Hash", "email", "phone", "payment", "staff", "reason", "version", "customerAccount", "folio", "balance" })
+        // No contact, account, token, payment, Staff, note or version anywhere in it. By NAME: no property, at any depth and in any array element, is named like one. By VALUE: nothing the fixture seeded for them appears in any string, whatever property holds it
+        // (the stored hash of each guest token is read back, so the keyword "Hash" is not needed to see a leak of it; a confirmation number may spell "hash" and is not one).
+        var tokenHashes = new List<string>();
+        foreach (var reservation in new[] { direct, held, multi })
         {
-            Assert.DoesNotContain(secret, text, StringComparison.OrdinalIgnoreCase);
+            tokenHashes.Add(await ScalarAsync<string>($"""SELECT coalesce("GuestAccessTokenHash", '') AS "Value" FROM "Reservations" WHERE "Id" = '{reservation}'"""));
         }
+
+        Assert.All(tokenHashes, hash => Assert.Matches("^[0-9a-f]{64}$", hash)); // the values to protect exist, so an empty list cannot pass for a clean answer
+        Assert.Empty(ForbiddenNamesIn(body));
+        Assert.Empty(LeakedValuesIn(body, ["guest@example.com", "+84 123 4567", Desk, directToken, heldToken, multiToken, .. tokenHashes]));
 
         // A read writes nothing and publishes no hint, however often it runs.
         await ArrivalsOkAsync(client, cookie);
