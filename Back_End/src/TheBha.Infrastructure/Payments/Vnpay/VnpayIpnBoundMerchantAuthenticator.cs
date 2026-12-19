@@ -42,15 +42,17 @@ public enum VnpayIpnBoundOutcome
 }
 
 /// <summary>
-/// The typed end of one authentication. <see cref="Callback"/> is set for <see cref="VnpayIpnBoundOutcome.BoundMerchantMatched"/> and only then; <see cref="Rejection"/> is set for <see cref="VnpayIpnBoundOutcome.NotAuthentic"/> and only then. Nothing here holds the query, a checksum or a key, and <see cref="object.ToString"/> prints no member.
+/// The typed end of one authentication. <see cref="Callback"/> is set for <see cref="VnpayIpnBoundOutcome.BoundMerchantMatched"/> and only then; <see cref="Rejection"/> is set for <see cref="VnpayIpnBoundOutcome.NotAuthentic"/> and only then. BHA-CHECKOUT-001-PR17A9-1: <see cref="Evidence"/> is set for the four endings AFTER the verifier accepted
+/// the callback (no attempt, no merchant on the attempt, another merchant, the same merchant) and for no other; it is a value of its own, so the callback of a refusal is still never handed on as one that matched. Nothing here holds the query, a checksum or a key, and <see cref="object.ToString"/> prints no member.
 /// </summary>
 public sealed class VnpayIpnBoundResult
 {
-    private VnpayIpnBoundResult(VnpayIpnBoundOutcome outcome, VnpayIpnCallback? callback, VnpayIpnRejection? rejection)
+    private VnpayIpnBoundResult(VnpayIpnBoundOutcome outcome, VnpayIpnCallback? callback, VnpayIpnRejection? rejection, VnpayIpnAuthenticEvidence? evidence)
     {
         Outcome = outcome;
         Callback = callback;
         Rejection = rejection;
+        Evidence = evidence;
     }
 
     public VnpayIpnBoundOutcome Outcome { get; }
@@ -59,11 +61,15 @@ public sealed class VnpayIpnBoundResult
 
     public VnpayIpnRejection? Rejection { get; }
 
-    internal static VnpayIpnBoundResult Refused(VnpayIpnBoundOutcome outcome) => new(outcome, null, null);
+    public VnpayIpnAuthenticEvidence? Evidence { get; }
 
-    internal static VnpayIpnBoundResult NotAuthentic(VnpayIpnRejection rejection) => new(VnpayIpnBoundOutcome.NotAuthentic, null, rejection);
+    internal static VnpayIpnBoundResult Refused(VnpayIpnBoundOutcome outcome) => new(outcome, null, null, null);
 
-    internal static VnpayIpnBoundResult Matched(VnpayIpnCallback callback) => new(VnpayIpnBoundOutcome.BoundMerchantMatched, callback, null);
+    internal static VnpayIpnBoundResult NotAuthentic(VnpayIpnRejection rejection) => new(VnpayIpnBoundOutcome.NotAuthentic, null, rejection, null);
+
+    internal static VnpayIpnBoundResult Authentic(VnpayIpnBoundOutcome outcome, VnpayIpnRelation relation, VnpayIpnCallback callback) => new(outcome, null, null, VnpayIpnAuthenticEvidence.From(callback, relation));
+
+    internal static VnpayIpnBoundResult Matched(VnpayIpnCallback callback) => new(VnpayIpnBoundOutcome.BoundMerchantMatched, callback, null, VnpayIpnAuthenticEvidence.From(callback, VnpayIpnRelation.BoundMerchantMatched));
 }
 
 /// <summary>
@@ -137,16 +143,16 @@ public sealed class VnpayIpnBoundMerchantAuthenticator
         var session = await _sessions.FindAsync(provider, callback.ProviderReference, cancellationToken).ConfigureAwait(false); // one finished read, after authentication only
         if (session is null)
         {
-            return VnpayIpnBoundResult.Refused(VnpayIpnBoundOutcome.NoAttempt);
+            return VnpayIpnBoundResult.Authentic(VnpayIpnBoundOutcome.NoAttempt, VnpayIpnRelation.NoAttempt, callback);
         }
 
         if (session.ProviderMerchant is null)
         {
-            return VnpayIpnBoundResult.Refused(VnpayIpnBoundOutcome.MerchantNotBound);
+            return VnpayIpnBoundResult.Authentic(VnpayIpnBoundOutcome.MerchantNotBound, VnpayIpnRelation.MerchantNotBound, callback);
         }
 
         return string.Equals(session.ProviderMerchant, callback.TmnCode, StringComparison.Ordinal)
             ? VnpayIpnBoundResult.Matched(callback)
-            : VnpayIpnBoundResult.Refused(VnpayIpnBoundOutcome.MerchantMismatch);
+            : VnpayIpnBoundResult.Authentic(VnpayIpnBoundOutcome.MerchantMismatch, VnpayIpnRelation.MerchantMismatch, callback);
     }
 }

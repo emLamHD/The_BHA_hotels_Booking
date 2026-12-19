@@ -167,7 +167,7 @@ public sealed class VnpayIpnBoundMerchantTests
 
         Assert.Equal(VnpayIpnBoundOutcome.BoundMerchantMatched, result.Outcome); // not compared with PayableAmount, not read as a failure or as a success
         Assert.Equal((15_000L, "24", "02"), (result.Callback!.AmountVnd, result.Callback.ResponseCode, result.Callback.TransactionStatus)); // exactly as sent
-        Assert.Equal(["Callback", "Outcome", "Rejection"], typeof(VnpayIpnBoundResult).GetProperties(BindingFlags.Public | BindingFlags.Instance).Select(p => p.Name).Order(StringComparer.Ordinal)); // no amount verdict, no paid flag, no RspCode
+        Assert.Equal(["Callback", "Evidence", "Outcome", "Rejection"], typeof(VnpayIpnBoundResult).GetProperties(BindingFlags.Public | BindingFlags.Instance).Select(p => p.Name).Order(StringComparer.Ordinal)); // no amount verdict, no paid flag, no RspCode
         Assert.Equal(["AuthenticateAsync"], typeof(VnpayIpnBoundMerchantAuthenticator).GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly).Select(m => m.Name));
         Assert.Equal(typeof(VnpayIpnBoundResult).ToString(), result.ToString()); // prints no member: no reference, no merchant, no amount
     }
