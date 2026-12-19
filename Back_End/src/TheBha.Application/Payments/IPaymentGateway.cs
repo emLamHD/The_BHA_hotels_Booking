@@ -43,6 +43,12 @@ public interface IPaymentCheckoutGateway : IPaymentGateway
     /// stored copy is what a guest is sent to. <see cref="BuildCheckoutUrl"/> is never called for such a gateway.
     /// </summary>
     bool StoresCheckoutUrl => false;
+
+    /// <summary>
+    /// BHA-CHECKOUT-001-PR17A8B: this provider issues a link only for the merchant bound to the attempt. True means an attempt with no bound merchant gets no link at all (issued or stored), the merchant is passed in <see cref="CreatePaymentSession.ProviderMerchant"/> and the
+    /// answer must say which one it used. False (the default) keeps every earlier provider as it was.
+    /// </summary>
+    bool BindsMerchant => false;
 }
 
 /// <summary>The gateway could not (yet) say whether a session exists: a timeout, a temporary error or an outcome the adapter cannot judge. The attempt and its hold stay as they are and the caller may ask again with the same key.</summary>
@@ -63,7 +69,7 @@ public sealed class PaymentGatewayUnavailableException : Exception
 /// What is needed to open a session. The amount is whole đồng that the server decided; no card or guest-chosen number reaches here. <paramref name="ClientAddress"/> (PR17A5) is the connection address the edge saw after the forwarded-headers middleware, for a provider
 /// that signs it into its link: null when there is none, never a default and never part of the request's fingerprint. <see cref="object.ToString"/> prints no member, so a logged request shows neither the address nor the reference.
 /// </summary>
-public sealed record CreatePaymentSession(Guid AttemptId, string ProviderReference, long AmountVnd, DateTimeOffset ExpiresAtUtc, System.Net.IPAddress? ClientAddress = null)
+public sealed record CreatePaymentSession(Guid AttemptId, string ProviderReference, long AmountVnd, DateTimeOffset ExpiresAtUtc, System.Net.IPAddress? ClientAddress = null, string? ProviderMerchant = null)
 {
     private bool PrintMembers(System.Text.StringBuilder builder) => false;
 }
@@ -72,7 +78,7 @@ public sealed record CreatePaymentSession(Guid AttemptId, string ProviderReferen
 /// The provider's answer: its own id of the session and the page to send the guest to. <paramref name="TransactionDate"/> (PR17A4) is the date text the stored link was signed with, 14 digits (yyyyMMddHHmmss), exactly as the adapter signed it: required of a gateway that
 /// <see cref="IPaymentCheckoutGateway.StoresCheckoutUrl"/> and null for any other.
 /// </summary>
-public sealed record PaymentSessionCreated(string ProviderSessionRef, string CheckoutUrl, string? TransactionDate = null);
+public sealed record PaymentSessionCreated(string ProviderSessionRef, string CheckoutUrl, string? TransactionDate = null, string? ProviderMerchant = null);
 
 /// <summary>An HTTP notification as received: the exact bytes (a signature is over them) and the header values by name.</summary>
 public sealed record GatewayNotificationEnvelope(ReadOnlyMemory<byte> RawBody, IReadOnlyDictionary<string, string> Headers);

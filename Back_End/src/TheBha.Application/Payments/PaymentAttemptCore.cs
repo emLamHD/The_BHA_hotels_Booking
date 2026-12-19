@@ -19,8 +19,10 @@ public static class PaymentAttemptLimits
 /// <summary>
 /// What may create a NEW attempt, already normalized (BHA-CHECKOUT-001-PR15B2; PR15C binds <c>Booking:OnlinePayment:PropertyIds</c> and the global stop to it). Nothing here is read from configuration by the core, and
 /// <see cref="Denied"/> (nothing granted, no provider) is what a core built without a policy uses, so it refuses to create. A replay is never judged by it.
+/// <paramref name="BindsMerchant"/> (PR17A8B) is the <see cref="IPaymentCheckoutGateway.BindsMerchant"/> of the very gateway whose provider is <paramref name="Provider"/>: only then is a NEW attempt bound to a merchant (and refused without one); false keeps the attempt
+/// merchant-free whatever else is registered in the host.
 /// </summary>
-public sealed record OnlinePaymentPolicy(bool AcceptingNewReservations, IReadOnlySet<Guid> AllowedPropertyIds, string? Provider)
+public sealed record OnlinePaymentPolicy(bool AcceptingNewReservations, IReadOnlySet<Guid> AllowedPropertyIds, string? Provider, bool BindsMerchant = false)
 {
     public static OnlinePaymentPolicy Denied { get; } = new(true, new HashSet<Guid>(), null);
 }
@@ -54,7 +56,8 @@ public sealed record PaymentAttemptView(
     string Provider,
     string ProviderReference,
     string? ProviderSessionRef,
-    StoredCheckoutLink? StoredLink = null);
+    StoredCheckoutLink? StoredLink = null,
+    string? ProviderMerchant = null);
 
 /// <summary>
 /// BHA-CHECKOUT-001-PR17A4: the final checkout link of a gateway whose link cannot be rebuilt from its session reference, together with the transaction date text it was signed with. The two travel as one value: a link without its date, or a date without its link, is not a
@@ -165,6 +168,9 @@ public enum PaymentSessionRecordStatus
     /// <summary>The reference is the stored one now (kept as it was, or stored for the first time).</summary>
     Recorded,
 
+    /// <summary>PR17A8B: the attempt is bound to a merchant and the gateway reported none or another one: nothing was stored and the row is as it was.</summary>
+    MerchantMismatch,
+
     /// <summary>Another session (reference, link or date) was stored first and is kept; the one offered was not stored.</summary>
     ReferenceConflict,
     NotFound
@@ -182,9 +188,23 @@ public interface IPaymentAttemptStore
     /// An Initiated attempt found at or after its expiry becomes Expired (the hold is not touched) and still keeps the reference; an attempt that has moved on (Confirmed, NeedsReview, …) keeps its status.
     /// <paramref name="link"/> (PR17A4) is the stored link and its date of a gateway that issues one; it is written with the reference in the same step, the first valid commit wins, and a later offer of another reference, link or date changes nothing (<see cref="PaymentSessionRecordStatus.ReferenceConflict"/>).
     /// </summary>
-    Task<PaymentSessionRecordResult> RecordSessionAsync(Guid attemptId, string providerSessionRef, StoredCheckoutLink? link, CancellationToken cancellationToken);
+    /// <param name="providerMerchant">
+    /// PR17A8B: the merchant the gateway reports it used. An attempt bound to a merchant at creation stores a session only when this equals the bound one exactly (ordinal), else <see cref="PaymentSessionRecordStatus.MerchantMismatch"/> and nothing changes; this step never binds a merchant
+    /// and ignores the value for an attempt that has none.
+    /// </param>
+    Task<PaymentSessionRecordResult> RecordSessionAsync(Guid attemptId, string providerSessionRef, StoredCheckoutLink? link, CancellationToken cancellationToken, string? providerMerchant = null);
 
     Task<PaymentAttemptReadResult> ReadAsync(Guid attemptId, Guid? customerAccountId, string? guestAccessTokenHash, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// BHA-CHECKOUT-001-PR17A8B: the merchant that may issue a NEW payment link for one provider at one Property, from the server's own configuration and never from a request. Null or blank means none (no basis, or the merchant may not issue). It is asked inside Tx A, after the replay lookup
+/// and only for a new attempt, so it must read configuration already in memory or in the same database and make no network call. Nothing registers one at runtime; a test host does. Apart from <see cref="IPaymentExpectedMerchants"/> on purpose: that one answers what a charge is compared with
+/// and is registered for workers, so reusing it would turn binding on wherever a verifier is wired.
+/// </summary>
+public interface IPaymentIssuingMerchants
+{
+    Task<string?> FindAsync(string provider, Guid propertyId, CancellationToken cancellationToken);
 }
 
 public interface IPaymentAttemptCreation

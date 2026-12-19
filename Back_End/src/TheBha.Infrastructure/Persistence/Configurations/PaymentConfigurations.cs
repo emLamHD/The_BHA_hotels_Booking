@@ -50,6 +50,8 @@ internal sealed class PaymentAttemptConfiguration : IEntityTypeConfiguration<Pay
             table.HasCheckConstraint(
                 "CK_PaymentAttempts_Provider",
                 "btrim(\"Provider\") <> '' AND btrim(\"ProviderReference\") <> '' AND (\"ProviderSessionRef\" IS NULL OR btrim(\"ProviderSessionRef\") <> '')");
+            // PR17A8B: a bound merchant is a non-blank identifier; null stays valid for every older row and every provider that binds none.
+            table.HasCheckConstraint("CK_PaymentAttempts_ProviderMerchant", "\"ProviderMerchant\" IS NULL OR btrim(\"ProviderMerchant\") <> ''");
             // PR17A4: a stored link and its transaction date come together, with a session reference; the date is 14 digits that spell a month, day and time of day.
             table.HasCheckConstraint(
                 "CK_PaymentAttempts_StoredLink",
@@ -73,6 +75,7 @@ internal sealed class PaymentAttemptConfiguration : IEntityTypeConfiguration<Pay
         builder.Property(attempt => attempt.PayableAmount).HasColumnType("bigint");
         builder.Property(attempt => attempt.Provider).HasMaxLength(PaymentFieldLimits.Provider).IsRequired();
         builder.Property(attempt => attempt.ProviderReference).HasMaxLength(PaymentFieldLimits.ProviderReference).IsRequired();
+        builder.Property(attempt => attempt.ProviderMerchant).HasMaxLength(PaymentChargeEvidence.MaxMerchantLength);
         builder.Property(attempt => attempt.ProviderSessionRef).HasMaxLength(PaymentFieldLimits.ProviderSessionRef);
         builder.Property(attempt => attempt.CheckoutUrl).HasMaxLength(PaymentFieldLimits.CheckoutUrl);
         builder.Property(attempt => attempt.CheckoutTransactionDate).HasMaxLength(PaymentFieldLimits.CheckoutTransactionDate).IsFixedLength();

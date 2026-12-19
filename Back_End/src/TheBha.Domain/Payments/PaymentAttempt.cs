@@ -64,7 +64,8 @@ public sealed class PaymentAttempt
         string requestFingerprint,
         string provider,
         string providerReference,
-        DateTimeOffset utcNow)
+        DateTimeOffset utcNow,
+        string? providerMerchant = null)
     {
         ArgumentNullException.ThrowIfNull(hold);
         BookingGuard.RequireUtc(utcNow, nameof(utcNow));
@@ -94,6 +95,8 @@ public sealed class PaymentAttempt
         RulesVersion = quote.RulesVersion;
         Provider = DomainGuard.Required(provider, nameof(provider), PaymentFieldLimits.Provider);
         ProviderReference = DomainGuard.Required(providerReference, nameof(providerReference), PaymentFieldLimits.ProviderReference);
+        // Exact text, kept as given (it is compared ordinally later): a merchant that cannot be stored as it is never becomes a trimmed one.
+        ProviderMerchant = providerMerchant is null ? null : PaymentChargeEvidence.CanStore(providerMerchant, PaymentChargeEvidence.MaxMerchantLength) ? providerMerchant : throw new DomainException("providerMerchant cannot be stored as given.");
         Status = PaymentAttemptStatus.Initiated;
         CreatedAtUtc = hold.CreatedAtUtc;
         ExpiresAtUtc = hold.ExpiresAtUtc;
@@ -123,6 +126,12 @@ public sealed class PaymentAttempt
 
     /// <summary>The merchant's own code for this attempt, sent to the gateway at session creation. Unique per provider.</summary>
     public string ProviderReference { get; private set; } = string.Empty;
+
+    /// <summary>
+    /// BHA-CHECKOUT-001-PR17A8B: the merchant this attempt's payment link is issued for, chosen once in Tx A from the server's own configuration and never changed (no member sets it after the constructor). An identifier, not a secret. Null on every row written before this existed and on every
+    /// provider that does not bind a merchant: such a row is never given a merchant afterwards, from a link or from the Property's current configuration.
+    /// </summary>
+    public string? ProviderMerchant { get; private set; }
 
     public string? ProviderSessionRef { get; private set; }
 
