@@ -296,3 +296,42 @@ internal sealed class PaymentChargeEvidenceConfiguration : IEntityTypeConfigurat
         builder.HasIndex(evidence => new { evidence.Provider, evidence.ProviderTransactionId }).IsUnique();
     }
 }
+
+/// <summary>
+/// BHA-CHECKOUT-001-PR17A9-2: the triage store of authentic IPN callbacks that did not match an attempt's merchant. Standalone on purpose: no foreign key (the reference may name no attempt), no status, no partial index, nothing a sweep could pick up. The database holds what the
+/// verifier already proved about the seven fields (so a row can only be a callback that was accepted), that the event id is the evidence's own <c>ipn1:</c> plus the full digest, and that the relation is one of the three this table keeps.
+/// </summary>
+internal sealed class PaymentIpnObservationConfiguration : IEntityTypeConfiguration<PaymentIpnObservation>
+{
+    public void Configure(EntityTypeBuilder<PaymentIpnObservation> builder)
+    {
+        builder.ToTable("PaymentIpnObservations", table =>
+        {
+            table.HasCheckConstraint("CK_PaymentIpnObservations_Ids", $"\"Id\" <> {PaymentSql.NoUuid}");
+            table.HasCheckConstraint(
+                "CK_PaymentIpnObservations_Text",
+                $"btrim(\"Provider\") <> '' AND \"PayloadHash\" ~ {PaymentSql.Hash} AND \"ProviderEventId\" = 'ipn1:' || \"PayloadHash\" AND \"ProviderReference\" <> '' AND \"ProviderReference\" = btrim(\"ProviderReference\") AND \"TmnCode\" ~ '^[A-Za-z0-9]+$'");
+            table.HasCheckConstraint(
+                "CK_PaymentIpnObservations_Fields",
+                "\"AmountVnd\" > 0 AND \"ResponseCode\" ~ '^[0-9]{2}$' AND \"TransactionStatus\" ~ '^[0-9]{2}$' AND \"TransactionNo\" ~ '^[0-9]{1,15}$' AND (\"PayDate\" IS NULL OR \"PayDate\" ~ '^[0-9]{14}$')");
+            table.HasCheckConstraint("CK_PaymentIpnObservations_Relation", "\"Relation\" IN ('NoAttempt', 'MerchantNotBound', 'MerchantMismatch')");
+        });
+
+        builder.HasKey(observation => observation.Id);
+        builder.Property(observation => observation.Provider).HasMaxLength(PaymentFieldLimits.Provider).IsRequired();
+        builder.Property(observation => observation.ProviderEventId).HasMaxLength(PaymentFieldLimits.ProviderEventId).IsRequired();
+        builder.Property(observation => observation.PayloadHash).HasMaxLength(BookingFieldLimits.Sha256Hash).IsFixedLength().IsRequired();
+        builder.Property(observation => observation.ProviderReference).HasMaxLength(PaymentFieldLimits.ProviderReference).IsRequired();
+        builder.Property(observation => observation.TmnCode).HasMaxLength(PaymentChargeEvidence.MaxMerchantLength).IsRequired();
+        builder.Property(observation => observation.AmountVnd).HasColumnType("bigint");
+        builder.Property(observation => observation.ResponseCode).HasMaxLength(2).IsFixedLength().IsRequired();
+        builder.Property(observation => observation.TransactionStatus).HasMaxLength(2).IsFixedLength().IsRequired();
+        builder.Property(observation => observation.TransactionNo).HasMaxLength(PaymentIpnObservation.MaxTransactionNoLength).IsRequired();
+        builder.Property(observation => observation.PayDate).HasMaxLength(PaymentIpnObservation.PayDateLength).IsFixedLength();
+        builder.Property(observation => observation.Relation).HasConversion<string>().HasMaxLength(16).IsRequired();
+        builder.Property(observation => observation.ReceivedAtUtc).HasColumnType("timestamp with time zone");
+
+        // The same key as the inbox, in this table: one authentic content, one observation. Never a TransactionNo key: a number of only zeros names no payment.
+        builder.HasIndex(observation => new { observation.Provider, observation.ProviderEventId }).IsUnique();
+    }
+}

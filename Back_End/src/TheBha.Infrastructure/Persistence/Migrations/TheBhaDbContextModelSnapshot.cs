@@ -2133,6 +2133,88 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("TheBha.Domain.Payments.PaymentIpnObservation", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("AmountVnd")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("PayDate")
+                        .HasMaxLength(14)
+                        .HasColumnType("character(14)")
+                        .IsFixedLength();
+
+                    b.Property<string>("PayloadHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character(64)")
+                        .IsFixedLength();
+
+                    b.Property<string>("Provider")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<string>("ProviderEventId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("ProviderReference")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTimeOffset>("ReceivedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Relation")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<string>("ResponseCode")
+                        .IsRequired()
+                        .HasMaxLength(2)
+                        .HasColumnType("character(2)")
+                        .IsFixedLength();
+
+                    b.Property<string>("TmnCode")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("TransactionNo")
+                        .IsRequired()
+                        .HasMaxLength(15)
+                        .HasColumnType("character varying(15)");
+
+                    b.Property<string>("TransactionStatus")
+                        .IsRequired()
+                        .HasMaxLength(2)
+                        .HasColumnType("character(2)")
+                        .IsFixedLength();
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Provider", "ProviderEventId")
+                        .IsUnique();
+
+                    b.ToTable("PaymentIpnObservations", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_PaymentIpnObservations_Fields", "\"AmountVnd\" > 0 AND \"ResponseCode\" ~ '^[0-9]{2}$' AND \"TransactionStatus\" ~ '^[0-9]{2}$' AND \"TransactionNo\" ~ '^[0-9]{1,15}$' AND (\"PayDate\" IS NULL OR \"PayDate\" ~ '^[0-9]{14}$')");
+
+                            t.HasCheckConstraint("CK_PaymentIpnObservations_Ids", "\"Id\" <> '00000000-0000-0000-0000-000000000000'::uuid");
+
+                            t.HasCheckConstraint("CK_PaymentIpnObservations_Relation", "\"Relation\" IN ('NoAttempt', 'MerchantNotBound', 'MerchantMismatch')");
+
+                            t.HasCheckConstraint("CK_PaymentIpnObservations_Text", "btrim(\"Provider\") <> '' AND \"PayloadHash\" ~ '^[0-9a-f]{64}$' AND \"ProviderEventId\" = 'ipn1:' || \"PayloadHash\" AND \"ProviderReference\" <> '' AND \"ProviderReference\" = btrim(\"ProviderReference\") AND \"TmnCode\" ~ '^[A-Za-z0-9]+$'");
+                        });
+                });
+
             modelBuilder.Entity("TheBha.Domain.Payments.PaymentProviderEvent", b =>
                 {
                     b.Property<Guid>("Id")
