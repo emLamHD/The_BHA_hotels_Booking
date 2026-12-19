@@ -16,6 +16,12 @@ public enum VnpayQueryDrLookupOutcome
     NoAttempt,
     /// <summary>The attempt exists but has no stored session, hence no transaction date. Nothing was sent and none is invented.</summary>
     NoTransactionDate,
+    /// <summary>BHA-CHECKOUT-001-PR17A8C (<see cref="VnpayQueryDrBoundMerchantLookup"/> only): the attempt exists but no merchant was bound to it in Tx A (an older attempt). Nothing was sent; the merchant is neither guessed from the property, the link nor the configuration, and this is not "not found".</summary>
+    MerchantNotBound,
+    /// <summary>BHA-CHECKOUT-001-PR17A8C (<see cref="VnpayQueryDrBoundMerchantLookup"/> only): the attempt's merchant has no configuration any more (or none that matches it exactly). Nothing was sent; another merchant's key is never used instead.</summary>
+    NoMerchantConfiguration,
+    /// <summary>BHA-CHECKOUT-001-PR17A8C (<see cref="VnpayQueryDrBoundMerchantLookup"/> only): the attempt's merchant has a configuration that is not declared for <see cref="VnpayMerchantUse.SignQueryDr"/>. Nothing was sent.</summary>
+    MerchantNotPermitted,
     /// <summary>The attempt was read and the transport was asked once; see <see cref="VnpayQueryDrLookupResult.Call"/>, which may itself be a failure (also <see cref="VnpayQueryDrCallOutcome.InvalidInput"/> for data that cannot be signed).</summary>
     Called,
 }
