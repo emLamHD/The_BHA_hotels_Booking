@@ -10,6 +10,12 @@ public sealed record VnpayQueryDrHttpOptions(string Endpoint, string HashSecret,
     private bool PrintMembers(StringBuilder builder) => false;
 }
 
+/// <summary>BHA-CHECKOUT-001-PR17A8C: the settings of a transport that holds NO key. Only endpoint and timeout (same rules as <see cref="VnpayQueryDrHttpOptions"/>); the merchant, with its key, comes with each call. <see cref="object.ToString"/> prints no member.</summary>
+public sealed record VnpayQueryDrEndpointOptions(string Endpoint, TimeSpan Timeout)
+{
+    private bool PrintMembers(StringBuilder builder) => false;
+}
+
 /// <summary>How one QueryDR call ended. Only the category: the caller cancelling is not an outcome (it is the <see cref="OperationCanceledException"/> of the caller's own token).</summary>
 public enum VnpayQueryDrCallOutcome
 {
@@ -74,7 +80,7 @@ public sealed class VnpayQueryDrHttpTransport
 
     private readonly HttpClient _client;
     private readonly Uri _endpoint;
-    private readonly string _hashSecret;
+    private readonly string? _hashSecret; // null when built from VnpayQueryDrEndpointOptions: the key then comes with each call
     private readonly TimeSpan _timeout;
     private readonly TimeProvider _clock;
 
@@ -84,27 +90,55 @@ public sealed class VnpayQueryDrHttpTransport
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(clock);
-        if (options.Endpoint is not { Length: > 0 } endpoint || endpoint != endpoint.Trim() || endpoint.Contains('#') || endpoint.Any(char.IsControl) ||
-            !Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps || uri.Host.Length == 0 || uri.UserInfo.Length != 0 || uri.Fragment.Length != 0)
-        {
-            throw new ArgumentException("VNPAY QueryDR transport: Endpoint must be an absolute https URL without user information or fragment.", nameof(options));
-        }
-
+        var uri = CheckEndpoint(options.Endpoint, nameof(options));
         if (string.IsNullOrWhiteSpace(options.HashSecret) || options.HashSecret.Any(char.IsControl))
         {
             throw new ArgumentException("VNPAY QueryDR transport: HashSecret must be a non-blank text without control characters.", nameof(options));
         }
 
-        if (options.Timeout <= TimeSpan.Zero || options.Timeout > MaxTimeout)
-        {
-            throw new ArgumentException("VNPAY QueryDR transport: Timeout must be greater than zero and at most 120 seconds.", nameof(options));
-        }
-
+        CheckTimeout(options.Timeout, nameof(options));
         _client = client;
         _endpoint = uri;
         _hashSecret = options.HashSecret;
         _timeout = options.Timeout;
         _clock = clock;
+    }
+
+    /// <summary>BHA-CHECKOUT-001-PR17A8C: a transport with endpoint and timeout only. It holds no key and no merchant: every call names the <see cref="VnpayMerchantConfig"/> it is made for (<see cref="QueryAsync(VnpayQueryDrRequest, long, VnpayMerchantConfig, CancellationToken)"/>), and the shared <see cref="HttpClient"/> is neither configured nor given a header for it. A factory, not a second constructor, so no existing call becomes ambiguous.</summary>
+    public static VnpayQueryDrHttpTransport CreateKeyless(HttpClient client, VnpayQueryDrEndpointOptions options, TimeProvider clock) => new(client, options, clock, keyless: true);
+
+    private VnpayQueryDrHttpTransport(HttpClient client, VnpayQueryDrEndpointOptions options, TimeProvider clock, bool keyless)
+    {
+        _ = keyless;
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(clock);
+        var uri = CheckEndpoint(options.Endpoint, nameof(options));
+        CheckTimeout(options.Timeout, nameof(options));
+        _client = client;
+        _endpoint = uri;
+        _hashSecret = null;
+        _timeout = options.Timeout;
+        _clock = clock;
+    }
+
+    private static Uri CheckEndpoint(string? endpoint, string parameter)
+    {
+        if (endpoint is not { Length: > 0 } || endpoint != endpoint.Trim() || endpoint.Contains('#') || endpoint.Any(char.IsControl) ||
+            !Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps || uri.Host.Length == 0 || uri.UserInfo.Length != 0 || uri.Fragment.Length != 0)
+        {
+            throw new ArgumentException("VNPAY QueryDR transport: Endpoint must be an absolute https URL without user information or fragment.", parameter);
+        }
+
+        return uri;
+    }
+
+    private static void CheckTimeout(TimeSpan timeout, string parameter)
+    {
+        if (timeout <= TimeSpan.Zero || timeout > MaxTimeout)
+        {
+            throw new ArgumentException("VNPAY QueryDR transport: Timeout must be greater than zero and at most 120 seconds.", parameter);
+        }
     }
 
     /// <summary>The handler a real host must put under the client: no redirect, no cookies, no decompression, everything else (TLS validation included) left at the platform default. Nothing calls it in this slice.</summary>
@@ -116,11 +150,28 @@ public sealed class VnpayQueryDrHttpTransport
     };
 
     /// <summary>Asks VNPAY about ONE transaction. <paramref name="amountVnd"/> is the PayableAmount in whole VND that the answer must carry; merchant and reference are those of <paramref name="request"/>.</summary>
-    public async Task<VnpayQueryDrCallResult> QueryAsync(VnpayQueryDrRequest request, long amountVnd, CancellationToken cancellationToken = default)
+    public async Task<VnpayQueryDrCallResult> QueryAsync(VnpayQueryDrRequest request, long amountVnd, CancellationToken cancellationToken = default) =>
+        await SendAsync(request, amountVnd, _hashSecret ?? throw new InvalidOperationException("VNPAY QueryDR transport: this transport holds no key; call the overload that names the merchant."), cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
+    /// BHA-CHECKOUT-001-PR17A8C: asks about ONE transaction for ONE merchant, the key of which comes with this call and is used for the request signature AND for the check of the answer: no other key is tried and nothing falls back. The merchant must be declared for
+    /// <see cref="VnpayMerchantUse.SignQueryDr"/> and its code must be the request's <c>TmnCode</c>; otherwise nothing is sent (<see cref="VnpayQueryDrCallOutcome.InvalidInput"/>). The caller choosing the merchant (the selector, from the attempt's stored merchant) is not repeated here.
+    /// </summary>
+    public async Task<VnpayQueryDrCallResult> QueryAsync(VnpayQueryDrRequest request, long amountVnd, VnpayMerchantConfig merchant, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(merchant);
+        cancellationToken.ThrowIfCancellationRequested();
+        return (merchant.Uses & VnpayMerchantUse.SignQueryDr) == 0 || !string.Equals(request.TmnCode, merchant.TmnCode, StringComparison.Ordinal)
+            ? new VnpayQueryDrCallResult(VnpayQueryDrCallOutcome.InvalidInput)
+            : await SendAsync(request, amountVnd, merchant.HashSecret, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<VnpayQueryDrCallResult> SendAsync(VnpayQueryDrRequest request, long amountVnd, string hashSecret, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         cancellationToken.ThrowIfCancellationRequested();
-        if (!TryPrepare(request, amountVnd, out var body, out var expectation))
+        if (!TryPrepare(request, amountVnd, hashSecret, out var body, out var expectation))
         {
             return new VnpayQueryDrCallResult(VnpayQueryDrCallOutcome.InvalidInput);
         }
@@ -167,7 +218,7 @@ public sealed class VnpayQueryDrHttpTransport
                 return new VnpayQueryDrCallResult(VnpayQueryDrCallOutcome.ResponseNotUtf8);
             }
 
-            return VnpayQueryDrResponseVerifier.TryVerify(json, expectation, _hashSecret, out var transaction, out var rejection)
+            return VnpayQueryDrResponseVerifier.TryVerify(json, expectation, hashSecret, out var transaction, out var rejection)
                 ? new VnpayQueryDrCallResult(VnpayQueryDrCallOutcome.Verified, Transaction: transaction)
                 : new VnpayQueryDrCallResult(VnpayQueryDrCallOutcome.ResponseRejected, Rejection: rejection);
         }
@@ -186,14 +237,14 @@ public sealed class VnpayQueryDrHttpTransport
     }
 
     /// <summary>Builds the signed body and the expectation BEFORE anything is sent, so a bad input never reaches the handler. The probe call lets the verifier's own checks of the expectation (merchant, reference, amount range) speak, instead of repeating them here.</summary>
-    private bool TryPrepare(VnpayQueryDrRequest request, long amountVnd, out string body, out VnpayQueryDrExpectation expectation)
+    private static bool TryPrepare(VnpayQueryDrRequest request, long amountVnd, string hashSecret, out string body, out VnpayQueryDrExpectation expectation)
     {
         body = string.Empty;
         expectation = new VnpayQueryDrExpectation(request.TmnCode, request.ProviderReference, amountVnd);
         try
         {
-            body = VnpayQueryDrRequestBuilder.Build(request, _hashSecret);
-            _ = VnpayQueryDrResponseVerifier.TryVerify("{}", expectation, _hashSecret, out _, out _);
+            body = VnpayQueryDrRequestBuilder.Build(request, hashSecret);
+            _ = VnpayQueryDrResponseVerifier.TryVerify("{}", expectation, hashSecret, out _, out _);
             return true;
         }
         catch (ArgumentException)
