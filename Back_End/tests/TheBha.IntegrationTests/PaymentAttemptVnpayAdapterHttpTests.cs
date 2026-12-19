@@ -25,6 +25,15 @@ public sealed partial class PaymentAttemptHttpTests
     /// <summary>The adapter behind the port, as a test host would compose it. The notification and lookup halves are not part of this slice and say so.</summary>
     private sealed class VnpayAdapterTestGateway(VnpayPayOutboundAdapter adapter, PostgreSqlWebApplicationFactory.MutableTimeProvider clock) : IPaymentCheckoutGateway
     {
+        /// <summary>PR17A8B: the provider's capability as the adapter's composer declares it; off for every earlier test.</summary>
+        public bool BindsMerchant { get; init; }
+
+        /// <summary>PR17A8B: replaces the answer the adapter gave (a missing or another merchant). Null keeps it.</summary>
+        public Func<PaymentSessionCreated, PaymentSessionCreated>? Answer { get; set; }
+
+        /// <summary>PR17A8B: the composer changes the adapter between calls (a merchant that lost its right to issue).</summary>
+        public void UseAdapter(VnpayPayOutboundAdapter next) => adapter = next;
+
         private readonly object _gate = new();
         private readonly System.Collections.Concurrent.ConcurrentQueue<CreatePaymentSession> _calls = new();
         private int _ordinal;
@@ -62,7 +71,8 @@ public sealed partial class PaymentAttemptHttpTests
                     clock.UtcNow = at(Interlocked.Increment(ref _ordinal));
                 }
 
-                return adapter.CreateSession(request);
+                var made = adapter.CreateSession(request);
+                return Answer is { } change ? change(made) : made;
             }
         }
 

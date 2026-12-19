@@ -1966,6 +1966,10 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         .HasMaxLength(32)
                         .HasColumnType("character varying(32)");
 
+                    b.Property<string>("ProviderMerchant")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
                     b.Property<string>("ProviderReference")
                         .IsRequired()
                         .HasMaxLength(64)
@@ -2049,6 +2053,8 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                             t.HasCheckConstraint("CK_PaymentAttempts_Ownership", "(\"CustomerAccountId\" IS NOT NULL AND \"GuestAccessTokenHash\" IS NULL) OR (\"CustomerAccountId\" IS NULL AND \"GuestAccessTokenHash\" IS NOT NULL)");
 
                             t.HasCheckConstraint("CK_PaymentAttempts_Provider", "btrim(\"Provider\") <> '' AND btrim(\"ProviderReference\") <> '' AND (\"ProviderSessionRef\" IS NULL OR btrim(\"ProviderSessionRef\") <> '')");
+
+                            t.HasCheckConstraint("CK_PaymentAttempts_ProviderMerchant", "\"ProviderMerchant\" IS NULL OR btrim(\"ProviderMerchant\") <> ''");
 
                             t.HasCheckConstraint("CK_PaymentAttempts_Reservation", "(\"Status\" = 'Confirmed') = (\"ReservationId\" IS NOT NULL)");
 

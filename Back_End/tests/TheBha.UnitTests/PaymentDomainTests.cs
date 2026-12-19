@@ -122,6 +122,24 @@ public sealed class PaymentDomainTests
     }
 
     [Fact]
+    public void A_bound_merchant_is_set_only_by_the_constructor_exactly_as_given_and_a_blank_overlong_or_control_one_is_refused()
+    {
+        Assert.Null(NewAttempt().ProviderMerchant);
+        var bound = new PaymentAttempt(Guid.NewGuid(), NewHold(), PaymentOption.Full, null, Hash, Hash, Hash, Hash, "fake", "ref-1", Now, "TESTMRC1");
+        Assert.Equal("TESTMRC1", bound.ProviderMerchant);
+        Assert.False(typeof(PaymentAttempt).GetProperty(nameof(PaymentAttempt.ProviderMerchant))!.SetMethod!.IsPublic);
+
+        bound.RecordSession("session-1", Now.AddMinutes(1));
+        bound.Expire(Now.AddMinutes(16));
+        Assert.Equal("TESTMRC1", bound.ProviderMerchant); // no later step touches it
+
+        foreach (var refused in new[] { string.Empty, "   ", new string('a', 129), "TEST\nMRC" })
+        {
+            Assert.Throws<DomainException>(() => new PaymentAttempt(Guid.NewGuid(), NewHold(), PaymentOption.Full, null, Hash, Hash, Hash, Hash, "fake", "ref-1", Now, refused));
+        }
+    }
+
+    [Fact]
     public void Only_the_edges_of_the_state_diagram_are_allowed_and_confirmed_cancelled_and_failed_are_final()
     {
         var allowed = new HashSet<(PaymentAttemptStatus, PaymentAttemptStatus)>

@@ -13,6 +13,12 @@ public sealed record VnpayPayOptions(string PayUrl, string ReturnUrl, string Tmn
     private bool PrintMembers(StringBuilder builder) => false;
 }
 
+/// <summary>BHA-CHECKOUT-001-PR17A8B: the PAY parameters every merchant shares; the merchant code and key come from the selected <see cref="VnpayMerchantConfig"/>. Prints no member.</summary>
+public sealed record VnpayPayEndpointOptions(string PayUrl, string ReturnUrl, string OrderType, string Locale)
+{
+    private bool PrintMembers(StringBuilder builder) => false;
+}
+
 /// <summary>
 /// BHA-CHECKOUT-001-PR17A5: the outbound half of a VNPAY PAY 2.1.0 gateway, and nothing else. It joins the PR17A3 reference mapper and the PR17A1 builder to the stored-link contract of PR17A4: it signs one checkout URL locally and does no I/O.
 /// It is not an <see cref="IPaymentCheckoutGateway"/> (that port also needs IPN verification and QueryDR, which belong to later slices) and nothing registers it at runtime; a test host composes it with a stand-in for those two.
@@ -31,6 +37,7 @@ public sealed class VnpayPayOutboundAdapter
 
     private readonly VnpayPayOptions _options;
     private readonly TimeProvider _clock;
+    private readonly VnpayMerchantConfigSelector? _merchants;
 
     /// <summary>Checks the whole configuration now, by signing a probe URL with it, so a bad value stops the host at start-up (and not a guest at checkout). The failure names the field and the rule, never the value.</summary>
     public VnpayPayOutboundAdapter(VnpayPayOptions options, TimeProvider clock)
@@ -43,6 +50,22 @@ public sealed class VnpayPayOutboundAdapter
         _clock = clock;
         // The builder has accepted PayUrl as an absolute HTTPS URL, so the origin can be cut from it: the same endpoint the URLs are signed for.
         CheckoutOrigin = new Uri(options.PayUrl).GetLeftPart(UriPartial.Authority) + "/";
+    }
+
+    /// <summary>
+    /// PR17A8B: the merchant is the one the attempt is bound to, picked from <paramref name="merchants"/> with <see cref="VnpayMerchantUse.IssuePay"/> and signed with that merchant's own key. A request that names no merchant, or one that is unknown or may not issue, gets no URL: there is no default and no
+    /// fallback to another merchant. The shared endpoint values are checked at start-up exactly as the one-merchant constructor checks them.
+    /// </summary>
+    public VnpayPayOutboundAdapter(VnpayPayEndpointOptions endpoint, VnpayMerchantConfigSelector merchants, TimeProvider clock)
+        : this(Shared(endpoint), clock)
+    {
+        _merchants = merchants ?? throw new ArgumentNullException(nameof(merchants));
+    }
+
+    private static VnpayPayOptions Shared(VnpayPayEndpointOptions endpoint)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        return new VnpayPayOptions(endpoint.PayUrl, endpoint.ReturnUrl, "PROBE000", endpoint.OrderType, endpoint.Locale, "probe-key");
     }
 
     /// <summary>The one HTTPS origin of every URL this adapter signs, derived from the configured endpoint.</summary>
@@ -63,8 +86,24 @@ public sealed class VnpayPayOutboundAdapter
         try
         {
             var txnRef = VnpayReference.ToTxnRef(request.ProviderReference);
-            var url = VnpayPayUrlBuilder.Build(Request(_options, txnRef, request.AmountVnd, address, issuedAt, request.ExpiresAtUtc), _options.HashSecret);
-            return new PaymentSessionCreated(txnRef, url, VnpayTimestamp.Format(issuedAt));
+            var options = _options;
+            if (_merchants is not null)
+            {
+                if (request.ProviderMerchant is null || _merchants.TrySelect(request.ProviderMerchant, VnpayMerchantUse.IssuePay, out var selected) != VnpayMerchantSelectionOutcome.Selected)
+                {
+                    throw new PaymentGatewayUnavailableException();
+                }
+
+                options = _options with { TmnCode = selected!.TmnCode, HashSecret = selected.HashSecret };
+            }
+            else if (request.ProviderMerchant is not null && !string.Equals(request.ProviderMerchant, _options.TmnCode, StringComparison.Ordinal))
+            {
+                // The one-merchant adapter never signs for another merchant than the one named.
+                throw new PaymentGatewayUnavailableException();
+            }
+
+            var url = VnpayPayUrlBuilder.Build(Request(options, txnRef, request.AmountVnd, address, issuedAt, request.ExpiresAtUtc), options.HashSecret);
+            return new PaymentSessionCreated(txnRef, url, VnpayTimestamp.Format(issuedAt), options.TmnCode);
         }
         catch (ArgumentException)
         {

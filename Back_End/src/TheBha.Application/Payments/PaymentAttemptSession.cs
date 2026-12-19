@@ -41,6 +41,12 @@ public sealed class PaymentAttemptSessionCreation(IPaymentAttemptCreation inner,
             return PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.ProviderUnavailable, "No payment provider is available.");
         }
 
+        // PR17A8B: a provider that binds a merchant gives no link, new or stored, to an attempt that has none; the merchant is never inferred from a link or from configuration.
+        if (gateway.BindsMerchant && attempt.ProviderMerchant is null)
+        {
+            return PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.SessionUnavailable, SessionUnavailable);
+        }
+
         if (attempt is { Status: PaymentAttemptStatus.AwaitingPayment, ProviderSessionRef: { } stored })
         {
             // A stored-link gateway never falls back to rebuilding: a row without a whole, acceptable stored link shows none.
@@ -51,7 +57,7 @@ public sealed class PaymentAttemptSessionCreation(IPaymentAttemptCreation inner,
         PaymentSessionCreated? answer;
         try
         {
-            answer = await gateway.CreateSessionAsync(new CreatePaymentSession(attempt.AttemptId, attempt.ProviderReference, attempt.PayableAmount, attempt.ExpiresAtUtc, clientAddress), cancellationToken);
+            answer = await gateway.CreateSessionAsync(new CreatePaymentSession(attempt.AttemptId, attempt.ProviderReference, attempt.PayableAmount, attempt.ExpiresAtUtc, clientAddress, attempt.ProviderMerchant), cancellationToken);
         }
         catch (Exception exception) when (exception is PaymentGatewayUnavailableException or TimeoutException || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
@@ -74,8 +80,8 @@ public sealed class PaymentAttemptSessionCreation(IPaymentAttemptCreation inner,
             return PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.SessionUnavailable, SessionUnavailable);
         }
 
-        var recorded = await store.RecordSessionAsync(attempt.AttemptId, reference, link, cancellationToken);
-        if (recorded.Attempt is not { } after)
+        var recorded = await store.RecordSessionAsync(attempt.AttemptId, reference, link, cancellationToken, answer?.ProviderMerchant);
+        if (recorded.Status == PaymentSessionRecordStatus.MerchantMismatch || recorded.Attempt is not { } after)
         {
             return PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.SessionUnavailable, SessionUnavailable);
         }
@@ -136,7 +142,8 @@ public sealed class PaymentAttemptSessionRead(IPaymentAttemptRead inner, IPaymen
     {
         var read = await inner.GetAsync(attemptId, guestAttemptToken, cancellationToken);
         if (read.Attempt is not { Status: PaymentAttemptStatus.AwaitingPayment, ProviderSessionRef: { } reference } attempt || gateway is null ||
-            !string.Equals(gateway.Provider, attempt.Provider, StringComparison.Ordinal) || clock.GetUtcNow().ToUniversalTime() >= attempt.ExpiresAtUtc)
+            !string.Equals(gateway.Provider, attempt.Provider, StringComparison.Ordinal) || clock.GetUtcNow().ToUniversalTime() >= attempt.ExpiresAtUtc ||
+            (gateway.BindsMerchant && attempt.ProviderMerchant is null))
         {
             return read;
         }

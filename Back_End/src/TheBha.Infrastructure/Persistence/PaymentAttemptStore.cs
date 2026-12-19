@@ -21,7 +21,7 @@ namespace TheBha.Infrastructure.Persistence;
 /// Any exception rolls both rows back. Nothing here calls a provider, writes a Reservation, folio, outbox or calendar row, and a unique violation on the attempt tuple is not recovered: the key's advisory lock serializes every request
 /// that could produce one, so it would be a defect that must surface as an exception rather than an answer. It is public because the test assembly has no access to internals; nothing registers it (PR15C does).
 /// </summary>
-public sealed class PaymentAttemptStore(TheBhaDbContext dbContext, TimeProvider timeProvider, OnlinePaymentPolicy? policy = null) : IPaymentAttemptStore
+public sealed class PaymentAttemptStore(TheBhaDbContext dbContext, TimeProvider timeProvider, OnlinePaymentPolicy? policy = null, IPaymentIssuingMerchants? issuingMerchants = null) : IPaymentAttemptStore
 {
     private const string IdempotencyConflictMessage = "The Idempotency-Key was already used for a different payment request.";
     private readonly OnlinePaymentPolicy _policy = policy ?? OnlinePaymentPolicy.Denied;
@@ -60,6 +60,19 @@ public sealed class PaymentAttemptStore(TheBhaDbContext dbContext, TimeProvider 
             {
                 return await RollbackResultAsync(
                     transaction, PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.ProviderUnavailable, "No payment provider is available."), cancellationToken);
+            }
+
+            // PR17A8B: only when the chosen gateway binds a merchant (the policy says so, nothing is inferred from what else is registered) a NEW attempt is bound to the merchant that may issue its link now, read here after the replay lookup so a replay never asks. A missing source or
+            // merchant means no attempt and no hold; the same answer is written below in the same transaction. A gateway that binds none never reaches the source and leaves the merchant null.
+            string? merchant = null;
+            if (_policy.BindsMerchant)
+            {
+                merchant = issuingMerchants is null ? null : await issuingMerchants.FindAsync(_policy.Provider!, request.Request.PropertyId, cancellationToken);
+                if (!PaymentChargeEvidence.CanStore(merchant, PaymentChargeEvidence.MaxMerchantLength))
+                {
+                    return await RollbackResultAsync(
+                        transaction, PaymentAttemptCreationResult.Of(PaymentAttemptCreationStatus.ProviderUnavailable, "No payment provider is available."), cancellationToken);
+                }
             }
 
             await AdvisoryLockCoordinator.AcquireKeyAsync(
@@ -169,7 +182,8 @@ public sealed class PaymentAttemptStore(TheBhaDbContext dbContext, TimeProvider 
                     request.RequestFingerprint,
                     _policy.Provider!,
                     "bha_" + Guid.NewGuid().ToString("N"),
-                    utcNow);
+                    utcNow,
+                    merchant);
                 if (attempt.TotalAmount != quote.TotalAmount || attempt.PayableAmount != quote.PayableAmount)
                 {
                     throw new InvalidOperationException("The attempt amounts differ from the amounts that were confirmed.");
@@ -196,7 +210,7 @@ public sealed class PaymentAttemptStore(TheBhaDbContext dbContext, TimeProvider 
         }
     }
 
-    public async Task<PaymentSessionRecordResult> RecordSessionAsync(Guid attemptId, string providerSessionRef, StoredCheckoutLink? link, CancellationToken cancellationToken)
+    public async Task<PaymentSessionRecordResult> RecordSessionAsync(Guid attemptId, string providerSessionRef, StoredCheckoutLink? link, CancellationToken cancellationToken, string? providerMerchant = null)
     {
         // The scoped context still tracks the rows Tx A wrote. Forget them: the row read under the lock below must be the latest committed one, not a copy kept from before another request changed it.
         dbContext.ChangeTracker.Clear();
@@ -209,6 +223,13 @@ public sealed class PaymentAttemptStore(TheBhaDbContext dbContext, TimeProvider 
             {
                 await transaction.RollbackAsync(cancellationToken);
                 return new PaymentSessionRecordResult(PaymentSessionRecordStatus.NotFound, null);
+            }
+
+            // PR17A8B: an attempt bound to a merchant keeps a session only for that merchant (exact, ordinal); a missing or other one stores nothing. This step only checks: it never binds, and a row with no merchant is not judged.
+            if (attempt.ProviderMerchant is not null && !string.Equals(attempt.ProviderMerchant, providerMerchant, StringComparison.Ordinal))
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return new PaymentSessionRecordResult(PaymentSessionRecordStatus.MerchantMismatch, Map(attempt));
             }
 
             // The clock is read after the lock: waiting for it can outlast the attempt's life.
@@ -279,7 +300,7 @@ public sealed class PaymentAttemptStore(TheBhaDbContext dbContext, TimeProvider 
     private static PaymentAttemptView Map(PaymentAttempt attempt) => new(
         attempt.Id, attempt.Status, attempt.CurrencyCode, attempt.TotalAmount, attempt.PayableAmount, attempt.CreatedAtUtc, attempt.ExpiresAtUtc,
         attempt.Provider, attempt.ProviderReference, attempt.ProviderSessionRef,
-        attempt.CheckoutUrl is { } url && attempt.CheckoutTransactionDate is { } date ? new StoredCheckoutLink(url, date) : null);
+        attempt.CheckoutUrl is { } url && attempt.CheckoutTransactionDate is { } date ? new StoredCheckoutLink(url, date) : null, attempt.ProviderMerchant);
 
     private static async Task<PaymentAttemptCreationResult> RollbackResultAsync(
         Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction transaction, PaymentAttemptCreationResult result, CancellationToken cancellationToken)
