@@ -12,7 +12,7 @@ namespace TheBha.IntegrationTests;
 /// attempt (cloned row for row, so every CHECK and key still holds). The rows are written with the domain types the store writes. Nothing registers the reader and nothing calls it but these tests.
 /// </summary>
 [Collection(PostgreSqlCollection.Name)]
-public sealed class PaymentExceptionQueueReaderTests(PostgreSqlWebApplicationFactory factory) : PaymentAttemptCoreSupport(factory)
+public sealed partial class PaymentExceptionQueueReaderTests(PostgreSqlWebApplicationFactory factory) : PaymentAttemptCoreSupport(factory)
 {
     private const string Merchant = "merchant-synthetic";
     private const long Amount = 1_500_000;
@@ -297,9 +297,14 @@ public sealed class PaymentExceptionQueueReaderTests(PostgreSqlWebApplicationFac
     }
 
     [Fact]
-    public void No_host_resolves_the_reader_and_only_its_own_two_files_name_it_and_neither_reads_the_triage_tables()
+    public void Only_the_one_Admin_route_resolves_the_reader_and_only_four_source_files_name_it_and_the_reader_stays_read_only()
     {
-        Assert.Null(Factory.Services.GetService<IPaymentExceptionQueueReader>());
+        // PR17 HTTP: the P1A "nothing registers it" invariant is replaced by "one registration, one caller". The reader is resolved as its port, per request scope, and nothing else registers the class itself.
+        using (var scope = Factory.Services.CreateScope())
+        {
+            Assert.IsType<PaymentExceptionQueueReader>(scope.ServiceProvider.GetRequiredService<IPaymentExceptionQueueReader>());
+        }
+
         Assert.Null(Factory.Services.GetService<PaymentExceptionQueueReader>());
 
         var root = new DirectoryInfo(AppContext.BaseDirectory);
@@ -313,8 +318,11 @@ public sealed class PaymentExceptionQueueReaderTests(PostgreSqlWebApplicationFac
             .Where(path => !path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal) && !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
             .ToDictionary(path => path, File.ReadAllText);
         List<string> Naming(string text) => [.. sources.Where(source => source.Value.Contains(text, StringComparison.Ordinal)).Select(source => Path.GetFileName(source.Key)).Order(StringComparer.Ordinal)];
-        Assert.Equal(["PaymentExceptionQueue.cs", "PaymentExceptionQueueReader.cs"], Naming("IPaymentExceptionQueueReader"));
-        Assert.Equal(["PaymentExceptionQueue.cs", "PaymentExceptionQueueReader.cs"], Naming("PaymentExceptionQueueReader")); // the interface name contains the class name: still only these two files
+        // The port, the reader, the one DI line and the one controller: no worker, hosted service, recovery, reconciliation or second route names it. (The port name contains the class name, so both lists are alike.)
+        string[] expected = ["AdminPaymentExceptionQueueController.cs", "InfrastructureServiceCollectionExtensions.cs", "PaymentExceptionQueue.cs", "PaymentExceptionQueueReader.cs"];
+        Assert.Equal(expected, Naming("IPaymentExceptionQueueReader"));
+        Assert.Equal(expected, Naming("PaymentExceptionQueueReader"));
+        Assert.Equal(["AdminPaymentExceptionQueueController.cs", "StaffAccessEvaluator.cs"], Naming("StaffPermission.PaymentExceptionQueueRead")); // the attribute and the Manager mapping, nowhere else
 
         var reader = sources.Single(source => Path.GetFileName(source.Key) == "PaymentExceptionQueueReader.cs").Value;
         Assert.DoesNotContain("PaymentIpnObservations", reader, StringComparison.Ordinal);

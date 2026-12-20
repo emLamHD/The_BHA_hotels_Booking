@@ -7,7 +7,7 @@ namespace TheBha.Infrastructure.Persistence;
 /// <summary>
 /// BHA-CHECKOUT-001 PR17 P1A: <see cref="IPaymentExceptionQueueReader"/> on PostgreSQL. One untracked read. The Property is applied in the database by the inner join to the attempt, before the order and the limit,
 /// so a Charge with no attempt or of another Property can neither appear nor move <c>HasMore</c>. The evidence is the one the store writes under: the same <c>(Provider, ProviderTransactionId)</c>, tested with
-/// <c>EXISTS</c> so a Charge can never be returned twice. Public because the test assembly has no access to internals; nothing registers it and nothing but a test calls it.
+/// <c>EXISTS</c> so a Charge can never be returned twice. Public because the test assembly has no access to internals. Registered for the one Admin GET that is guarded by <c>PaymentExceptionQueueRead</c> and the Property allowlist <c>Booking:PaymentExceptionQueue:PropertyIds</c>; nothing else resolves it.
 /// </summary>
 public sealed class PaymentExceptionQueueReader(TheBhaDbContext dbContext) : IPaymentExceptionQueueReader
 {
