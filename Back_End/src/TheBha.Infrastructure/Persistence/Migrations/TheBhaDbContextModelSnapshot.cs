@@ -2255,6 +2255,10 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                     b.Property<bool>("SignatureValid")
                         .HasColumnType("boolean");
 
+                    b.Property<string>("Source")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
                     b.HasKey("Id");
 
                     b.HasIndex("AttemptId");
@@ -2271,6 +2275,8 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                             t.HasCheckConstraint("CK_PaymentProviderEvents_Ids", "\"Id\" <> '00000000-0000-0000-0000-000000000000'::uuid AND (\"AttemptId\" IS NULL OR \"AttemptId\" <> '00000000-0000-0000-0000-000000000000'::uuid)");
 
                             t.HasCheckConstraint("CK_PaymentProviderEvents_Reference", "\"ProviderReference\" IS NULL OR (\"ProviderReference\" <> '' AND \"ProviderReference\" = btrim(\"ProviderReference\"))");
+
+                            t.HasCheckConstraint("CK_PaymentProviderEvents_Source", "\"Source\" IS NULL OR \"Source\" IN ('VnpayAuthenticatedIpn')");
 
                             t.HasCheckConstraint("CK_PaymentProviderEvents_Status", "\"ProcessingStatus\" IN ('Received', 'Processed', 'Ignored', 'Rejected') AND (\"SignatureValid\" OR \"ProcessingStatus\" = 'Rejected')");
 

@@ -76,10 +76,11 @@ public sealed partial class PaymentAttemptHttpTests
         Assert.True((observations, inbox) == (await CountAsync("PaymentIpnObservations"), await CountAsync("PaymentProviderEvents")), context);
     }
 
-    private async Task SeedInboxRowAsync(VnpayIpnAuthenticEvidence evidence, string? payloadHash = null, string? reference = null, bool noReference = false)
+    private async Task SeedInboxRowAsync(VnpayIpnAuthenticEvidence evidence, string? payloadHash = null, string? reference = null, bool noReference = false, bool withSource = true)
     {
         await using var seed = NewContext();
-        seed.PaymentProviderEvents.Add(new PaymentProviderEvent(Guid.NewGuid(), IpnProvider, evidence.ProviderEventId, true, payloadHash ?? evidence.PayloadHash, T1, noReference ? null : reference ?? evidence.ProviderReference));
+        seed.PaymentProviderEvents.Add(new PaymentProviderEvent(Guid.NewGuid(), IpnProvider, evidence.ProviderEventId, true, payloadHash ?? evidence.PayloadHash, T1, noReference ? null : reference ?? evidence.ProviderReference,
+            withSource ? PaymentProviderEventSource.VnpayAuthenticatedIpn : null));
         await seed.SaveChangesAsync();
     }
 
@@ -126,8 +127,8 @@ public sealed partial class PaymentAttemptHttpTests
         Assert.Equal(VnpayIpnIntakeOutcome.InboxReceived, await IntakeAsync(matchedRaw, T1));
         var row = Assert.Single(await InboxAsync());
         Assert.Equal(
-            (IpnProvider, chain.Reference, evidence.ProviderEventId, evidence.PayloadHash, true, PaymentEventProcessingStatus.Received, T1, (Guid?)null),
-            (row.Provider, row.ProviderReference, row.ProviderEventId, row.PayloadHash, row.SignatureValid, row.ProcessingStatus, row.ReceivedAtUtc, row.AttemptId)); // not Processed, Ignored or Rejected, and no attempt is claimed
+            (IpnProvider, chain.Reference, evidence.ProviderEventId, evidence.PayloadHash, true, PaymentEventProcessingStatus.Received, T1, (Guid?)null, (PaymentProviderEventSource?)PaymentProviderEventSource.VnpayAuthenticatedIpn),
+            (row.Provider, row.ProviderReference, row.ProviderEventId, row.PayloadHash, row.SignatureValid, row.ProcessingStatus, row.ReceivedAtUtc, row.AttemptId, row.Source)); // not Processed, Ignored or Rejected, and no attempt is claimed
         Assert.Equal(("ipn1:" + row.PayloadHash, 69, 64), (row.ProviderEventId, row.ProviderEventId.Length, row.PayloadHash.Length));
         await AssertDestinationsAsync(0, 1, "matched");
         var held = await InboxRowsAsync();
@@ -197,21 +198,23 @@ public sealed partial class PaymentAttemptHttpTests
         Assert.Equal(2, barrier.Arrived);
         Assert.Equal([VnpayIpnIntakeOutcome.InboxReceived, VnpayIpnIntakeOutcome.InboxDuplicate], pair.Order());
         await AssertDestinationsAsync(0, 1, "barrier");
+        Assert.Equal(PaymentProviderEventSource.VnpayAuthenticatedIpn, Assert.Single(await InboxAsync()).Source); // the one committed row carries the source, written in the same INSERT
         Assert.Equal(T1, Assert.Single(await InboxAsync()).ReceivedAtUtc);
 
         // FIXTURES OF INCONSISTENT DATA, on purpose: a committed row under the key of this evidence that holds another hash, another reference, or none (as a row from before references were kept). The key embeds the digest, so no honest writer makes these; the database accepts them.
-        var inconsistent = new (string Name, string? Hash, string? Reference, bool NoReference)[]
+        var inconsistent = new (string Name, string? Hash, string? Reference, bool NoReference, bool WithSource)[]
         {
-            ("another hash", new string('a', 64), null, false),
-            ("another reference", null, "bha_" + new string('f', 32), false),
-            ("no reference", null, null, true),
-            ("another hash and another reference", new string('b', 64), "bha_" + new string('e', 32), false),
+            ("another hash", new string('a', 64), null, false, true),
+            ("another reference", null, "bha_" + new string('f', 32), false, true),
+            ("no reference", null, null, true, true),
+            ("another hash and another reference", new string('b', 64), "bha_" + new string('e', 32), false, true),
+            ("the same hash and reference but no source (a row some other path wrote)", null, null, false, false),
         };
 
-        foreach (var (name, hash, reference, noReference) in inconsistent)
+        foreach (var (name, hash, reference, noReference, withSource) in inconsistent)
         {
             await ResetInboxAsync();
-            await SeedInboxRowAsync(evidence, hash, reference, noReference);
+            await SeedInboxRowAsync(evidence, hash, reference, noReference, withSource);
             var seeded = await InboxRowsAsync();
 
             Assert.True(VnpayIpnIntakeOutcome.InboxConflict == await IntakeAsync(raw, T2), name); // not a duplicate, not an overwrite
