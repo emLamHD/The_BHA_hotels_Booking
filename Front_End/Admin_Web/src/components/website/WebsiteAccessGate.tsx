@@ -64,7 +64,11 @@ const WEBSITE_RULE: GateRule = {
   signInPrompt: "Hãy đăng nhập để quản lý cài đặt website.",
 };
 
-export default function WebsiteAccessGate({ returnTo, children, rule = WEBSITE_RULE }: { returnTo: string; children: React.ReactNode; rule?: GateRule }) {
+/**
+ * `quietStillValid` (opt-in; off for every caller that does not ask): after a 403 the gate still re-reads `me`, but when `me` answers the same valid session it does NOT add the general "403 dù quyền của bạn vẫn còn hiệu lực" notice.
+ * For a screen whose permission is per Property and decided by the server (the payment exception queue), that notice would read as "you may still view the Property that just refused you"; the screen shows its own refusal instead.
+ */
+export default function WebsiteAccessGate({ returnTo, children, rule = WEBSITE_RULE, quietStillValid = false }: { returnTo: string; children: React.ReactNode; rule?: GateRule; quietStillValid?: boolean }) {
   const mode = getAccessMode();
   if (!mode.ok) {
     return <Panel role="alert" testId="website-config-error">{mode.message}</Panel>;
@@ -80,12 +84,12 @@ export default function WebsiteAccessGate({ returnTo, children, rule = WEBSITE_R
     // One session for the shell and the page, whatever the rule: a sign-out or an expiry from the page must end the session the sidebar's numbers belong to. The rule (Blog, Promotions:
     // Property roles, ADR 0009) is still this gate's own; with no enclosing session (a gate rendered on its own) a session is made here, as before.
     <StaffSessionProvider reuse>
-      <WebsiteBoundary returnTo={returnTo} rule={rule}>{children}</WebsiteBoundary>
+      <WebsiteBoundary returnTo={returnTo} rule={rule} quietStillValid={quietStillValid}>{children}</WebsiteBoundary>
     </StaffSessionProvider>
   );
 }
 
-function WebsiteBoundary({ returnTo, children, rule }: { returnTo: string; children: React.ReactNode; rule: GateRule }) {
+function WebsiteBoundary({ returnTo, children, rule, quietStillValid }: { returnTo: string; children: React.ReactNode; rule: GateRule; quietStillValid: boolean }) {
   const { state, refresh, retry, expire, signOut, failAccessCheck } = useStaffSession();
   const router = useRouter();
   const [writing, setWriting] = useState(false);
@@ -124,14 +128,14 @@ function WebsiteBoundary({ returnTo, children, rule }: { returnTo: string; child
         else if (result === "authenticated") {
           // The session is current. If it lost the permission the gate closes the page on this very render;
           // if it still has it, the 403 was something else (Origin, a proxy): say so rather than retry.
-          setNotice("Máy chủ từ chối yêu cầu (403) dù quyền của bạn vẫn còn hiệu lực. Chưa có gì thay đổi; hãy tải lại trang rồi thử lại.");
+          if (!quietStillValid) setNotice("Máy chủ từ chối yêu cầu (403) dù quyền của bạn vẫn còn hiệu lực. Chưa có gì thay đổi; hãy tải lại trang rồi thử lại.");
         }
       },
       onUnauthenticated: expire,
       notify: setNotice,
       setUnsaved,
     }),
-    [signingOut, refresh, expire, failAccessCheck, setUnsaved]
+    [signingOut, refresh, expire, failAccessCheck, setUnsaved, quietStillValid]
   );
 
   const handleSignOut = useCallback(async () => {
