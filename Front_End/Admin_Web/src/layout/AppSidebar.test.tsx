@@ -399,3 +399,24 @@ describe("the arrivals entrance (BHA-CHECKOUT-001-PR11C)", () => {
     }
   });
 });
+
+describe("the payment exceptions entrance (BHA-CHECKOUT-001-PR17)", () => {
+  it("'Thanh toán cần xử lý' is a plain link to /payment-exceptions, right after the activity history, with no number", () => {
+    renderSidebar();
+    const link = screen.getByText("Thanh toán cần xử lý").closest("a")!;
+    expect(link.getAttribute("href")).toBe("/payment-exceptions");
+    expect(within(link.parentElement!).queryByRole("button")).toBeNull();
+    const activity = screen.getByText("Lịch sử hoạt động").closest("li")!;
+    expect(activity.nextElementSibling).toBe(link.closest("li"));
+  });
+
+  it("LocalGate has no entrance", () => {
+    vi.stubEnv("NEXT_PUBLIC_ADMIN_CALENDAR_ACCESS_MODE", "LocalGate");
+    try {
+      renderSidebar();
+      expect(screen.queryByText("Thanh toán cần xử lý")).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
