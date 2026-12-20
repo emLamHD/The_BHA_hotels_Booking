@@ -10,7 +10,7 @@ public enum VnpayInboxRowRefusal
     /// <summary>No committed inbox row has the id (a triage row of another table is not one).</summary>
     RowMissing,
 
-    /// <summary>The row names another provider than the one the trusted configuration names. The comparison is ordinal.</summary>
+    /// <summary>The row names another provider than the lookup's own <see cref="VnpayQueryDrBoundMerchantLookup.Provider"/>, the one it asks the attempt table about. The comparison is ordinal; the row's provider never chooses where the lookup goes.</summary>
     ProviderMismatch,
 
     /// <summary>The row is not an authenticated <see cref="PaymentEventProcessingStatus.Received"/> row: it is Processed, Ignored or Rejected, or its signature is not valid.</summary>
@@ -84,7 +84,7 @@ public sealed record VnpayInboxQueryDrObservation
 
 /// <summary>
 /// BHA-CHECKOUT-001-PR17A9-4: the read-only join of one committed inbox row to ONE bound-merchant QueryDR lookup (<see cref="VnpayQueryDrBoundMerchantLookup"/>) and to <see cref="VnpayQueryDrOutcomeMapper"/>. It re-reads the row by its id (<see cref="IPaymentInboxRowReader"/>), requires the provider of the
-/// trusted <see cref="VnpayQueryDrBoundLookupOptions"/>, status <see cref="PaymentEventProcessingStatus.Received"/> and a well-formed reference, and only then hands the row's reference to the lookup. Merchant, amount and stored transaction date come from the committed attempt inside the lookup, never from the row, the callback, its hash or the property's configuration.
+/// injected lookup (<see cref="VnpayQueryDrBoundMerchantLookup.Provider"/>, ordinal), status <see cref="PaymentEventProcessingStatus.Received"/> and a well-formed reference, and only then hands the row's reference to the lookup. Merchant, amount and stored transaction date come from the committed attempt inside the lookup, never from the row, the callback, its hash or the property's configuration.
 /// The row read is finished before the lookup starts, and the lookup finishes its own database read before it waits for HTTP.
 /// <para>
 /// The mapper runs only for an authentic answer that the transport compared with that attempt's merchant, reference and amount; every other ending is kept in its own <see cref="VnpayInboxObservationStage"/>. NOTHING is written: the row stays <c>Received</c>, no inbox status changes, no charge, evidence, mismatch record, folio, booking or outbox row is made, no time of first observation is taken
@@ -100,21 +100,13 @@ public sealed class VnpayInboxQueryDrObserver
 
     private readonly IPaymentInboxRowReader _rows;
     private readonly VnpayQueryDrBoundMerchantLookup _lookup;
-    private readonly string _provider;
 
-    public VnpayInboxQueryDrObserver(IPaymentInboxRowReader rows, VnpayQueryDrBoundMerchantLookup lookup, VnpayQueryDrBoundLookupOptions options)
+    public VnpayInboxQueryDrObserver(IPaymentInboxRowReader rows, VnpayQueryDrBoundMerchantLookup lookup)
     {
         ArgumentNullException.ThrowIfNull(rows);
         ArgumentNullException.ThrowIfNull(lookup);
-        ArgumentNullException.ThrowIfNull(options);
-        if (string.IsNullOrWhiteSpace(options.Provider) || options.Provider != options.Provider.Trim())
-        {
-            throw new ArgumentException("VNPAY inbox observation: Provider must be a non-blank, unpadded text.", nameof(options));
-        }
-
         _rows = rows;
         _lookup = lookup;
-        _provider = options.Provider;
     }
 
     /// <summary>The request ID and the instant of the query are the caller's; so is the token, which reaches the row read, the attempt read and the transport.</summary>
@@ -151,7 +143,7 @@ public sealed class VnpayInboxQueryDrObserver
             return VnpayInboxRowRefusal.RowMissing;
         }
 
-        if (!string.Equals(row.Provider, _provider, StringComparison.Ordinal))
+        if (!string.Equals(row.Provider, _lookup.Provider, StringComparison.Ordinal)) // the provider the lookup itself asks the attempt table about: one value, no second copy
         {
             return VnpayInboxRowRefusal.ProviderMismatch;
         }

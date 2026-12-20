@@ -21,14 +21,15 @@ public sealed partial class PaymentAttemptHttpTests
         BoundChain chain,
         string provider = IpnProvider,
         TimeSpan? timeout = null,
-        CancellationToken token = default)
+        CancellationToken token = default,
+        IPaymentAttemptQuerySessionReader? sessions = null)
     {
         await using var context = NewContext(); // a new scope for every observation
         using var client = new HttpClient(handler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
         var transport = VnpayQueryDrHttpTransport.CreateKeyless(client, new VnpayQueryDrEndpointOptions(ChainEndpoint, timeout ?? TimeSpan.FromSeconds(30)), TimeProvider.System);
         var options = new VnpayQueryDrBoundLookupOptions(provider, BoundQueryIp);
-        var lookup = new VnpayQueryDrBoundMerchantLookup(new PaymentAttemptQuerySessionReader(context), transport, selector, options);
-        return await new VnpayInboxQueryDrObserver(new PaymentInboxRowReader(context), lookup, options)
+        var lookup = new VnpayQueryDrBoundMerchantLookup(sessions ?? new PaymentAttemptQuerySessionReader(context), transport, selector, options);
+        return await new VnpayInboxQueryDrObserver(new PaymentInboxRowReader(context), lookup)
             .ObserveAsync(rowId, ChainRequestId, chain.IssuedAt.AddDays(1), token).WaitAsync(TimeSpan.FromSeconds(60), CancellationToken.None);
     }
 
@@ -149,6 +150,39 @@ public sealed partial class PaymentAttemptHttpTests
 
         Assert.Equal(heldInbox, await InboxRowsAsync());
         Assert.Equal(others, await IntakeOtherTablesAsync());
+    }
+
+    [Fact]
+    public async Task A_lookup_of_another_provider_never_asks_about_a_Received_row_of_this_one_even_when_it_has_an_attempt_with_the_same_reference_and_the_same_provider_still_goes_through_QueryDR_to_the_mapper_with_the_row_unchanged()
+    {
+        await SeedAsync();
+        Factory.Clock.UtcNow = FixedUtc;
+        using var bound = BoundHost(new PropertyMerchantFixture(MerchantA));
+        var chain = await BoundChainAsync(bound, FixedUtc.AddMinutes(12), offset: 9);
+        Assert.Equal(VnpayIpnIntakeOutcome.InboxReceived, await IntakeAsync(IpnRaw(chain, KeyA), T1));
+        var row = Assert.Single(await InboxAsync());
+        Assert.Equal(IpnProvider, row.Provider);
+        var heldInbox = await InboxRowsAsync();
+        var others = await IntakeOtherTablesAsync();
+
+        // The lookup is configured for ANOTHER provider, and that provider has an attempt with this very reference (a spy answers for it, and counts every question). The row is A's: it stops at the row, before any attempt is asked about and before any HTTP.
+        var spy = new VnpayIpnBoundSupport.CountingReader((provider, reference) => provider == "other" && reference == chain.Reference ? new PaymentAttemptQuerySession(long.Parse(chain.PayAmount) / 100, chain.PayDate, MerchantA) : null);
+        var handler = BoundAnswering(chain, KeyA);
+        var refused = await ObserveAsync(row.Id, BoundMerchants(), handler, chain, provider: "other", sessions: spy);
+        Assert.Equal((VnpayInboxObservationStage.RowRefused, VnpayInboxRowRefusal.ProviderMismatch, null, 0, 0), (refused.Stage, refused.RowRefusal, refused.Lookup, spy.Asked.Count, handler.Calls));
+
+        // The same row through a lookup of its own provider, with the same spy in front of the real reader: one question, in the row's provider, then QueryDR, then the mapper.
+        var own = new VnpayIpnBoundSupport.CountingReader((provider, reference) => provider == IpnProvider && reference == chain.Reference ? new PaymentAttemptQuerySession(long.Parse(chain.PayAmount) / 100, chain.PayDate, MerchantA) : null);
+        var answering = BoundAnswering(chain, KeyA);
+        var observed = await ObserveAsync(row.Id, BoundMerchants(), answering, chain, sessions: own);
+        Assert.Equal((VnpayInboxObservationStage.Observed, VnpayQueryDrOutcomeKind.PaymentReported, 1, 1), (observed.Stage, observed.Outcome!.Kind, own.Asked.Count, answering.Calls));
+        Assert.Equal((IpnProvider, chain.Reference), own.Asked.Single());
+        AssertAskedAs(chain, answering, KeyA, KeyB);
+
+        Assert.Equal(heldInbox, await InboxRowsAsync()); // still Received, same content and xmin
+        Assert.Equal(PaymentEventProcessingStatus.Received, Assert.Single(await InboxAsync()).ProcessingStatus);
+        Assert.Equal(others, await IntakeOtherTablesAsync());
+        await AssertDestinationsAsync(0, 1, "provider alignment");
     }
 
     [Fact]
