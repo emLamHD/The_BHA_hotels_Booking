@@ -42,6 +42,9 @@ public sealed class VnpayQueryDrBoundMerchantLookup
         _options = options;
     }
 
+    /// <summary>BHA-CHECKOUT-001-PR17A9-4-C1: the provider name this lookup uses to find an attempt, read-only and exactly the value <see cref="QueryAsync"/> passes to the attempt reader, so a caller that must agree with it reads it here instead of being given a second copy.</summary>
+    public string Provider => _options.Provider;
+
     public async Task<VnpayQueryDrLookupResult> QueryAsync(string providerReference, string requestId, DateTimeOffset queriedAt, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(providerReference);
