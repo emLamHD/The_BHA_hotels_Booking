@@ -230,6 +230,7 @@ public sealed partial class PaymentAttemptHttpTests
         foreach (var host in new[] { plain, bound.Host })
         {
             Assert.Null(host.Services.GetService<VnpayInboxQueryDrObserver>());
+            Assert.Null(host.Services.GetService<VnpayInboxQueryDrInvoker>());
             Assert.Null(host.Services.GetService<IPaymentInboxRowReader>());
             Assert.Null(host.Services.GetService<PaymentInboxRowReader>());
             Assert.Null(host.Services.GetService<VnpayQueryDrBoundMerchantLookup>());
@@ -259,7 +260,8 @@ public sealed partial class PaymentAttemptHttpTests
             .Where(path => !path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal) && !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
             .ToDictionary(path => path, File.ReadAllText);
         List<string> Naming(string text) => [.. sources.Where(source => source.Value.Contains(text, StringComparison.Ordinal)).Select(source => Path.GetFileName(source.Key)).Order(StringComparer.Ordinal)];
-        Assert.Equal(["VnpayInboxQueryDrObserver.cs"], Naming("VnpayInboxQueryDrObserver"));
+        Assert.Equal(["VnpayInboxQueryDrInvoker.cs", "VnpayInboxQueryDrObserver.cs"], Naming("VnpayInboxQueryDrObserver")); // PR17A9-6: the invoker names the observer it calls, and nothing else does
+        Assert.Equal(["VnpayInboxQueryDrInvoker.cs"], Naming("VnpayInboxQueryDrInvoker")); // no route, registration, worker, recovery or reconciliation file names the invoker
         Assert.Equal(["PaymentInboxRowReader.cs", "VnpayInboxQueryDrObserver.cs"], Naming("PaymentInboxRowReader")); // no route, registration, worker, recovery or reconciliation file names the reader
     }
 }
