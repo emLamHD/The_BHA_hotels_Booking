@@ -384,9 +384,9 @@ public sealed partial class PaymentAttemptHttpTests
         var named = Directory.EnumerateFiles(Path.Combine(root.FullName, "Back_End", "src"), "*.cs", SearchOption.AllDirectories)
             .Where(path => !path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal) && !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal))
             .Where(path => File.ReadAllText(path).Contains("PaymentIpnObservation", StringComparison.Ordinal))
-            .Select(path => Path.GetFileName(path)!.Replace("20261219084025_", string.Empty, StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToList();
+            .Select(path => Path.GetFileName(path)!.Replace("20261219084025_", string.Empty, StringComparison.Ordinal).Replace("20261220065354_", string.Empty, StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToList();
         Assert.Equal(
-            ["AddPaymentIpnObservations.Designer.cs", "AddPaymentIpnObservations.cs", "ContentPackSpec.cs", "PaymentConfigurations.cs", "PaymentIpnObservation.cs", "PaymentIpnObservationStore.cs", "TheBhaDbContext.cs", "TheBhaDbContextModelSnapshot.cs", "VnpayIpnInternalIntake.cs"],
-            named); // no inbox, recovery, reconciliation, charge, folio or route file names the table; the one internal intake (PR17A9-3) names the store
+            ["AddPaymentIpnObservations.Designer.cs", "AddPaymentIpnObservations.cs", "AddPaymentProviderEventSource.Designer.cs", "ContentPackSpec.cs", "PaymentConfigurations.cs", "PaymentIpnObservation.cs", "PaymentIpnObservationStore.cs", "TheBhaDbContext.cs", "TheBhaDbContextModelSnapshot.cs", "VnpayIpnInternalIntake.cs"],
+            named); // no inbox, recovery, reconciliation, charge, folio or route file names the table; the one internal intake (PR17A9-3) names the store; the snapshot of the next migration (PR17A9-5) holds the whole model
     }
 }

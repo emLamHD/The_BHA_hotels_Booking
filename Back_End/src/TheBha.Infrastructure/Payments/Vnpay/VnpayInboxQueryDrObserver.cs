@@ -16,7 +16,7 @@ public enum VnpayInboxRowRefusal
     /// <summary>The row is not an authenticated <see cref="PaymentEventProcessingStatus.Received"/> row: it is Processed, Ignored or Rejected, or its signature is not valid.</summary>
     NotReceived,
 
-    /// <summary>The event id is not <c>ipn1:</c> and the row's own payload hash. That is a shape filter for the rows the internal IPN intake writes; it is NOT proof that the intake wrote the row or that anything was authenticated.</summary>
+    /// <summary>The event id is not <c>ipn1:</c> and the row's own payload hash. That is a shape filter, NOT proof of where the row came from; the stored source is (see <see cref="SourceNotAuthenticatedIpn"/>).</summary>
     EventIdOutsideNamespace,
 
     /// <summary>The row carries no reference (written before it was kept). Nothing is guessed.</summary>
@@ -24,6 +24,9 @@ public enum VnpayInboxRowRefusal
 
     /// <summary>The reference is not <c>bha_</c> and 32 lower-case hex digits.</summary>
     ReferenceMalformed,
+
+    /// <summary>BHA-CHECKOUT-001-PR17A9-5: the row's stored source is not <see cref="PaymentProviderEventSource.VnpayAuthenticatedIpn"/>: it has none (written by another path, or before the column existed) or another one. Nothing about the provider, the event id, the hash or the status makes up for it.</summary>
+    SourceNotAuthenticatedIpn,
 }
 
 /// <summary>
@@ -84,12 +87,11 @@ public sealed record VnpayInboxQueryDrObservation
 
 /// <summary>
 /// BHA-CHECKOUT-001-PR17A9-4: the read-only join of one committed inbox row to ONE bound-merchant QueryDR lookup (<see cref="VnpayQueryDrBoundMerchantLookup"/>) and to <see cref="VnpayQueryDrOutcomeMapper"/>. It re-reads the row by its id (<see cref="IPaymentInboxRowReader"/>), requires the provider of the
-/// injected lookup (<see cref="VnpayQueryDrBoundMerchantLookup.Provider"/>, ordinal), status <see cref="PaymentEventProcessingStatus.Received"/> and a well-formed reference, and only then hands the row's reference to the lookup. Merchant, amount and stored transaction date come from the committed attempt inside the lookup, never from the row, the callback, its hash or the property's configuration.
+/// injected lookup (<see cref="VnpayQueryDrBoundMerchantLookup.Provider"/>, ordinal), status <see cref="PaymentEventProcessingStatus.Received"/>, a well-formed reference and the stored source <see cref="PaymentProviderEventSource.VnpayAuthenticatedIpn"/>, and only then hands the row's reference to the lookup. Merchant, amount and stored transaction date come from the committed attempt inside the lookup, never from the row, the callback, its hash or the property's configuration.
 /// The row read is finished before the lookup starts, and the lookup finishes its own database read before it waits for HTTP.
 /// <para>
 /// The mapper runs only for an authentic answer that the transport compared with that attempt's merchant, reference and amount; every other ending is kept in its own <see cref="VnpayInboxObservationStage"/>. NOTHING is written: the row stays <c>Received</c>, no inbox status changes, no charge, evidence, mismatch record, folio, booking or outbox row is made, no time of first observation is taken
-/// and the vendor's <c>PayDate</c> is not read. It scans no inbox, claims no row, schedules nothing, retries nothing, logs nothing, and nothing registers it or routes to it: a test calls it, with a row the internal IPN intake wrote. That the row was written by that intake is NOT checked here and cannot be: the inbox keeps no origin, so any other writer that
-/// stores the same provider with an <c>ipn1:</c> id equal to its payload hash would pass the same filter (see <see cref="VnpayInboxRowRefusal.EventIdOutsideNamespace"/>). A runtime caller needs that settled first.
+/// and the vendor's <c>PayDate</c> is not read. It scans no inbox, claims no row, schedules nothing, retries nothing, logs nothing, and nothing registers it or routes to it: a test calls it, with a row the internal IPN intake wrote. The source is what says the row came from an authenticated IPN: only the dedicated write of the inbox store sets it, in the INSERT, and a row from any other path (or from before the column existed) has none and is refused here, whatever its provider, event id, hash or status. The <c>ipn1:</c> check stays a shape filter and proves nothing by itself.
 /// </para>
 /// </summary>
 public sealed class VnpayInboxQueryDrObserver
@@ -163,8 +165,11 @@ public sealed class VnpayInboxQueryDrObserver
             return VnpayInboxRowRefusal.ReferenceMissing;
         }
 
-        return row.ProviderReference is { Length: ReferenceLength } reference && reference.StartsWith(ReferencePrefix, StringComparison.Ordinal) && reference[ReferencePrefix.Length..].All(char.IsAsciiHexDigitLower)
-            ? null
-            : VnpayInboxRowRefusal.ReferenceMalformed;
+        if (!(row.ProviderReference is { Length: ReferenceLength } reference && reference.StartsWith(ReferencePrefix, StringComparison.Ordinal) && reference[ReferencePrefix.Length..].All(char.IsAsciiHexDigitLower)))
+        {
+            return VnpayInboxRowRefusal.ReferenceMalformed;
+        }
+
+        return row.Source == PaymentProviderEventSource.VnpayAuthenticatedIpn ? null : VnpayInboxRowRefusal.SourceNotAuthenticatedIpn;
     }
 }

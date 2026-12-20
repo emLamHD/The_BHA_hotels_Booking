@@ -1,4 +1,4 @@
-using TheBha.Application.Payments;
+using TheBha.Domain.Payments;
 using TheBha.Infrastructure.Persistence;
 
 namespace TheBha.Infrastructure.Payments.Vnpay;
@@ -30,17 +30,17 @@ public enum VnpayIpnIntakeOutcome
     /// <summary>The callback is authentic for the merchant bound to the attempt, and this call committed one <c>Received</c> inbox row: a prompt to look the payment up later, not a proof of money.</summary>
     InboxReceived,
 
-    /// <summary>The inbox already holds this key with the same hash and the same reference. The first row is untouched. A row in the triage table never makes this answer.</summary>
+    /// <summary>The inbox already holds this key, written by an authenticated IPN (source <see cref="PaymentProviderEventSource.VnpayAuthenticatedIpn"/>), with the same hash and the same reference. The first row is untouched. A row in the triage table never makes this answer.</summary>
     InboxDuplicate,
 
-    /// <summary>The inbox holds this key with another hash or another reference. Nothing was written or changed, and it is never reported as an ordinary duplicate.</summary>
+    /// <summary>The inbox holds this key with another hash, another reference, or no source or another source (a row some other path wrote). Nothing was written or changed, no source is given to the old row, and it is never reported as an ordinary duplicate.</summary>
     InboxConflict,
 }
 
 /// <summary>
 /// BHA-CHECKOUT-001-PR17A9-3: the one internal entry that takes a raw VNPAY IPN query and the provider name from a trusted context, has <see cref="VnpayIpnBoundMerchantAuthenticator"/> authenticate it (the callback is never rebuilt, and never goes through the generic POST webhook path),
 /// and keeps it in at most ONE place: an authentic callback that did not match an attempt's merchant goes to <see cref="PaymentIpnObservationStore"/> (triage, for a person), and one that did goes to the inbox as exactly one <see cref="TheBha.Domain.Payments.PaymentEventProcessingStatus.Received"/> row
-/// (<see cref="IPaymentProviderEventStore"/>) with the event id, hash and reference of the authenticated evidence. That row only says "look this payment up": the amount and the status code of the IPN are never a ground to write money, and the row is never marked processed, ignored or rejected here.
+/// (<see cref="IPaymentAuthenticatedIpnInbox"/>, the one write that also stores the source <see cref="PaymentProviderEventSource.VnpayAuthenticatedIpn"/>, in the same INSERT) with the event id, hash and reference of the authenticated evidence. That row only says "look this payment up": the amount and the status code of the IPN are never a ground to write money, and the row is never marked processed, ignored or rejected here.
 /// <para>
 /// Each destination dedupes by its own key. A callback seen in triage before and matched now is a NEW inbox row; the triage row and its time stay. A replay of an inbox row is <see cref="VnpayIpnIntakeOutcome.InboxDuplicate"/> only when the committed row has the same hash and reference (read back by the store after its commit),
 /// otherwise <see cref="VnpayIpnIntakeOutcome.InboxConflict"/>. A database failure, or a commit whose outcome is not known, is thrown by the store and is not turned into an answer here; the token goes down to the stores.
@@ -52,7 +52,7 @@ public enum VnpayIpnIntakeOutcome
 public sealed class VnpayIpnInternalIntake(
     VnpayIpnBoundMerchantAuthenticator authenticator,
     PaymentIpnObservationStore observations,
-    IPaymentProviderEventStore inbox,
+    IPaymentAuthenticatedIpnInbox inbox,
     TimeProvider clock)
 {
     public async Task<VnpayIpnIntakeOutcome> ReceiveAsync(string provider, string? rawQuery, CancellationToken cancellationToken)
@@ -80,13 +80,15 @@ public sealed class VnpayIpnInternalIntake(
             };
         }
 
-        var committed = await inbox.TryRecordReceivedAsync(provider, evidence.ProviderEventId, evidence.ProviderReference, evidence.PayloadHash, clock.GetUtcNow().ToUniversalTime(), cancellationToken).ConfigureAwait(false);
+        var committed = await inbox.TryRecordAuthenticatedIpnAsync(provider, evidence, clock.GetUtcNow().ToUniversalTime(), cancellationToken).ConfigureAwait(false);
         if (committed is null)
         {
             return VnpayIpnIntakeOutcome.InboxReceived;
         }
 
+        // A row of the same key that no authenticated IPN wrote (no source, or another one) is never a duplicate, whatever its hash and reference: it is not given a source and not overwritten.
         return string.Equals(committed.PayloadHash, evidence.PayloadHash, StringComparison.Ordinal) && string.Equals(committed.ProviderReference, evidence.ProviderReference, StringComparison.Ordinal)
+            && committed.Source == PaymentProviderEventSource.VnpayAuthenticatedIpn
             ? VnpayIpnIntakeOutcome.InboxDuplicate
             : VnpayIpnIntakeOutcome.InboxConflict;
     }

@@ -79,13 +79,9 @@ Rollback: point the service back at the previous image **digest or SHA tag** (re
 ## 4. RDS and migrations
 
 1. RDS for PostgreSQL **18.3** (the Owner's instance `the-bha-db`, `ap-southeast-2`; Owner-verified, see §11), encrypted, in private subnets. Security group: inbound 5432 only from the API task's security group and from the operator's access path (SSM port forward or bastion). Create a role for the application (not the master user) and the database named per D2.
-2. Apply the schema with the checked-in idempotent script — safe to run twice, nothing is applied at startup. **Use the exact commands, guards and checks of §11 steps 3–8** (three routes: a fresh database, an existing database that is not bootstrapped yet, or the Owner's resume state — §11 table); `deploy/showcase/scripts/apply-migration-sql.sh` is for the local compose stack only and must never be pointed at RDS:
+2. **Schema: do not load `deploy/showcase/migrations/idempotent.sql` into a remote database from this runbook.** (`BHA-CHECKOUT-001-PR17A9-5-C6`; nothing is applied at startup.) The checked-in file is now the full **52-migration** chain, one transaction per migration, so a failure partway leaves a committed prefix; it is kept for bootstrapping a **new, empty, isolated** database, and a remote bootstrap needs its own approved gate. For a remote **existing** database, read its real ordered `"__EFMigrationsHistory"` and catalog first (read-only), then act only per the state table in `BHA-CHECKOUT-001-PR17A9-5-inbox-source-migration.md` §3: exactly migrations 1–51 → only `deploy/showcase/scripts/inbox-source-52.sh` (migration 52 alone, timeouts verified in the same session, itself behind a separate deployment gate); exactly 1–52 → verify only; anything else (including a history that stops at 9) → stop. `deploy/showcase/scripts/apply-migration-sql.sh` is for the local compose stack only, must never be pointed at RDS, and now writes only into an empty database. Regenerate/verify the file after any migration change: `deploy/showcase/scripts/regenerate-migration-sql.sh [--check]` (CI does not run `--check`). The generator keeps exactly one newline at EOF, so `--check` and `git diff --check` stay clean.
 
-   ```bash
-   psql "<connection string from a secret store, via env var>" -v ON_ERROR_STOP=1 -f deploy/showcase/migrations/idempotent.sql
-   ```
-
-   Expect 9 rows in `"__EFMigrationsHistory"` (SHA-256 of the file at `6ae3fdd`: `d7d38722dee4ac0c2cc6412df8fbdda22286f28e3a918531881117da7019b406`). The SQL is not purely schema: migration 7 converts rows of the legacy booking tables (zero rows on an empty database) and migration 8 runs `CREATE EXTENSION IF NOT EXISTS btree_gist`, so a non-empty target needs a backup and review first. Regenerate/verify the file after any migration change: `deploy/showcase/scripts/regenerate-migration-sql.sh [--check]`. The generator keeps exactly one newline at EOF, so `--check` and `git diff --check` stay clean.
+   *Historical record (the first showcase bootstrap, file at `6ae3fdd`, 9 migrations, SHA-256 `d7d38722dee4ac0c2cc6412df8fbdda22286f28e3a918531881117da7019b406`):* the route loaded that file with `psql … -v ON_ERROR_STOP=1 -f` and expected 9 history rows; migration 7 converts rows of the legacy booking tables (zero rows on an empty database) and migration 8 runs `CREATE EXTENSION IF NOT EXISTS btree_gist`. Those numbers describe that file only.
 3. Never commit or print the connection string. Never copy rows from a local database to RDS.
 
 ## 5. API runtime configuration
@@ -334,13 +330,15 @@ Redeploy the previous image tag/digest. Migrations are forward-only: before appl
 
 ## 11. Owner-led run packet (`BHA-DEPLOY-001-CP01`, correction C1)
 
-Rehearsal: routes A and B below (C1 of the earlier work item) and route R (`BHA-PG18-001` correction C1, evidence in `docs/reports/BHA-PG18-001-completion.md`), the roles/privileges, the migration (twice), the catalog import, the Staff CLI and the API (as `bha_app` over `sslmode=verify-full`/`SSL Mode=VerifyFull`) were exercised by running these very command blocks (with only the host, port, database, master role name and CA path substituted) against an isolated local PostgreSQL 18.3 — see `docs/reports/BHA-DEPLOY-001-CP01-completion.md` §11. That proves the ordering and the SQL; it does **not** prove anything about RDS permissions, network or the RDS CA.
+> **Status after `BHA-CHECKOUT-001-PR17A9-5-C6`.** Steps 6 and 7 below were written for the 9-migration file at `6ae3fdd` and are kept as a labelled historical record (their commands that load `idempotent.sql` and their "9 rows / 28 tables" expectations are **not** current). The checked-in file is now the 52-migration chain; **no step of this packet loads it into a remote database.** The remote schema step is decided from the target's real history and catalog by the state table in `BHA-CHECKOUT-001-PR17A9-5-inbox-source-migration.md` §3, and every apply there is a separate approved gate.
+
+Rehearsal: routes A and B below (C1 of the earlier work item) and route R (`BHA-PG18-001` correction C1, evidence in `docs/reports/BHA-PG18-001-completion.md`), the roles/privileges, the 9-migration schema script of that time (twice, at `6ae3fdd`; not the current 52-migration file), the catalog import, the Staff CLI and the API (as `bha_app` over `sslmode=verify-full`/`SSL Mode=VerifyFull`) were exercised by running these very command blocks (with only the host, port, database, master role name and CA path substituted) against an isolated local PostgreSQL 18.3 — see `docs/reports/BHA-DEPLOY-001-CP01-completion.md` §11. That proves the ordering and the SQL; it does **not** prove anything about RDS permissions, network or the RDS CA.
 
 Every step is performed by the Owner on the Owner's machine; Claude has not run, and does not run, anything against AWS, RDS, Vercel or DNS. **Never** put a password, connection string or token on a command line, in shell history or in chat.
 
 **Target facts supplied by the Owner (`OWNER_VERIFIED`, not checked by Claude — no `aws` CLI/profile on Claude's machine):** RDS instance `the-bha-db`, region `ap-southeast-2`, endpoint `the-bha-db.cpesw6uoopkp.ap-southeast-2.rds.amazonaws.com:5432`, engine **PostgreSQL 18.3**, client `psql` 18.4. The Owner has, as evidenced: created the database `thebha` as the RDS master `postgres` (0 public base tables observed at that time); read `rds.allowed_extensions = *` and `btree_gist` default 1.8, `trusted = true`, not installed; created `bha_operator` and `bha_app` (both `LOGIN`; `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`, `NOBYPASSRLS`; passwords set with `\password`); moved ownership of `thebha` to `bha_operator` and revoked the temporary membership `bha_operator → postgres`; logged in directly as `bha_operator` over TLS 1.3 (`session_user = current_user = bha_operator`); and, as `bha_operator`, run `BEGIN; CREATE EXTENSION btree_gist; ROLLBACK;` successfully (`installed_version` empty afterwards) — `OWNER_RDS_ROLE_BOOTSTRAP` and `RDS_EXTENSION_PERMISSION`: `OWNER_VERIFIED_PASS`.
 
-**Not evidenced / still pending — none of it may be assumed done:** `REVOKE ALL ON DATABASE thebha FROM PUBLIC` and `GRANT CONNECT ON DATABASE thebha TO bha_app` (the last two statements of step 4; this packet keeps them as pending hardening, step 4R), a fresh emptiness check (the 0 tables were seen *before* migration and are not a substitute), the RDS snapshot, migration, table privileges and default privileges for `bha_app`, a `bha_app` login, catalog import, Staff accounts, deployment. **Not verified by anyone:** security-group/public-access settings, CA validation as used by the API, API runtime, IAM, ECR, Vercel, DNS.
+**Not evidenced / still pending — none of it may be assumed done:** `REVOKE ALL ON DATABASE thebha FROM PUBLIC` and `GRANT CONNECT ON DATABASE thebha TO bha_app` (the last two statements of step 4; this packet keeps them as pending hardening, step 4R), a fresh emptiness check (the 0 tables were seen *before* migration and are not a substitute), the RDS snapshot, the schema step (decided by the state table in `BHA-CHECKOUT-001-PR17A9-5-inbox-source-migration.md` §3, behind its own approved gate — step 6 below no longer loads any SQL), table privileges and default privileges for `bha_app`, a `bha_app` login, catalog import, Staff accounts, deployment. **Not verified by anyone:** security-group/public-access settings, CA validation as used by the API, API runtime, IAM, ECR, Vercel, DNS.
 
 **Which route? Read the table; the read-only checks decide, not memory.** The Owner's evidenced state is the last row but one (route **R**).
 
@@ -395,7 +393,7 @@ stat -c '%a' "$PGPASSFILE"     # expect: 600
 ```bash
 git fetch --prune origin
 git show 6ae3fdd3306c50736c734712df5a0f2a1ab5054a:deploy/showcase/migrations/idempotent.sql | sha256sum   # expect d7d38722dee4ac0c2cc6412df8fbdda22286f28e3a918531881117da7019b406
-sha256sum deploy/showcase/migrations/idempotent.sql                                                    # the file you will apply: expect the same hash
+sha256sum deploy/showcase/migrations/idempotent.sql                                                    # HISTORICAL: at 6ae3fdd this matched; the file is now the 52-migration chain by design, so it no longer matches and is not loaded by this packet
 if git diff --quiet 6ae3fdd3306c50736c734712df5a0f2a1ab5054a HEAD -- Back_End deploy .github ':(exclude)Back_End/tests'; then
   echo "API source (Back_End minus tests), Dockerfile, deploy files and workflows identical to the release; Back_End/tests and Front_End are not part of the API image (listed below)"
 else
@@ -538,26 +536,21 @@ pgas "$BHA_DB" bha_operator -At -c "select count(*) from pg_extension where extn
 
 Expect `BEGIN`, `CREATE EXTENSION`, `ROLLBACK` with no `ERROR`, then `0`. **If it fails with a permission error: stop and report the exact message.** Do not grant `rds_superuser` to `bha_operator` or `bha_app`. If the Owner decides the master should create the extension once (`CREATE EXTENSION btree_gist;` run as master in `thebha`), migration 8's `IF NOT EXISTS` then skips it — that route is untested; decide it explicitly. `RDS_EXTENSION_PERMISSION` is `OWNER_VERIFIED_PASS` for `bha_operator` on `thebha` (the Owner ran this very rolled-back test); repeat it only if the database or role changes.
 
-**Step 6 — snapshot, then apply (identity: operator).** Take a manual RDS snapshot (console or `aws rds create-db-snapshot`) and wait for `available`. Right before applying, repeat the identity, table-count, history-table and extension-count queries of step 5 (not the rolled-back extension test), then:
+**Step 6 — snapshot, then decide (identity: operator). No SQL is loaded by this step.** Take a manual RDS snapshot (console or `aws rds create-db-snapshot`) and wait for `available`. Right before any schema action, repeat the identity, table-count, history-table and extension-count queries of step 5 (not the rolled-back extension test). Do **not** run `-f deploy/showcase/migrations/idempotent.sql` here. Read the ordered history and catalog and follow the state table (inbox-source runbook §3): 1–51 → `inbox-source-52.sh` behind its own approved gate; 1–52 → verify only; an empty database → a remote bootstrap is not authorised by this packet; any other history (for example 1–9 on a database that holds data) → stop and report.
+
+*Historical record (9-migration route at `6ae3fdd`; not current):* this step then ran `pgas "$BHA_DB" bha_operator -f deploy/showcase/migrations/idempotent.sql` and expected exit 0 with no `ERROR` (psql stops at the first error and the script is transactional per migration).
+
+**Step 7 — verify the schema (read-only).**
 
 ```bash
-pgas "$BHA_DB" bha_operator -f deploy/showcase/migrations/idempotent.sql
-```
-
-Expect: exit 0 and no `ERROR` (psql stops at the first error and the script is transactional per migration).
-
-**Step 7 — verify the schema, then rerun once.**
-
-```bash
-pgas "$BHA_DB" bha_operator -At -c 'select "MigrationId" from "__EFMigrationsHistory" order by 1'   # expect 9 rows: 20260721175848_… through 20261001141847_AddStaffIdentityFoundation
-pgas "$BHA_DB" bha_operator -At -c "select count(*) from information_schema.tables where table_schema='public'"   # expect 28 (27 tables + history)
+pgas "$BHA_DB" bha_operator -At -c 'select "MigrationId" from "__EFMigrationsHistory" order by 1 collate "C"'   # compare the ordered list with the candidate manifest (backend-migration-manifest.py ids): the list, not only its length
 pgas "$BHA_DB" bha_operator -At -c "select extname from pg_extension order by 1"                  # expect btree_gist and plpgsql
-pgas "$BHA_DB" bha_operator -At -c "select count(*) from pg_trigger where not tgisinternal"        # expect 5
 pgas "$BHA_DB" bha_operator -At -c "select count(*) from pg_tables where schemaname='public' and tableowner <> 'bha_operator'"   # expect 0
-pgas "$BHA_DB" bha_operator -f deploy/showcase/migrations/idempotent.sql
 ```
 
-Rerun expectation: exit 0, only the notice `relation "__EFMigrationsHistory" already exists, skipping`; repeat the first two queries: still 9 rows and 28 tables.
+Expectations are those of the state reached (all 52 IDs in manifest order for a database at the candidate); there is no "rerun" of the full chain.
+
+*Historical record (9-migration route at `6ae3fdd`; not current):* 9 history rows (`20260721175848_…` through `20261001141847_AddStaffIdentityFoundation`), 28 tables (27 + history), `btree_gist` and `plpgsql`, 5 non-internal triggers, 0 tables owned by another role; the rerun of that file printed only the notice `relation "__EFMigrationsHistory" already exists, skipping`, still 9 rows and 28 tables.
 
 **Step 8 — application role privileges and first `bha_app` login (identity: operator for the grants; routes A/B did the `CONNECT` grant in step 4, route R in step 4R — it must exist before the login below).**
 

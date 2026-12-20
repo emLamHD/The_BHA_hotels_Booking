@@ -13,6 +13,16 @@ public enum PaymentEventProcessingStatus
 }
 
 /// <summary>
+/// BHA-CHECKOUT-001-PR17A9-5: where an inbox row came from, when a writer that can prove it says so. The value is stored as its name and the database accepts only the names listed here. A row without a source (NULL) is a row written by any other path, or before this
+/// column existed: it says nothing about where it came from, and nothing infers a source for it from its provider, event id, hash or status.
+/// </summary>
+public enum PaymentProviderEventSource
+{
+    /// <summary>The row was written by the internal VNPAY IPN intake, for a callback that the bound-merchant authenticator accepted AND matched to the merchant bound to an attempt.</summary>
+    VnpayAuthenticatedIpn,
+}
+
+/// <summary>
 /// One gateway notification, kept for de-duplication and as evidence (BHA-CHECKOUT-001-PR14, S2 §4.2). Only a hash of the payload is kept: neither card data nor the raw body is stored. A notification whose signature was not valid
 /// is born <see cref="PaymentEventProcessingStatus.Rejected"/> and can never be processed. BHA-CHECKOUT-001-PR16B adds the authenticated merchant reference the notification named, kept exactly as received so that a later lookup can
 /// ask the provider about it after a restart; a row from before that carries none and stays without one.
@@ -56,6 +66,9 @@ public sealed class PaymentProviderEvent
 
     /// <summary>The merchant reference the authenticated notification named; null on a row written before it was kept.</summary>
     public string? ProviderReference { get; private set; }
+
+    /// <summary>Null for every row this class creates: no constructor, factory or setter takes a source. The one writer that can prove a source (see <see cref="PaymentProviderEventSource"/>) sets this mapped property on the tracked row in Infrastructure, before the INSERT; nothing changes it later.</summary>
+    public PaymentProviderEventSource? Source { get; private set; }
     public PaymentEventProcessingStatus ProcessingStatus { get; private set; }
 
     /// <summary>The attempt the notification turned out to be about, when one could be matched.</summary>

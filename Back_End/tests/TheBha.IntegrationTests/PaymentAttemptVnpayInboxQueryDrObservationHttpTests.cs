@@ -55,6 +55,7 @@ public sealed partial class PaymentAttemptHttpTests
         Assert.Equal(VnpayIpnIntakeOutcome.InboxReceived, await IntakeAsync(received, T1));
         Assert.Equal(VnpayIpnIntakeOutcome.ObservationRecorded, await IntakeAsync(mismatched, T2));
         var row = Assert.Single(await InboxAsync());
+        Assert.Equal(PaymentProviderEventSource.VnpayAuthenticatedIpn, row.Source);
         var triage = Assert.Single(await ObservationsAsync());
         Assert.NotEqual(row.Id, triage.Id);
         var heldInbox = await InboxRowsAsync();
@@ -238,7 +239,7 @@ public sealed partial class PaymentAttemptHttpTests
         }
 
         Assert.Equal(
-            ["EventIdOutsideNamespace", "NotReceived", "ProviderMismatch", "ReferenceMalformed", "ReferenceMissing", "RowMissing"],
+            ["EventIdOutsideNamespace", "NotReceived", "ProviderMismatch", "ReferenceMalformed", "ReferenceMissing", "RowMissing", "SourceNotAuthenticatedIpn"],
             Enum.GetNames<VnpayInboxRowRefusal>().Order(StringComparer.Ordinal));
         Assert.Equal(
             ["InputInvalid", "LookupRefused", "Observed", "ResponseRejected", "RowRefused", "TransportFailed"],
