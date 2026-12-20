@@ -18,12 +18,12 @@ internal static class VnpayQueryDrBoundSupport
     private static readonly string[] RequestOrder = ["RequestId", "Version", "Command", "TmnCode", "TxnRef", "TransactionDate", "CreateDate", "IpAddr", "OrderInfo"];
 
     /// <summary>An answer in the vendor's shape, signed with <paramref name="key"/>: fields in the table's order, joined with '|', as they are in the JSON.</summary>
-    public static string SignedAnswer(string key, string tmnCode, string txnRef, string amountTimes100, string transactionNo = "14098765")
+    public static string SignedAnswer(string key, string tmnCode, string txnRef, string amountTimes100, string transactionNo = "14098765", string transactionStatus = "00")
     {
         var fields = new Dictionary<string, string>
         {
             ["ResponseId"] = "RESP20261219D001", ["Command"] = "querydr", ["ResponseCode"] = "00", ["Message"] = "Query Success", ["TmnCode"] = tmnCode, ["TxnRef"] = txnRef,
-            ["Amount"] = amountTimes100, ["BankCode"] = "NCB", ["PayDate"] = "20261219235812", ["TransactionNo"] = transactionNo, ["TransactionType"] = "01", ["TransactionStatus"] = "00",
+            ["Amount"] = amountTimes100, ["BankCode"] = "NCB", ["PayDate"] = "20261219235812", ["TransactionNo"] = transactionNo, ["TransactionType"] = "01", ["TransactionStatus"] = transactionStatus,
             ["OrderInfo"] = "Pay booking test", ["PromotionCode"] = string.Empty, ["PromotionAmount"] = string.Empty,
         };
         var hash = Hmac(key, string.Join('|', AnswerOrder.Select(name => fields[name])));
