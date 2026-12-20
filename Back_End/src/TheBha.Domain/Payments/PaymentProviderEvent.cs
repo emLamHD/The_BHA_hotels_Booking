@@ -33,7 +33,7 @@ public sealed class PaymentProviderEvent
     {
     }
 
-    public PaymentProviderEvent(Guid id, string provider, string providerEventId, bool signatureValid, string payloadHash, DateTimeOffset receivedAtUtc, string? providerReference = null, PaymentProviderEventSource? source = null)
+    public PaymentProviderEvent(Guid id, string provider, string providerEventId, bool signatureValid, string payloadHash, DateTimeOffset receivedAtUtc, string? providerReference = null)
     {
         Id = DomainGuard.RequiredId(id, nameof(id));
         Provider = DomainGuard.Required(provider, nameof(provider), PaymentFieldLimits.Provider);
@@ -43,7 +43,6 @@ public sealed class PaymentProviderEvent
         ReceivedAtUtc = BookingGuard.RequireUtc(receivedAtUtc, nameof(receivedAtUtc));
         ProcessingStatus = signatureValid ? PaymentEventProcessingStatus.Received : PaymentEventProcessingStatus.Rejected;
         ProviderReference = providerReference is null ? null : ExactReference(providerReference);
-        Source = source is { } known ? (Enum.IsDefined(known) ? known : throw new DomainException("The event source is not a known value.")) : null;
     }
 
     /// <summary>A reference is kept as it came: not trimmed, not re-cased, so the same text can be given back to the provider. Blank, padded, with a control character or over-long is refused.</summary>
@@ -68,7 +67,7 @@ public sealed class PaymentProviderEvent
     /// <summary>The merchant reference the authenticated notification named; null on a row written before it was kept.</summary>
     public string? ProviderReference { get; private set; }
 
-    /// <summary>Set once, in the INSERT, by the one writer that can prove it (see <see cref="PaymentProviderEventSource"/>); null for every other row. Nothing changes it later.</summary>
+    /// <summary>Null for every row this class creates: no constructor, factory or setter takes a source. The one writer that can prove a source (see <see cref="PaymentProviderEventSource"/>) sets this mapped property on the tracked row in Infrastructure, before the INSERT; nothing changes it later.</summary>
     public PaymentProviderEventSource? Source { get; private set; }
     public PaymentEventProcessingStatus ProcessingStatus { get; private set; }
 

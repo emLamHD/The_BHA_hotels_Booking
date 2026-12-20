@@ -50,7 +50,14 @@ public sealed class PaymentProviderEventStore(TheBhaDbContext dbContext) : IPaym
 
     private async Task<PaymentInboxCommittedEvent?> RecordAsync(string provider, string providerEventId, string providerReference, string payloadHash, DateTimeOffset receivedAtUtc, PaymentProviderEventSource? source, CancellationToken cancellationToken)
     {
-        dbContext.PaymentProviderEvents.Add(new PaymentProviderEvent(Guid.NewGuid(), provider, providerEventId, true, payloadHash, receivedAtUtc, providerReference, source));
+        var row = new PaymentProviderEvent(Guid.NewGuid(), provider, providerEventId, true, payloadHash, receivedAtUtc, providerReference);
+        dbContext.PaymentProviderEvents.Add(row);
+        if (source is { } stamped)
+        {
+            // The entity takes no source from a caller; the one dedicated write stamps its constant on the mapped property, so it goes out in this same INSERT.
+            dbContext.Entry(row).Property(e => e.Source).CurrentValue = stamped;
+        }
+
         try
         {
             await dbContext.SaveChangesAsync(cancellationToken);

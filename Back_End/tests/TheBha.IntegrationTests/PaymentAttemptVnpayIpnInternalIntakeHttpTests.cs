@@ -79,8 +79,13 @@ public sealed partial class PaymentAttemptHttpTests
     private async Task SeedInboxRowAsync(VnpayIpnAuthenticEvidence evidence, string? payloadHash = null, string? reference = null, bool noReference = false, bool withSource = true)
     {
         await using var seed = NewContext();
-        seed.PaymentProviderEvents.Add(new PaymentProviderEvent(Guid.NewGuid(), IpnProvider, evidence.ProviderEventId, true, payloadHash ?? evidence.PayloadHash, T1, noReference ? null : reference ?? evidence.ProviderReference,
-            withSource ? PaymentProviderEventSource.VnpayAuthenticatedIpn : null));
+        var row = new PaymentProviderEvent(Guid.NewGuid(), IpnProvider, evidence.ProviderEventId, true, payloadHash ?? evidence.PayloadHash, T1, noReference ? null : reference ?? evidence.ProviderReference);
+        seed.PaymentProviderEvents.Add(row);
+        if (withSource)
+        {
+            seed.Entry(row).Property(e => e.Source).CurrentValue = PaymentProviderEventSource.VnpayAuthenticatedIpn; // fixture only: the entity has no public way to take a source
+        }
+
         await seed.SaveChangesAsync();
     }
 

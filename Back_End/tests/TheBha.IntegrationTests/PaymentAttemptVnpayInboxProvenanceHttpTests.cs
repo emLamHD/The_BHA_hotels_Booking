@@ -139,6 +139,10 @@ public sealed partial class PaymentAttemptHttpTests
         Assert.Equal(["VnpayAuthenticatedIpn"], Enum.GetNames<PaymentProviderEventSource>());
         var setters = typeof(PaymentProviderEvent).GetProperty(nameof(PaymentProviderEvent.Source))!.SetMethod!;
         Assert.True(setters.IsPrivate); // nothing outside the entity changes it after the INSERT
+        // The entity's whole public surface: no constructor, method or setter takes a source, so a row built through it always has Source null.
+        var surface = typeof(PaymentProviderEvent).GetConstructors().Cast<MethodBase>().Concat(typeof(PaymentProviderEvent).GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly));
+        Assert.DoesNotContain(surface.SelectMany(method => method.GetParameters()), parameter => parameter.ParameterType == typeof(PaymentProviderEventSource) || parameter.ParameterType == typeof(PaymentProviderEventSource?));
+        Assert.Null(new PaymentProviderEvent(Guid.NewGuid(), IpnProvider, "ipn1:" + new string('a', 64), true, new string('a', 64), T1, "bha_" + new string('0', 32)).Source);
         Assert.DoesNotContain(typeof(PaymentProviderEvent).GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly), method => !method.IsSpecialName && method.Name.Contains("Source", StringComparison.Ordinal));
         Assert.Equal(["TryRecordAuthenticatedIpnAsync"], typeof(IPaymentAuthenticatedIpnInbox).GetMethods().Select(method => method.Name).ToArray());
         Assert.Equal([typeof(string), typeof(VnpayIpnAuthenticEvidence), typeof(DateTimeOffset), typeof(CancellationToken)], typeof(IPaymentAuthenticatedIpnInbox).GetMethod("TryRecordAuthenticatedIpnAsync")!.GetParameters().Select(parameter => parameter.ParameterType).ToArray()); // evidence, never a source
