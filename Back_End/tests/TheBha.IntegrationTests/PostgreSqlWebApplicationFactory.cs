@@ -238,6 +238,7 @@ public sealed class PostgreSqlWebApplicationFactory : WebApplicationFactory<Prog
                 "ReservationArrivalEstimates",
                 "ReservationArrivalRequests",
                 "ReservationCreationRequests",
+                "PaymentIpnObservations",
                 "PaymentProviderEvents",
                 "PaymentChargeEvidence",
                 "PaymentTransactions",
