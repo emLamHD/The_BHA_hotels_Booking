@@ -27,7 +27,7 @@ public enum PaymentIpnObservationOutcome
 /// <see cref="PaymentIpnObservationOutcome.Conflict"/>. Any other failure, including a unique violation of another constraint, a unique violation whose row cannot be read, or an outcome the caller could not see, propagates: it is never reported as stored.
 /// </para>
 /// <para>
-/// It reads and writes no other table: not the inbox, not charge evidence, not a charge, a booking, a folio or the outbox. It is public because the test assembly has no access to internals; nothing registers it and nothing calls it.
+/// It reads and writes no other table: not the inbox, not charge evidence, not a charge, a booking, a folio or the outbox. It is public because the test assembly has no access to internals; nothing registers it, and the only caller is <see cref="VnpayIpnInternalIntake"/>, which only a test host builds.
 /// </para>
 /// </summary>
 public sealed class PaymentIpnObservationStore(TheBhaDbContext dbContext, TimeProvider timeProvider)

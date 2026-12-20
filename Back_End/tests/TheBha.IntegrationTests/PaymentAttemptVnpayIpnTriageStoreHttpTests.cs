@@ -65,7 +65,7 @@ public sealed partial class PaymentAttemptHttpTests
         return await context.PaymentIpnObservations.AsNoTracking().OrderBy(row => row.ProviderEventId).ToListAsync();
     }
 
-    private sealed class BothAtInsert(int parties) : DbCommandInterceptor
+    private sealed class BothAtInsert(int parties, string table = "PaymentIpnObservations") : DbCommandInterceptor
     {
         private readonly TaskCompletionSource _all = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _arrived;
@@ -74,7 +74,7 @@ public sealed partial class PaymentAttemptHttpTests
 
         private async Task GateAsync(DbCommand command)
         {
-            if (command.CommandText.Contains("INSERT INTO \"PaymentIpnObservations\"", StringComparison.Ordinal))
+            if (command.CommandText.Contains($"INSERT INTO \"{table}\"", StringComparison.Ordinal))
             {
                 if (Interlocked.Increment(ref _arrived) == parties)
                 {
@@ -386,7 +386,7 @@ public sealed partial class PaymentAttemptHttpTests
             .Where(path => File.ReadAllText(path).Contains("PaymentIpnObservation", StringComparison.Ordinal))
             .Select(path => Path.GetFileName(path)!.Replace("20261219084025_", string.Empty, StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToList();
         Assert.Equal(
-            ["AddPaymentIpnObservations.Designer.cs", "AddPaymentIpnObservations.cs", "ContentPackSpec.cs", "PaymentConfigurations.cs", "PaymentIpnObservation.cs", "PaymentIpnObservationStore.cs", "TheBhaDbContext.cs", "TheBhaDbContextModelSnapshot.cs"],
-            named); // no inbox, recovery, reconciliation, charge, folio or route file names the table
+            ["AddPaymentIpnObservations.Designer.cs", "AddPaymentIpnObservations.cs", "ContentPackSpec.cs", "PaymentConfigurations.cs", "PaymentIpnObservation.cs", "PaymentIpnObservationStore.cs", "TheBhaDbContext.cs", "TheBhaDbContextModelSnapshot.cs", "VnpayIpnInternalIntake.cs"],
+            named); // no inbox, recovery, reconciliation, charge, folio or route file names the table; the one internal intake (PR17A9-3) names the store
     }
 }
