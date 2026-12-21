@@ -86,7 +86,7 @@ public sealed record VnpayQueryDrReferenceLookupResult
 }
 
 /// <summary>
-/// BHA-CHECKOUT-001-ROADMAP-PR15-01A: one lookup-only question about one provider reference. It makes the two per-invocation inputs the way <see cref="VnpayInboxQueryDrInvoker"/> does (a cancelled token stops BEFORE the id and the clock; then a new 32-hex QueryDR request id and ONE read of the clock),
+/// BHA-CHECKOUT-001-ROADMAP-PR15-01A: one lookup-only question about one provider reference. It makes the two per-invocation inputs the way the C7 inbox invoker does (a cancelled token stops BEFORE the id and the clock; then a new 32-hex QueryDR request id and ONE read of the clock),
 /// calls <see cref="VnpayQueryDrBoundMerchantLookup"/> once with the caller's token, and maps an authentic answer with <see cref="VnpayQueryDrOutcomeMapper"/>. The lookup reads the attempt once, before HTTP, and the transport compares the answer with that attempt's merchant, reference and amount, so the facts of a reported payment
 /// come from that one verified transaction and nothing is read again or filled from the request.
 /// <para>
