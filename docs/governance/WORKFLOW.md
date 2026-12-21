@@ -75,6 +75,10 @@ REPOSITORY:
 BASE_BRANCH:
 BASELINE_SHA:
 FEATURE_BRANCH:
+SIZE_BUDGET:          # xem "Trường bổ sung của mẫu MEP" bên dưới
+DECISIONS_REQUIRED:
+EVIDENCE_IDS:
+PROMPT_GUIDE:
 CODEX_REVIEW_COMMAND: /codex:review --base origin/develop   # chỉ bắt buộc khi REVIEWER: CODEX_READ_ONLY
 CODEX_REVIEW_LIMIT: 1 invocation per implementation/correction completion   # chỉ bắt buộc khi REVIEWER: CODEX_READ_ONLY
 CODEX_REVIEW_INVOKER: OWNER_ONLY   # chỉ bắt buộc khi REVIEWER: CODEX_READ_ONLY
@@ -112,6 +116,16 @@ có ngoại lệ hay field ủy quyền cho việc này.
 
 Master Execution Prompt là bắt buộc cho work item implementation của `ACTIVE_EXECUTOR`, nhưng không được lặp lại như executor-activation context bên trong native review request: review command/instruction tường minh, diff/target mục tiêu và review-mode rule đã đủ thẩm quyền cho reviewer read-only. `CODEX_REVIEW_INVOKER: OWNER_ONLY` nghĩa là chỉ Owner được gọi command này; `ACTIVE_EXECUTOR` chỉ dừng ghi và công bố `READY_FOR_<REVIEWER>_REVIEW`.
 
+### Trường bổ sung của mẫu MEP
+
+`SIZE_BUDGET`, `DECISIONS_REQUIRED`, `EVIDENCE_IDS`, `PROMPT_GUIDE` và quy ước `WORK_ITEM` dưới đây là **nội dung mẫu để OC điền cho rõ**. Chúng không nằm trong danh sách trường bắt buộc của `RULES.md` §4, không thêm quyền hay gate cho vai trò nào, và việc thiếu một trường không tự là lý do trả `BLOCKED`. Các điều kiện `BLOCKED` không đổi (`RULES.md` §4 và §12, `AGENTS.md` §2.A và §11).
+
+- `WORK_ITEM` (chỉ cho lộ trình Checkout v2; work item của luồng khác giữ ID hiện có): `BHA-CHECKOUT-001-ROADMAP-PRxx-yy-<SLUG>` cho lát nghiệp vụ. Nhãn `P-xx` (pipeline, cải tiến) và `G-xx` (quyết định) của lộ trình giữ nguyên trong ID, ví dụ `BHA-CHECKOUT-001-ROADMAP-P-02-<SLUG>`.
+- `SIZE_BUDGET`: số dòng viết tay dự kiến theo nhóm file (source, test, tài liệu, migration viết tay); số dòng sinh tự động ghi riêng; và lý do nếu additions + deletions dự kiến nằm ngoài 100–400. Mục tiêu 100–400 vẫn là của §6 (tính cả generated). Đây là dự kiến để so với số thực tế từ GitHub, không phải giới hạn.
+- `DECISIONS_REQUIRED`: mỗi quyết định `G-xx` hoặc mục ADR mà lát dựa vào, kèm nguồn (đường dẫn hoặc link) và trạng thái (đã chốt hay chưa). Quyết định cần thiết mà chưa chốt là trường hợp "thiếu quyết định cần thiết" đã có ở `RULES.md` §12 và `AGENTS.md` §11, nên implementer trả `BLOCKED` trước khi sửa; trường này chỉ gọi tên nó.
+- `EVIDENCE_IDS`: run, SHA, artifact hoặc bộ ID đã che dùng để đối chiếu giữa các báo cáo. Không ghi secret hay dữ liệu cá nhân.
+- `PROMPT_GUIDE`: liên kết tới hướng dẫn prompt chính thức cho model mà implementer đang chạy (ví dụ trang "Prompting Claude Sonnet" của Anthropic khi implementer là Sonnet); OC soạn prompt theo hướng dẫn đó. Trường này không đổi quyền hạn, phạm vi hay review contract; nếu mâu thuẫn, `RULES.md` được áp dụng.
+
 ## 5. Preflight của `ACTIVE_EXECUTOR`
 
 Trước khi sửa file, `ACTIVE_EXECUTOR` phải:
@@ -145,6 +159,57 @@ OC không review trực tiếp trong lúc `ACTIVE_EXECUTOR` đang sửa, trừ k
 - PR dưới 100 hoặc trên 400 vẫn hợp lệ, nhưng PR body và completion report phải ghi số thực tế từ GitHub và lý do cụ thể theo nhóm file (ví dụ output sinh tự động, test hoặc safety cần giữ), không chỉ ghi "task lớn".
 - Không padding, không nén code bất thường, không giảm test hay safety để đạt mục tiêu; không dùng quy tắc này để mở rộng scope.
 - Ngoại lệ kích thước riêng của `PMS-ADMIN-AUTH-001-CP01` là lịch sử trước quyết định này.
+
+### Mẫu PR body
+
+Mẫu dưới đây chỉ là các trường để điền cho đủ và dễ so sánh. Nó không là gate mới và không đổi ai được publish, review hay merge (`RULES.md` §2, §7). Số kích thước lấy từ GitHub, không từ ước tính. Completion report vẫn theo §9.
+
+`````markdown
+## <WORK_ITEM> — <một câu nêu kết quả>
+
+Base `<BASELINE_SHA>`, head `<HEAD_SHA>`. Implementer `<…>`, reviewer `<…>`. Trạng thái PR: `<Draft | Ready>`.
+
+### Kích thước (GitHub: +<additions> / −<deletions>, <n> file)
+
+| Nhóm file | Additions | Deletions | Viết tay / sinh tự động | Ghi chú |
+|---|---|---|---|---|
+| source | | | | |
+| test | | | | |
+| tài liệu | | | | |
+| migration | | | | viết tay hay snapshot sinh |
+| cấu hình / CI | | | | workflow, manifest, file cấu hình |
+| generated khác | | | sinh tự động | |
+
+Ngoài 100–400: `<lý do cụ thể theo nhóm file>` hoặc `trong mục tiêu`.
+
+### Phạm vi
+
+- [ ] Chỉ chạm file được phép; không chạm file bị cấm
+- [ ] Không đổi API công khai, schema, auth, concurrency hay hướng phụ thuộc ngoài phạm vi đã cấp
+- [ ] `DECISIONS_REQUIRED` đã chốt: `<G-xx / ADR — trạng thái>`
+
+### Acceptance và bằng chứng
+
+| Acceptance | Kết quả | Loại bằng chứng | Nguồn (lệnh, run, file) |
+|---|---|---|---|
+| | | | |
+
+Loại bằng chứng, chọn đúng một cho mỗi dòng: `local` (máy implementer) · `CI` (ghi run/attempt, event, HEAD SHA) · `browser-mock` (trình duyệt chạy với dữ liệu giả) · `real` (PostgreSQL thật, sandbox hoặc hệ thống thật) · `NOT RUN`. Dữ liệu giả hay HTTP giả không được ghi là `real`.
+
+Kết quả CI ghi: run/attempt, event, HEAD SHA, kết quả job `Backend` (aggregate), kết quả discovery (số test liệt kê, số test chạy), và với từng shard: số test, TRX run span (thời gian `dotnet test`), job wall-clock (cả job). Hai thời gian này đo hai thứ khác nhau nên ghi hai cột, không ghi một số cho cả hai. Số dự báo ghi nhãn "dự báo" và không đặt vào ô số đo.
+
+### Công tắc sau merge
+
+Backend deploy `<OFF | ON>` · Pilot `<OFF | ON>` · Deployed worker `<OFF | ON>` · Khác: `<…>`
+
+### NOT RUN
+
+- `<ca không chạy>` — `<lý do>`
+
+### Blocker còn mở
+
+- `<không có | mô tả và người quyết định>`
+`````
 
 ## 7. Review gate
 
