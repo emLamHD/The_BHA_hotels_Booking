@@ -64,11 +64,11 @@ public sealed class PaymentChargeProcessingStoreTests(PostgreSqlWebApplicationFa
     private FakeReferenceLookupGateway Gateway(string reference, params GatewayCharge[] charges) =>
         new(Factory.ConnectionString, new Dictionary<string, GatewayReferenceStatus> { [reference] = new(reference, charges, null) });
 
-    private PaymentChargeProcessing Processor(TheBhaDbContext context, TimeProvider clock) =>
+    private PaymentChargeProcessing Processor(TheBhaDbContext context, TimeProvider clock, CancellationPilot? pilot = null) =>
         new(
             new PaymentChargeCapture(new PaymentChargeVerifier(new PaymentAttemptSnapshotReader(context), new Merchants()), new NoOtherMerchant(), new PaymentChargeStore(context), clock),
             new PaymentChargeTriageStore(context, clock),
-            new PaymentChargeSettlementStore(context, clock, new NewIds(), CancellationPilot.Default, new NoHint()));
+            new PaymentChargeSettlementStore(context, clock, new NewIds(), pilot ?? CancellationPilot.Default, new NoHint()));
 
     /// <summary>Recovery in a new scope (the "restart"): the lookups the processor is given.</summary>
     private async Task<IReadOnlyList<PaymentInboxLookup>> LookupsAsync(FakeReferenceLookupGateway gateway)
@@ -78,11 +78,11 @@ public sealed class PaymentChargeProcessingStoreTests(PostgreSqlWebApplicationFa
     }
 
     /// <summary>One run: recovery in one scope, then the processor on every lookup in another, with every store on the same context (as one DI scope would give them). The provider is asked with no lock and no open transaction anywhere.</summary>
-    private async Task<PaymentChargeProcessingResult> ProcessAsync(FakeReferenceLookupGateway gateway, DateTimeOffset at, bool probe = true)
+    private async Task<PaymentChargeProcessingResult> ProcessAsync(FakeReferenceLookupGateway gateway, DateTimeOffset at, bool probe = true, CancellationPilot? pilot = null)
     {
         var lookup = Assert.Single(await LookupsAsync(gateway));
         await using var context = NewContext();
-        var result = await Processor(context, new PostgreSqlWebApplicationFactory.MutableTimeProvider(at)).ProcessAsync(lookup, CancellationToken.None);
+        var result = await Processor(context, new PostgreSqlWebApplicationFactory.MutableTimeProvider(at), pilot).ProcessAsync(lookup, CancellationToken.None);
         if (probe)
         {
             Assert.NotEmpty(gateway.Calls);
@@ -178,6 +178,42 @@ public sealed class PaymentChargeProcessingStoreTests(PostgreSqlWebApplicationFa
         Assert.Equal((PaymentChargeCaptureOutcome.Replayed, PaymentChargeProcessingStatus.Settlement, PaymentChargeSettlementStatus.AlreadySettled), (again.Capture, again.Status, again.Settlement!.Status));
         Assert.Equal(PaymentChargeTriageStatus.AlreadyDecided, again.Triage!.Status);
         Assert.Equal(before, await RowsAsync());
+        await AssertQuietAsync();
+    }
+
+    [Fact]
+    public async Task A_replay_from_another_scope_keeps_one_booking_and_the_cancellation_cutoff_snapshot_when_the_pilot_allows_it()
+    {
+        var pilot = new CancellationPilot(new HashSet<Guid> { PropertyId });
+        var attempt = await AttemptAsync();
+        await ReceiveAsync("evt_1", attempt.ProviderReference);
+        var gateway = Gateway(attempt.ProviderReference, Tx("txn_1", attempt.PayableAmount));
+        Assert.Equal("Asia/Ho_Chi_Minh", await ScalarAsync<string>($"""SELECT "TimeZone" AS "Value" FROM "Properties" WHERE "Id" = '{PropertyId}' """));
+        // Check-in is LocalToday + 3 = 2026-07-26; 14:00 at UTC+7 (no DST) is 07:00 UTC. Written out here, not taken from the rule under test.
+        const string Cutoff = "2026-07-26 07:00:00.000000";
+
+        async Task<string> DurableAsync()
+        {
+            var id = await ScalarAsync<string>("""SELECT coalesce(string_agg("Id"::text, ','), '-') AS "Value" FROM "Reservations" """);
+            var payments = await ScalarAsync<long>($"""SELECT count(*) AS "Value" FROM "FolioEntries" WHERE "Kind" = 'Payment' AND "PostingKey" = '{PaymentSettlementRules.PostingKey(FakeProvider, "txn_1")}' """);
+            var mails = await ScalarAsync<long>($"""SELECT count(*) AS "Value" FROM "EmailOutboxEvents" WHERE "EventType" = 'ReservationConfirmed' AND "Payload" ->> 'reservationId' = '{id}' """);
+            var cutoff = await ScalarAsync<string>("""SELECT coalesce(string_agg(to_char("CancellationCutoffUtc" AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US'), ','), '-') AS "Value" FROM "Reservations" """);
+            return $"{id}|{payments}|{mails}|{cutoff}";
+        }
+
+        var settled = Assert.Single((await ProcessAsync(gateway, Observed, pilot: pilot)).Entries).Settlement!;
+        Assert.Equal(PaymentChargeSettlementStatus.Settled, settled.Status);
+        var booked = await DurableAsync();
+        Assert.Equal(1, await CountAsync("Reservations"));
+        Assert.EndsWith($"|1|1|{Cutoff}", booked);
+        var before = await RowsAsync();
+
+        var again = Assert.Single((await ProcessAsync(gateway, Observed.AddMinutes(2), pilot: pilot)).Entries);
+
+        Assert.Equal((PaymentChargeCaptureOutcome.Replayed, PaymentChargeSettlementStatus.AlreadySettled), (again.Capture, again.Settlement!.Status));
+        Assert.Equal(booked, await DurableAsync()); // the same reservation, one Payment, one confirmation e-mail, and the cutoff as first written
+        Assert.Equal(before, await RowsAsync());
+        await AssertOneBookingAsync();
         await AssertQuietAsync();
     }
 
