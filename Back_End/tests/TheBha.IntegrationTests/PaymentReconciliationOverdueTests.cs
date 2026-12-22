@@ -1,8 +1,12 @@
+using System.Data.Common;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Npgsql;
 using TheBha.Application.Activity;
 using TheBha.Application.Bookings;
 using TheBha.Application.Payments;
 using TheBha.Domain.Payments;
 using TheBha.Infrastructure.Persistence;
+using Xunit.Abstractions;
 
 namespace TheBha.IntegrationTests;
 
@@ -13,7 +17,7 @@ namespace TheBha.IntegrationTests;
 /// first observation untouched. Fake gateway, fake merchants, synthetic data: no provider, credential or network.
 /// </summary>
 [Collection(PostgreSqlCollection.Name)]
-public sealed class PaymentReconciliationOverdueTests(PostgreSqlWebApplicationFactory factory) : PaymentAttemptCoreSupport(factory), IDisposable
+public sealed class PaymentReconciliationOverdueTests(PostgreSqlWebApplicationFactory factory, ITestOutputHelper output) : PaymentAttemptCoreSupport(factory), IDisposable
 {
     private const string Merchant = "merchant-synthetic";
     private static readonly TimeSpan Window = TimeSpan.FromHours(168);
@@ -65,6 +69,20 @@ public sealed class PaymentReconciliationOverdueTests(PostgreSqlWebApplicationFa
         }
 
         public Task<PaymentReconciliationCandidate?> FindAsync(Guid attemptId, CancellationToken cancellationToken) => Inner!.FindAsync(attemptId, cancellationToken);
+    }
+
+    /// <summary>The backend PID of the connection one path opened last. Pooling is off here, so every open is a new backend: read it at the moment of the question.</summary>
+    private sealed class Backend : DbConnectionInterceptor
+    {
+        private volatile int _pid;
+
+        public int Pid => _pid;
+
+        public override Task ConnectionOpenedAsync(DbConnection connection, ConnectionEndEventData eventData, CancellationToken cancellationToken = default)
+        {
+            _pid = ((NpgsqlConnection)connection).ProcessID;
+            return Task.CompletedTask;
+        }
     }
 
     // ---------- fixtures ----------
@@ -126,21 +144,23 @@ public sealed class PaymentReconciliationOverdueTests(PostgreSqlWebApplicationFa
                 pair => pair.attempt.ProviderReference,
                 pair => new GatewayReferenceStatus(pair.attempt.ProviderReference, paid.Contains(pair.index) ? [new GatewayCharge(Txn(pair.index), GatewayChargeState.Paid, pair.attempt.PayableAmount, "VND", Merchant, Paid)] : [], null)));
 
-    private static PaymentChargeProcessing Processor(TheBhaDbContext context, TimeProvider clock) =>
+    private static PaymentChargeProcessing Processor(TheBhaDbContext context, TimeProvider clock, CancellationPilot? pilot = null) =>
         new(
             new PaymentChargeCapture(new PaymentChargeVerifier(new PaymentAttemptSnapshotReader(context), new Merchants()), new NoOtherMerchant(), new PaymentChargeStore(context), clock),
             new PaymentChargeTriageStore(context, clock),
-            new PaymentChargeSettlementStore(context, clock, new NewIds(), CancellationPilot.Default, new NoHint()));
+            new PaymentChargeSettlementStore(context, clock, new NewIds(), pilot ?? CancellationPilot.Default, new NoHint()));
 
     /// <summary>One call of the page runner (real reader behind <paramref name="spy"/>, real single lookup, real stores) with the clock at <paramref name="at"/>, which is also the page's asOf.</summary>
-    private async Task<PaymentReconciliationPage> RunAsync(IEnumerable<IPaymentGateway> gateways, DateTimeOffset at, int limit = 100, PaymentReconciliationCandidateKey? after = null, SpyReader? spy = null)
+    private async Task<PaymentReconciliationPage> RunAsync(
+        IEnumerable<IPaymentGateway> gateways, DateTimeOffset at, int limit = 100, PaymentReconciliationCandidateKey? after = null, SpyReader? spy = null,
+        CancellationPilot? pilot = null, IInterceptor? watch = null, CancellationToken cancellationToken = default)
     {
         Factory.Clock.UtcNow = at;
-        await using var context = NewContext();
+        await using var context = NewContext(watch is null ? [] : [watch]);
         spy ??= new SpyReader();
         spy.Inner = new PaymentReconciliationCandidateReader(context);
-        var lookup = new PaymentReconciliationLookup(spy, gateways, Processor(context, Factory.Clock), Factory.Clock);
-        return await new PaymentReconciliationPageRunner(spy, lookup).RunAsync(at, after, limit, CancellationToken.None);
+        var lookup = new PaymentReconciliationLookup(spy, gateways, Processor(context, Factory.Clock, pilot), Factory.Clock);
+        return await new PaymentReconciliationPageRunner(spy, lookup).RunAsync(at, after, limit, cancellationToken);
     }
 
     private Task<string> ChargeAsync(string txn) =>
@@ -389,16 +409,23 @@ public sealed class PaymentReconciliationOverdueTests(PostgreSqlWebApplicationFa
 
     // ---------- A5: the same transaction on both paths ----------
 
-    /// <summary>The webhook path as the worker runs it: the authenticated notification becomes an inbox row, the row is asked about, the answer is processed.</summary>
-    private async Task WebhookAsync(FakeReferenceLookupGateway gateway, PaymentAttemptView attempt, DateTimeOffset at)
+    /// <summary>The first half of the webhook path: the authenticated notification becomes an inbox row and recovery asks about it. No lock or transaction is left open.</summary>
+    private async Task<IReadOnlyList<PaymentInboxLookup>> InboxLookupsAsync(FakeReferenceLookupGateway gateway, PaymentAttemptView attempt, DateTimeOffset at)
     {
         Factory.Clock.UtcNow = at;
         var intake = new FakeNotificationGateway();
         var (body, headers) = intake.Signed($"evt_{at.Ticks}", attempt.ProviderReference);
         await using var context = NewContext();
         Assert.Equal(PaymentNotificationIntakeStatus.Accepted, await new PaymentNotificationIntake(intake, new PaymentProviderEventStore(context), Factory.Clock).ReceiveAsync(body, headers, CancellationToken.None));
-        var batch = await new PaymentInboxRecovery(new PaymentProviderEventStore(context), [gateway]).RecoverAsync(null, 10, CancellationToken.None);
-        foreach (var lookup in batch.Lookups)
+        return (await new PaymentInboxRecovery(new PaymentProviderEventStore(context), [gateway]).RecoverAsync(null, 10, CancellationToken.None)).Lookups;
+    }
+
+    /// <summary>The webhook path as the worker runs it: the authenticated notification becomes an inbox row, the row is asked about, the answer is processed.</summary>
+    private async Task WebhookAsync(FakeReferenceLookupGateway gateway, PaymentAttemptView attempt, DateTimeOffset at)
+    {
+        var lookups = await InboxLookupsAsync(gateway, attempt, at);
+        await using var context = NewContext();
+        foreach (var lookup in lookups)
         {
             await Processor(context, Factory.Clock).ProcessAsync(lookup, CancellationToken.None);
         }
@@ -470,5 +497,141 @@ public sealed class PaymentReconciliationOverdueTests(PostgreSqlWebApplicationFa
         Assert.Equal(Instant(end), await FirstObservedAsync(Txn(0)));
         Assert.Equal(status, await AttemptStatusAsync(attempts[0]));
         await AssertNothingBookedAsync();
+    }
+
+    // ---------- A6: the two paths at the same time ----------
+
+    private static string Lock(int pid, long key, bool granted) =>
+        $"EXISTS (SELECT 1 FROM pg_locks WHERE pid = {pid} AND locktype = 'advisory' AND objsubid = 1 AND classid::bigint = {(uint)(key >> 32)} AND objid::bigint = {(uint)key} AND {(granted ? "granted" : "NOT granted")})";
+
+    /// <summary>Asks PostgreSQL until <paramref name="sql"/> returns a row, and returns it. A path that ends first never waited: its own error is raised, or the test fails. The delay only paces the question; the row is the evidence.</summary>
+    private static async Task<string> WaitChainAsync(NpgsqlConnection observer, Func<string> sql, IReadOnlyList<Task> paths, CancellationToken deadline)
+    {
+        while (true)
+        {
+            await using var command = new NpgsqlCommand(sql(), observer);
+            if (await command.ExecuteScalarAsync(deadline) is string seen)
+            {
+                return seen;
+            }
+
+            if (paths.FirstOrDefault(path => path.IsCompleted) is { } ended)
+            {
+                await ended;
+                Assert.Fail("A path ended while the test still held the lock.");
+            }
+
+            await Task.Delay(20, deadline);
+        }
+    }
+
+    /// <summary>Closing ends the holder's session, so its lock goes whatever happened; then the paths are cancelled and drained, bounded. No cleanup error replaces the first one.</summary>
+    private static async Task ReleaseAsync(NpgsqlConnection holder, CancellationTokenSource abort, IReadOnlyList<Task> paths)
+    {
+        await holder.CloseAsync().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        abort.Cancel();
+        await Task.WhenAll(paths).WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+    }
+
+    [Fact]
+    public async Task A_reconciliation_lookup_that_overlaps_the_webhook_path_in_Tx_D_waits_for_it_and_the_charge_is_booked_once()
+    {
+        var attempts = await AttemptsAsync(["AwaitingPayment"], offset: 12);
+        var attempt = attempts[0];
+        var gateway = Gateway(attempts, 0);
+        var pilot = new CancellationPilot(new HashSet<Guid> { PropertyId });
+        var at = attempt.ExpiresAtUtc.AddHours(1);
+        var lookup = Assert.Single(await InboxLookupsAsync(gateway, attempt, at));
+        var reconciliationAsked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        gateway.BeforeAnswer = (_, _) =>
+        {
+            reconciliationAsked.TrySetResult(); // set after the webhook path's own question: only reconciliation can get here
+            return Task.CompletedTask;
+        };
+        var holdId = Guid.Parse(await ScalarAsync<string>($"""SELECT "HoldId"::text AS "Value" FROM "PaymentAttempts" WHERE "Id" = '{attempt.AttemptId}' """));
+        var attemptKey = BookingAdvisoryLockKeys.ForPaymentAttempt(attempt.AttemptId);
+        var chargeKey = BookingAdvisoryLockKeys.ForPaymentTransaction(FakeProvider, Txn(0));
+        var holdKey = BookingAdvisoryLockKeys.ForHoldTransition(holdId);
+
+        // The test takes the lock that only Tx D asks for (Capture and Triage do not).
+        await using var holder = new NpgsqlConnection(Factory.ConnectionString);
+        await using var observer = new NpgsqlConnection(Factory.ConnectionString);
+        await holder.OpenAsync();
+        await observer.OpenAsync();
+        var held = await holder.BeginTransactionAsync();
+        await using (var take = new NpgsqlCommand($"SELECT pg_advisory_xact_lock({holdKey})", holder, held))
+        {
+            await take.ExecuteNonQueryAsync();
+        }
+
+        var (webhook, active) = (new Backend(), new Backend());
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20)); // below Npgsql's 30 s command timeout, which the parked webhook path runs under
+        using var abort = new CancellationTokenSource();
+        var paths = new List<Task>();
+        Task<PaymentChargeProcessingResult> callback;
+        Task<PaymentReconciliationPage> reconciliation;
+
+        async Task<PaymentChargeProcessingResult> CallbackAsync()
+        {
+            await using var context = NewContext(webhook);
+            return await Processor(context, new PostgreSqlWebApplicationFactory.MutableTimeProvider(at), pilot).ProcessAsync(lookup, abort.Token);
+        }
+
+        string CallbackWaitsOnTheTest() =>
+            $"{Lock(webhook.Pid, attemptKey, true)} AND {Lock(webhook.Pid, chargeKey, true)} AND {Lock(webhook.Pid, holdKey, false)} AND pg_blocking_pids({webhook.Pid}) = ARRAY[{holder.ProcessID}]";
+
+        try
+        {
+            paths.Add(callback = CallbackAsync());
+            await WaitChainAsync(observer, () => $"SELECT 'in Tx D' WHERE {CallbackWaitsOnTheTest()}", paths, deadline.Token);
+            await AssertNothingBookedAsync();
+
+            paths.Add(reconciliation = RunAsync([gateway], at.AddMinutes(10), pilot: pilot, watch: active, cancellationToken: abort.Token));
+            await reconciliationAsked.Task.WaitAsync(deadline.Token);
+            output.WriteLine(await WaitChainAsync(
+                observer,
+                () => $"""
+                    SELECT format('before release: test=%s webhook=%s blocked_by=%s reconciliation=%s blocked_by=%s', {holder.ProcessID}, {webhook.Pid}, pg_blocking_pids({webhook.Pid}), {active.Pid}, pg_blocking_pids({active.Pid}))
+                    WHERE {CallbackWaitsOnTheTest()} AND {Lock(active.Pid, attemptKey, false)} AND pg_blocking_pids({active.Pid}) = ARRAY[{webhook.Pid}]
+                    """,
+                paths,
+                deadline.Token));
+
+            await held.CommitAsync();
+            await Task.WhenAll(paths).WaitAsync(deadline.Token);
+        }
+        finally
+        {
+            await ReleaseAsync(holder, abort, paths);
+        }
+
+        var first = Assert.Single((await callback).Entries);
+        var page = Assert.Single((await reconciliation).Entries);
+        Assert.Equal(PaymentReconciliationLookupOutcome.Processed, page.Result.Outcome);
+        var second = Assert.Single(page.Result.Processing!.Entries);
+        Assert.Equal(
+            (PaymentChargeCaptureOutcome.ChargeRecorded, PaymentChargeProcessingStatus.Settlement, PaymentChargeTriageStatus.AwaitingApply, PaymentChargeSettlementStatus.Settled),
+            (first.Capture, first.Status, first.Triage!.Status, first.Settlement!.Status));
+        Assert.Equal(
+            (PaymentChargeCaptureOutcome.Replayed, PaymentChargeProcessingStatus.Settlement, PaymentChargeTriageStatus.AlreadyDecided, PaymentChargeSettlementStatus.AlreadySettled),
+            (second.Capture, second.Status, second.Triage!.Status, second.Settlement!.Status));
+        Assert.Equal((first.Settlement.ReservationId, first.Settlement.FolioEntryId), (second.Settlement.ReservationId, second.Settlement.FolioEntryId));
+        Assert.Equal([attempt.ProviderReference, attempt.ProviderReference], gateway.Calls);
+
+        // Check-in is LocalToday + 12 = 2026-08-04; 14:00 at UTC+7 (no DST) is 07:00 UTC. Written out here, not taken from the rule under test.
+        var durable = await ScalarAsync<string>(
+            $"""
+            SELECT concat_ws('|', r."Id", r."CheckIn", p."TimeZone", to_char(r."CancellationCutoffUtc" AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US'),
+                (SELECT count(*) FROM "FolioEntries" f WHERE f."ReservationId" = r."Id" AND f."Kind" = 'Payment' AND f."PostingKey" = '{PaymentSettlementRules.PostingKey(FakeProvider, Txn(0))}'),
+                (SELECT count(*) FROM "EmailOutboxEvents" e WHERE e."EventType" = 'ReservationConfirmed' AND e."Payload" ->> 'reservationId' = r."Id"::text)) AS "Value"
+            FROM "PaymentAttempts" a JOIN "Reservations" r ON r."Id" = a."ReservationId" JOIN "Properties" p ON p."Id" = r."PropertyId"
+            WHERE a."Id" = '{attempt.AttemptId}'
+            """);
+        output.WriteLine($"after commit: reservation|checkIn|timeZone|cutoffUtc|payments|confirmations = {durable}");
+        Assert.Equal($"{first.Settlement.ReservationId}|2026-08-04|Asia/Ho_Chi_Minh|2026-08-04 07:00:00.000000|1|1", durable);
+        Assert.Equal(("Applied|-|-", "Confirmed", 1), (await ChargeAsync(Txn(0)), await AttemptStatusAsync(attempt), await CountAsync("PaymentTransactions")));
+        Assert.Equal(Instant(at), await FirstObservedAsync(Txn(0))); // the second answer, ten minutes later, moved nothing
+        await AssertOneBookingAsync();
+        await AssertQuietAsync();
     }
 }
