@@ -305,6 +305,28 @@ public sealed class PaymentChargeProcessingStoreTests(PostgreSqlWebApplicationFa
         await AssertQuietAsync();
     }
 
+    [Fact]
+    public async Task Late_money_with_no_stock_left_goes_through_the_processor_to_NoStockLate_and_NeedsReview_and_books_nothing()
+    {
+        var attempt = await AttemptAsync();
+        await ExecuteAsync(
+            $"""
+            INSERT INTO "DailyInventoryControls" ("Id", "PropertyId", "RoomTypeId", "StayDate", "SellableLimit", "IsStopSell", "CreatedAt", "UpdatedAt")
+            VALUES ('{Guid.NewGuid()}', '{PropertyId}', '{DeluxeId}', '{CheckIn:yyyy-MM-dd}', 0, false, '{Base:O}', '{Base:O}')
+            """);
+        await ReceiveAsync("evt_1", attempt.ProviderReference);
+        // Paid after the Hold ran out, then observed and settled later still: late money, well inside the lookup window.
+        var charge = new GatewayCharge("txn_1", GatewayChargeState.Paid, attempt.PayableAmount, "VND", Merchant, attempt.ExpiresAtUtc.AddMinutes(1));
+        Assert.Equal((0L, "Initiated"), (await CountAsync("PaymentTransactions"), await AttemptStatusAsync(attempt.AttemptId)));
+
+        var entry = Assert.Single((await ProcessAsync(Gateway(attempt.ProviderReference, charge), attempt.ExpiresAtUtc.AddMinutes(5))).Entries);
+
+        Assert.Equal((PaymentChargeCaptureOutcome.ChargeRecorded, PaymentChargeProcessingStatus.Settlement, PaymentChargeSettlementStatus.NoStockLate), (entry.Capture, entry.Status, entry.Settlement!.Status));
+        Assert.Equal(("UnderReview|NoStockLate|-", "NeedsReview"), (await ChargeAsync("txn_1"), await AttemptStatusAsync(attempt.AttemptId)));
+        await AssertNothingBookedAsync();
+        await AssertQuietAsync();
+    }
+
     [Theory]
     [InlineData("currency")]
     [InlineData("merchant")]
