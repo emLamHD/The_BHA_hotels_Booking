@@ -103,7 +103,7 @@ public sealed partial class PaymentAttemptHttpTests
     }
 
     [Fact]
-    public async Task A_GET_callback_over_a_loopback_socket_reaches_the_intake_once_with_its_raw_query_and_the_request_token_and_is_one_Received_row_answered_with_an_empty_503()
+    public async Task A_GET_callback_over_a_loopback_socket_reaches_the_intake_with_its_raw_query_and_the_request_token_is_one_Received_row_and_the_same_callback_again_leaves_it_unchanged_each_answered_with_an_empty_503()
     {
         await SeedAsync();
         Factory.Clock.UtcNow = FixedUtc;
@@ -130,6 +130,19 @@ public sealed partial class PaymentAttemptHttpTests
             (row.Provider, row.ProviderReference, row.ProviderEventId, row.PayloadHash, row.ProcessingStatus, row.ReceivedAtUtc, row.Source));
         await AssertDestinationsAsync(0, 1, "matched");
         Assert.Equal(others, await IntakeOtherTablesAsync()); // no charge, Tx D, folio, reservation or e-mail row
+        var held = await InboxRowsAsync();
+
+        Factory.Clock.UtcNow = T2;
+        var (replayStatus, replayHead, replayBody) = await harness.SendAsync("GET", HarnessPath + matched); // the identical bytes on a new connection
+        Assert.Equal((HarnessSignal, string.Empty), (replayStatus, replayBody)); // harness behavior only, not what a public route should answer
+        Assert.DoesNotContain("RspCode", replayHead + replayBody, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(2, harness.Calls.Count);
+        var replay = harness.Calls[1];
+        Assert.Equal((matched, VnpayIpnIntakeOutcome.InboxDuplicate, 1, true, true), (replay.Raw, replay.Outcome, replay.AttemptReads, replay.TokenForwarded, replay.TokenCancelable));
+        Assert.Equal(held, await InboxRowsAsync()); // every column and the xmin, read again from a new scope
+        Assert.Equal(PaymentEventProcessingStatus.Received, Assert.Single(await InboxAsync()).ProcessingStatus);
+        await AssertDestinationsAsync(0, 1, "replay");
+        Assert.Equal(others, await IntakeOtherTablesAsync()); // still no charge, settlement, reservation, folio Payment or confirmation e-mail
     }
 
     [Fact]
