@@ -596,6 +596,64 @@ public sealed partial class PaymentAttemptHttpTests
         Assert.Equal(1, hosted.Fake.Calls);
     }
 
+    [Fact]
+    public async Task Two_posted_attempts_are_each_read_with_the_token_sent_to_their_own_post_and_neither_token_reads_the_other()
+    {
+        await SeedAsync();
+        using var hosted = PayHostWith();
+        using var client = hosted.Host.CreateClient();
+        var tokenA = NewToken(); // the caller holds each token before its POST
+        var tokenB = NewToken();
+
+        var (createdA, a) = await PostJsonAsync(client, NewKey(), tokenA, Body(offset: 3, email: "a@example.com"));
+        var (createdB, b) = await PostJsonAsync(client, NewKey(), tokenB, Body(offset: 6, option: "Deposit30", email: "b@example.com"));
+
+        Assert.Equal((HttpStatusCode.Created, HttpStatusCode.Created), (createdA.StatusCode, createdB.StatusCode));
+        var idA = a.GetProperty("attemptId").GetGuid().ToString();
+        var idB = b.GetProperty("attemptId").GetGuid().ToString();
+        Assert.NotEqual(idA, idB);
+        foreach (var (response, json, id) in new[] { (createdA, a, idA), (createdB, b, idB) })
+        {
+            Assert.Equal($"/api/v1/payment-attempts/{id}", response.Headers.Location!.OriginalString);
+            var reference = hosted.Fake.Requests.Single(request => request.AttemptId.ToString() == id).ProviderReference;
+            Assert.Equal(Paid + FakeCheckoutGateway.SessionRefOf(reference), Url(json)); // asserted only, never requested
+            var answer = $"{response.Headers}{response.Content.Headers}{json.GetRawText()}";
+            // Not DoesNotContain: its failure message would print the token.
+            Assert.False(answer.Contains(tokenA, StringComparison.Ordinal) || answer.Contains(tokenB, StringComparison.Ordinal), "A create response echoed a caller token.");
+        }
+
+        async Task AssertReadsAsync(string id, string token, JsonElement created)
+        {
+            var response = await GetAsync(client, id, token);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            AssertNoStore(response);
+            var read = await JsonAsync(response);
+            Assert.Equal(
+                (id, created.GetProperty("payableAmount").GetString(), Url(created)),
+                (read.GetProperty("attemptId").GetString(), read.GetProperty("payableAmount").GetString(), Url(read)));
+        }
+
+        var written = await WrittenAsync();
+        await AssertReadsAsync(idA, tokenA, a);
+        await AssertReadsAsync(idB, tokenB, b);
+
+        var unknown = await NotFoundBodyAsync(await GetAsync(client, Guid.NewGuid().ToString(), tokenA));
+        Assert.EndsWith("payment.attempt-not-found", unknown);
+        foreach (var response in new[] { await GetAsync(client, idA, tokenB), await GetAsync(client, idB, tokenA) })
+        {
+            AssertNoStore(response);
+            var body = await response.Content.ReadAsStringAsync();
+            Assert.Equal(unknown, await NotFoundBodyAsync(response)); // a real token of the other attempt gets the answer of an id that does not exist
+            foreach (var field in PublicFields.Where(name => name != "status")) // a problem has its own "status"
+            {
+                Assert.DoesNotContain($"\"{field}\"", body);
+            }
+        }
+
+        await AssertReadsAsync(idA, tokenA, a); // A still pairs after B was read and both swaps were refused
+        Assert.Equal((written, 2), (await WrittenAsync(), hosted.Fake.Calls)); // the reads wrote nothing and never reached the gateway
+    }
+
     [Theory]
     [InlineData("other-origin")]
     [InlineData("http")]
