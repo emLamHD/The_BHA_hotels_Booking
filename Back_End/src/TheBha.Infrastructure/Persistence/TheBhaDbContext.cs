@@ -27,6 +27,9 @@ public sealed class TheBhaDbContext(DbContextOptions<TheBhaDbContext> options)
     public DbSet<PaymentProviderEvent> PaymentProviderEvents => Set<PaymentProviderEvent>();
     public DbSet<PaymentChargeEvidence> PaymentChargeEvidence => Set<PaymentChargeEvidence>();
     public DbSet<PaymentIpnObservation> PaymentIpnObservations => Set<PaymentIpnObservation>();
+    public DbSet<StaffRefundGrant> StaffRefundGrants => Set<StaffRefundGrant>();
+    public DbSet<RefundRequest> RefundRequests => Set<RefundRequest>();
+    public DbSet<RefundApproval> RefundApprovals => Set<RefundApproval>();
     public DbSet<ReservationCreationRequest> ReservationCreationRequests => Set<ReservationCreationRequest>();
     public DbSet<ReservationManagementLink> ReservationManagementLinks => Set<ReservationManagementLink>();
     public DbSet<ReservationManagementSession> ReservationManagementSessions => Set<ReservationManagementSession>();
