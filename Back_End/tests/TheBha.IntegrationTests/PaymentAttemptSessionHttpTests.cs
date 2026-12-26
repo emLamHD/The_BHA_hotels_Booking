@@ -957,16 +957,43 @@ public sealed partial class PaymentAttemptHttpTests
     // The test sends Cookie itself: the container would neither return a Secure cookie over http nor present an expired one.
     private static HttpClient Bare(Hosted hosted) => hosted.Host.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = false });
 
-    private static Action<HttpRequestMessage> FromOrigin(string origin = CustomerOrigin) => request => request.Headers.Add("Origin", origin);
+    private const string SiteHeader = "Sec-Fetch-Site";
+
+    // Fetch Metadata goes only on the cookie requests below: every other request of this class keeps reading and posting without it.
+    private static void SameOriginFetch(HttpRequestMessage request) => request.Headers.Add(SiteHeader, "same-origin");
+
+    private static Action<HttpRequestMessage> FromOrigin(string origin = CustomerOrigin) => request =>
+    {
+        request.Headers.Add("Origin", origin);
+        SameOriginFetch(request);
+    };
+
+    private static Action<HttpRequestMessage> WithSite(string[] values, string? origin = null) => request =>
+    {
+        if (origin is not null)
+        {
+            request.Headers.Add("Origin", origin);
+        }
+
+        foreach (var value in values)
+        {
+            Assert.True(request.Headers.TryAddWithoutValidation(SiteHeader, value));
+        }
+    };
 
     private static string[] GuestCookies(HttpResponseMessage response) =>
         response.Headers.TryGetValues("Set-Cookie", out var values) ? [.. values.Where(value => value.StartsWith(GuestCookie + "=", StringComparison.Ordinal))] : [];
 
     private static string CookiePair(HttpResponseMessage response) => Assert.Single(GuestCookies(response)).Split(';')[0];
 
-    private static Task<HttpResponseMessage> CookieGetAsync(HttpClient client, string id, string? cookie, Action<HttpRequestMessage>? tweak = null) =>
+    private static Task<HttpResponseMessage> CookieGetAsync(HttpClient client, string id, string? cookie, Action<HttpRequestMessage>? tweak = null, bool sameOrigin = true) =>
         SendGetAsync(client, id, request =>
         {
+            if (sameOrigin)
+            {
+                SameOriginFetch(request);
+            }
+
             if (cookie is not null)
             {
                 request.Headers.Add("Cookie", cookie);
@@ -1094,6 +1121,7 @@ public sealed partial class PaymentAttemptHttpTests
             context.Request.Scheme = "https";
             context.Request.Path = $"{Route}/{idA}";
             context.Request.Headers.Cookie = cookieA;
+            context.Request.Headers[SiteHeader] = "same-origin";
             if (emptyToken)
             {
                 context.Request.Headers["X-Payment-Attempt-Token"] = string.Empty;
@@ -1108,7 +1136,11 @@ public sealed partial class PaymentAttemptHttpTests
         var repeated = await CookieGetAsync(bare, idA, cookieA, request => request.Headers.Add("X-Payment-Attempt-Token", new[] { NewToken(), NewToken() }));
         Assert.Equal(HttpStatusCode.BadRequest, repeated.StatusCode);
 
-        var (post, problem) = await PostJsonAsync(client, NewKey(), null, tweak: request => request.Headers.Add("Cookie", cookieA));
+        var (post, problem) = await PostJsonAsync(client, NewKey(), null, tweak: request =>
+        {
+            SameOriginFetch(request);
+            request.Headers.Add("Cookie", cookieA);
+        });
         Assert.Equal((HttpStatusCode.Unauthorized, "payment.credential-invalid"), (post.StatusCode, Code(problem)));
         Assert.Equal(written, await WrittenAsync());
     }
@@ -1134,7 +1166,7 @@ public sealed partial class PaymentAttemptHttpTests
         // The attempt exists now. A replay with no Origin, a foreign one, or one that only matches the spoofed Host gets the answer and no cookie.
         foreach (var tweak in new Action<HttpRequestMessage>?[]
                  {
-                     null, FromOrigin("https://evil.example"), request => { FromOrigin("https://evil.example")(request); request.Headers.Host = "evil.example"; }
+                     SameOriginFetch, FromOrigin("https://evil.example"), request => { FromOrigin("https://evil.example")(request); request.Headers.Host = "evil.example"; }
                  })
         {
             var (response, _) = await PostJsonAsync(client, key, token, tweak: tweak);
@@ -1167,5 +1199,62 @@ public sealed partial class PaymentAttemptHttpTests
         Factory.Clock.UtcNow = FixedUtc.AddHours(24);
         await NotFoundBodyAsync(await CookieGetAsync(bare, id.ToString(), cookie)); // still presented: the API refuses, not the browser
         Assert.Equal(written, await WrittenAsync());
+    }
+
+    [Fact]
+    public async Task The_guest_read_cookie_needs_exactly_one_same_origin_fetch_site_to_be_issued_or_used_and_header_and_session_reads_need_none()
+    {
+        await SeedAsync();
+        using var hosted = CookieHost();
+        using var client = hosted.Host.CreateClient();
+        var token = NewToken();
+        var key = NewKey();
+        // Missing, comma-joined, another relation, another case, unknown. Two header values cannot be sent through HttpClient unambiguously; they are put on the server's request below.
+        string[][] rejected = [[], ["same-origin, same-origin"], ["same-origin, cross-site"], ["same-site"], ["cross-site"], ["none"], ["Same-Origin"], ["unknown"]];
+
+        var (created, json) = await PostJsonAsync(client, key, token, tweak: WithSite(["cross-site"], CustomerOrigin));
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        Assert.Empty(GuestCookies(created));
+        var id = json.GetProperty("attemptId").GetGuid().ToString();
+        foreach (var site in rejected)
+        {
+            var (response, replay) = await PostJsonAsync(client, key, token, tweak: WithSite(site, CustomerOrigin));
+            Assert.Equal((HttpStatusCode.OK, id, Url(json)), (response.StatusCode, replay.GetProperty("attemptId").GetString(), Url(replay)));
+            Assert.Empty(GuestCookies(response));
+        }
+
+        var cookie = CookiePair((await PostJsonAsync(client, key, token, tweak: FromOrigin())).Response); // the same request was eligible all along
+
+        using var bare = Bare(hosted);
+        var written = await WrittenAsync();
+        var unknown = await NotFoundBodyAsync(await CookieGetAsync(bare, Guid.NewGuid().ToString(), cookie));
+        foreach (var site in rejected)
+        {
+            Assert.Equal(unknown, await NotFoundBodyAsync(await CookieGetAsync(bare, id, cookie, WithSite(site), sameOrigin: false)));
+        }
+
+        async Task<int> ServerGetAsync(params string[] sites) => (await hosted.Host.Server.SendAsync(context =>
+        {
+            context.Request.Method = "GET";
+            context.Request.Scheme = "https";
+            context.Request.Path = $"{Route}/{id}";
+            context.Request.Headers.Cookie = cookie;
+            context.Request.Headers[SiteHeader] = sites;
+        })).Response.StatusCode;
+        Assert.Equal(
+            (200, 404, 404),
+            (await ServerGetAsync("same-origin"), await ServerGetAsync("same-origin", "same-origin"), await ServerGetAsync("same-origin", "cross-site")));
+        Assert.Equal(HttpStatusCode.OK, (await CookieGetAsync(bare, id, cookie)).StatusCode);
+
+        // The token header and the account session are untouched by Fetch Metadata, present or not.
+        Assert.Equal(HttpStatusCode.OK, (await GetAsync(bare, id, token)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await CookieGetAsync(bare, id, cookie: null, request => { WithSite(["cross-site"])(request); request.Headers.Add("X-Payment-Attempt-Token", token); }, sameOrigin: false)).StatusCode);
+        Assert.Equal(written, await WrittenAsync());
+
+        using var account = hosted.Host.CreateClient();
+        await CreateCustomerAsync(hosted.Host, account, "other@example.com");
+        var (accountCreated, accountJson) = await PostJsonAsync(account, NewKey(), null, Body(offset: 9));
+        Assert.Equal(HttpStatusCode.Created, accountCreated.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await GetAsync(account, accountJson.GetProperty("attemptId").GetString()!, null)).StatusCode);
     }
 }

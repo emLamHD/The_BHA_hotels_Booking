@@ -8,7 +8,7 @@ namespace TheBha.Api.Bookings;
 
 /// <summary>
 /// BHA-CHECKOUT-001-R16-01A: the guest's read-only proof for one attempt, off unless <see cref="EnabledKey"/> is true. The protected payload is <c>1|attemptId|deadline (Unix seconds)</c> and nothing else; it authorizes the GET of that attempt
-/// only, never a POST. The API's trusted origins are the create CORS policy's: <c>Host</c> and forwarding headers are not consulted.
+/// only, never a POST. It is issued and used only for a request the browser marks <c>Sec-Fetch-Site: same-origin</c>; issuing also needs an origin of the create CORS policy. <c>Host</c> and forwarding headers are not consulted.
 /// </summary>
 public static class PaymentAttemptGuestReadCookie
 {
@@ -21,7 +21,7 @@ public static class PaymentAttemptGuestReadCookie
     {
         var deadline = Deadline(attempt.CreatedAtUtc);
         var origin = context.Request.Headers.Origin;
-        if (!Enabled(context) || origin.Count != 1 || Now(context) >= deadline)
+        if (!Enabled(context) || !SameOriginFetch(context) || origin.Count != 1 || Now(context) >= deadline)
         {
             return;
         }
@@ -46,10 +46,10 @@ public static class PaymentAttemptGuestReadCookie
             });
     }
 
-    /// <summary>The read the request's cookie allows for this exact locator, or null when there is none: off, absent, repeated, unreadable, of another purpose or attempt, or past its deadline.</summary>
+    /// <summary>The read the request's cookie allows for this exact locator, or null when there is none: off, not a same-origin fetch, absent, repeated, unreadable, of another purpose or attempt, or past its deadline.</summary>
     public static IPaymentAttemptRead? ReadFor(HttpContext context, string locator)
     {
-        if (!Enabled(context))
+        if (!Enabled(context) || !SameOriginFetch(context))
         {
             return null;
         }
@@ -88,6 +88,9 @@ public static class PaymentAttemptGuestReadCookie
             services.GetService<IPaymentCheckoutGateway>(),
             services.GetRequiredService<TimeProvider>());
     }
+
+    // The browser sets this and page script cannot: exactly one value, exactly this one. Anything else, a client without it included, gets no cookie authority.
+    private static bool SameOriginFetch(HttpContext context) => context.Request.Headers["Sec-Fetch-Site"] is ["same-origin"];
 
     // Whole seconds, so the value is the same whether CreatedAtUtc kept its ticks or came back from PostgreSQL in microseconds.
     private static long Deadline(DateTimeOffset createdAtUtc) => (createdAtUtc + PaymentAttemptLimits.GuestAccessWindow).ToUnixTimeSeconds();
