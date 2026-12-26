@@ -1,6 +1,7 @@
 using System.Data.Common;
 using System.Net;
 using System.Text.Json;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -945,5 +946,226 @@ public sealed partial class PaymentAttemptHttpTests
                 Assert.DoesNotContain(forbidden, summary, StringComparison.Ordinal);
             }
         }
+    }
+
+    private const string GuestCookie = ".TheBha.PaymentAttemptRead";
+    private const string GuestCookiePurpose = "TheBha.PaymentAttempt.GuestRead.v1";
+
+    private Hosted CookieHost(FakeCheckoutGateway? fake = null) =>
+        PayHostWith(fake, more: builder => builder.UseSetting("Booking:OnlinePayment:GuestReadCookie:Enabled", "true"));
+
+    // The test sends Cookie itself: the container would neither return a Secure cookie over http nor present an expired one.
+    private static HttpClient Bare(Hosted hosted) => hosted.Host.CreateClient(new WebApplicationFactoryClientOptions { HandleCookies = false });
+
+    private static Action<HttpRequestMessage> FromOrigin(string origin = CustomerOrigin) => request => request.Headers.Add("Origin", origin);
+
+    private static string[] GuestCookies(HttpResponseMessage response) =>
+        response.Headers.TryGetValues("Set-Cookie", out var values) ? [.. values.Where(value => value.StartsWith(GuestCookie + "=", StringComparison.Ordinal))] : [];
+
+    private static string CookiePair(HttpResponseMessage response) => Assert.Single(GuestCookies(response)).Split(';')[0];
+
+    private static Task<HttpResponseMessage> CookieGetAsync(HttpClient client, string id, string? cookie, Action<HttpRequestMessage>? tweak = null) =>
+        SendGetAsync(client, id, request =>
+        {
+            if (cookie is not null)
+            {
+                request.Headers.Add("Cookie", cookie);
+            }
+
+            tweak?.Invoke(request);
+        });
+
+    private static IDataProtector GuestProtector(Hosted hosted, string purpose = GuestCookiePurpose) =>
+        hosted.Host.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector(purpose);
+
+    private async Task<DateTimeOffset> CreatedAtAsync(Guid id)
+    {
+        await using var context = Factory.CreateDbContext();
+        return (await context.PaymentAttempts.AsNoTracking().SingleAsync(row => row.Id == id)).CreatedAtUtc;
+    }
+
+    [Fact]
+    public async Task The_guest_read_cookie_is_off_by_default_and_an_opted_in_create_scopes_one_to_its_attempt_without_changing_the_body()
+    {
+        await SeedAsync();
+        Factory.Clock.UtcNow = FixedUtc.AddTicks(7); // PostgreSQL keeps microseconds only: the deadline must survive that
+        var fake = new FakeCheckoutGateway(Factory.ConnectionString);
+        var token = NewToken();
+        var key = NewKey();
+        using var on = CookieHost(fake);
+        using var client = on.Host.CreateClient();
+        var (created, json) = await PostJsonAsync(client, key, token, tweak: request =>
+        {
+            FromOrigin()(request);
+            request.Headers.Host = "evil.example";
+            request.Headers.Add("X-Forwarded-Host", "evil.example");
+        });
+
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        Assert.Equal(PublicFields, json.EnumerateObject().Select(property => property.Name).Order().ToArray());
+        var id = json.GetProperty("attemptId").GetGuid();
+        var deadline = (await CreatedAtAsync(id)).AddHours(24).ToUnixTimeSeconds();
+        var parts = Assert.Single(GuestCookies(created)).Split("; ");
+        Assert.Equal(
+            new[] { $"expires={DateTimeOffset.FromUnixTimeSeconds(deadline):R}", "httponly", $"path=/api/v1/payment-attempts/{id:D}", "samesite=lax", "secure" }.Order().ToArray(),
+            parts[1..].Order().ToArray()); // no domain, so host-only
+        Assert.Equal($"1|{id:D}|{deadline}", GuestProtector(on).Unprotect(parts[0][(GuestCookie.Length + 1)..])); // nothing else: no token, hash, contact or reference
+
+        using var bare = Bare(on);
+        var written = await WrittenAsync();
+        var read = await CookieGetAsync(bare, id.ToString(), parts[0]);
+        Assert.Equal(HttpStatusCode.OK, read.StatusCode);
+        AssertNoStore(read);
+        Assert.Empty(GuestCookies(read)); // a read never renews it
+        Assert.Equal(Url(json), Url(await JsonAsync(read)));
+        Assert.Equal((written, 1), (await WrittenAsync(), fake.Calls));
+
+        using var off = PayHostWith(fake);
+        using var offClient = off.Host.CreateClient();
+        var (replayed, _) = await PostJsonAsync(offClient, key, token, tweak: FromOrigin());
+        Assert.Equal(HttpStatusCode.OK, replayed.StatusCode);
+        Assert.Empty(GuestCookies(replayed));
+        await NotFoundBodyAsync(await CookieGetAsync(offClient, id.ToString(), parts[0]));
+        Assert.Equal(HttpStatusCode.OK, (await GetAsync(offClient, id.ToString(), token)).StatusCode);
+    }
+
+    [Fact]
+    public async Task A_guest_read_cookie_reads_only_its_own_attempt_and_never_stands_in_for_a_failed_or_account_credential()
+    {
+        await SeedAsync();
+        using var hosted = CookieHost();
+        using var client = hosted.Host.CreateClient();
+        var (createdA, a) = await PostJsonAsync(client, NewKey(), NewToken(), Body(offset: 3, email: "a@example.com"), FromOrigin());
+        var (createdB, b) = await PostJsonAsync(client, NewKey(), NewToken(), Body(offset: 6, email: "b@example.com"), FromOrigin());
+        var (idA, idB) = (a.GetProperty("attemptId").GetGuid().ToString(), b.GetProperty("attemptId").GetGuid().ToString());
+        var (cookieA, cookieB) = (CookiePair(createdA), CookiePair(createdB));
+        var valueA = cookieA[(GuestCookie.Length + 1)..];
+        var payload = GuestProtector(hosted).Unprotect(valueA);
+        var deadline = long.Parse(payload.Split('|')[2]);
+        string Minted(string text, string purpose = GuestCookiePurpose) => $"{GuestCookie}={GuestProtector(hosted, purpose).Protect(text)}";
+
+        using var account = hosted.Host.CreateClient();
+        await CreateCustomerAsync(hosted.Host, account, "other@example.com");
+        var (accountCreated, accountJson) = await PostJsonAsync(account, NewKey(), null, Body(offset: 9), FromOrigin());
+        Assert.Equal(HttpStatusCode.Created, accountCreated.StatusCode);
+        Assert.Empty(GuestCookies(accountCreated));
+
+        using var bare = Bare(hosted);
+        var written = await WrittenAsync();
+        foreach (var (id, cookie) in new[] { (idA, cookieA), (idB, cookieB) })
+        {
+            var read = await CookieGetAsync(bare, id, cookie);
+            Assert.Equal(HttpStatusCode.OK, read.StatusCode);
+            Assert.Equal(id, (await JsonAsync(read)).GetProperty("attemptId").GetString());
+        }
+
+        var unknown = await NotFoundBodyAsync(await CookieGetAsync(bare, Guid.NewGuid().ToString(), cookieA));
+        // Even a genuine value naming an account's attempt and its real deadline reads nothing: the row must be guest-owned.
+        var owned = accountJson.GetProperty("attemptId").GetGuid();
+        var accountOwned = Minted($"1|{owned:D}|{(await CreatedAtAsync(owned)).AddHours(24).ToUnixTimeSeconds()}");
+        var refused = new (string Id, string? Cookie, Action<HttpRequestMessage>? Tweak)[]
+        {
+            (idB, cookieA, null),
+            (idA, cookieB, null),
+            (idA, null, null),
+            (owned.ToString(), accountOwned, null),
+            (idA.ToUpperInvariant(), cookieA, null),
+            (idA, cookieA[..^4] + "AAAA", null),
+            (idA, $"{GuestCookie}=not base64 !", null),
+            (idA, GuestCookie, null),
+            (idA, $"{cookieA}; {cookieA}", null),
+            (idA, $"{cookieB}; {cookieA}", null),
+            (idA, Minted(payload, GuestCookiePurpose + "x"), null),
+            (idA, Minted("2" + payload[1..]), null),
+            (idA, Minted(payload + "|x"), null),
+            (idA, Minted($"1|{idA}|{deadline + 1}"), null),
+            (idA, cookieA, request => request.Headers.Add("X-Payment-Attempt-Token", NewToken())),
+            (idA, cookieA, request => request.Headers.Add("X-Payment-Attempt-Token", "malformed"))
+        };
+        foreach (var (id, cookie, tweak) in refused)
+        {
+            Assert.Equal(unknown, await NotFoundBodyAsync(await CookieGetAsync(bare, id, cookie, tweak)));
+        }
+
+        // HttpClient drops an empty header, so this one is put on the server's request: present but empty is still explicit.
+        async Task<int> DirectAsync(bool emptyToken) => (await hosted.Host.Server.SendAsync(context =>
+        {
+            context.Request.Method = "GET";
+            context.Request.Scheme = "https";
+            context.Request.Path = $"{Route}/{idA}";
+            context.Request.Headers.Cookie = cookieA;
+            if (emptyToken)
+            {
+                context.Request.Headers["X-Payment-Attempt-Token"] = string.Empty;
+            }
+        })).Response.StatusCode;
+        Assert.Equal((200, 404), (await DirectAsync(false), await DirectAsync(true)));
+
+        // A signed-in account sends its own session beside the cookie: the account path alone decides.
+        await NotFoundBodyAsync(await CookieGetAsync(account, idA, cookieA));
+        var stale = await CookieGetAsync(bare, idA, $".TheBha.Customer=not-a-session; {cookieA}");
+        Assert.Equal(HttpStatusCode.Unauthorized, stale.StatusCode);
+        var repeated = await CookieGetAsync(bare, idA, cookieA, request => request.Headers.Add("X-Payment-Attempt-Token", new[] { NewToken(), NewToken() }));
+        Assert.Equal(HttpStatusCode.BadRequest, repeated.StatusCode);
+
+        var (post, problem) = await PostJsonAsync(client, NewKey(), null, tweak: request => request.Headers.Add("Cookie", cookieA));
+        Assert.Equal((HttpStatusCode.Unauthorized, "payment.credential-invalid"), (post.StatusCode, Code(problem)));
+        Assert.Equal(written, await WrittenAsync());
+    }
+
+    [Fact]
+    public async Task The_guest_read_cookie_is_issued_only_to_a_trusted_origin_on_success_and_ends_24_hours_after_the_create_however_often_it_is_reissued()
+    {
+        await SeedAsync();
+        using var hosted = CookieHost();
+        using var client = hosted.Host.CreateClient();
+        var token = NewToken();
+        var key = NewKey();
+
+        var (priceChanged, _) = await PostJsonAsync(client, NewKey(), NewToken(), Body(total: "1"), FromOrigin());
+        hosted.Fake.FailNextAfterSession();
+        var (unavailable, _) = await PostJsonAsync(client, key, token, tweak: FromOrigin());
+        var noCsrf = await PostAsync(client, Body(), key, token, csrf: false, tweak: FromOrigin());
+        Assert.Equal(
+            [HttpStatusCode.Conflict, HttpStatusCode.ServiceUnavailable, HttpStatusCode.BadRequest],
+            [priceChanged.StatusCode, unavailable.StatusCode, noCsrf.StatusCode]);
+        Assert.All(new[] { priceChanged, unavailable, noCsrf }, response => Assert.Empty(GuestCookies(response)));
+
+        // The attempt exists now. A replay with no Origin, a foreign one, or one that only matches the spoofed Host gets the answer and no cookie.
+        foreach (var tweak in new Action<HttpRequestMessage>?[]
+                 {
+                     null, FromOrigin("https://evil.example"), request => { FromOrigin("https://evil.example")(request); request.Headers.Host = "evil.example"; }
+                 })
+        {
+            var (response, _) = await PostJsonAsync(client, key, token, tweak: tweak);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Empty(GuestCookies(response));
+        }
+
+        var (first, json) = await PostJsonAsync(client, key, token, tweak: FromOrigin());
+        var id = json.GetProperty("attemptId").GetGuid();
+        Factory.Clock.UtcNow = FixedUtc.AddMinutes(10);
+        var (second, _) = await PostJsonAsync(client, key, token, tweak: FromOrigin());
+        string Expires(HttpResponseMessage response) => Assert.Single(GuestCookies(response)).Split("; ").Single(part => part.StartsWith("expires=", StringComparison.Ordinal));
+        Assert.Equal(Expires(first), Expires(second));
+        Assert.Equal(
+            GuestProtector(hosted).Unprotect(CookiePair(first)[(GuestCookie.Length + 1)..]),
+            GuestProtector(hosted).Unprotect(CookiePair(second)[(GuestCookie.Length + 1)..]));
+
+        using var bare = Bare(hosted);
+        var written = await WrittenAsync();
+        var cookie = CookiePair(first);
+        foreach (var at in new[] { FixedUtc.AddMinutes(16), FixedUtc.AddHours(24).AddSeconds(-1) }) // payment expired, read window open
+        {
+            Factory.Clock.UtcNow = at;
+            var read = await CookieGetAsync(bare, id.ToString(), cookie);
+            Assert.Equal(HttpStatusCode.OK, read.StatusCode);
+            AssertNoStore(read);
+            Assert.Equal(JsonValueKind.Null, (await JsonAsync(read)).GetProperty("checkoutUrl").ValueKind);
+        }
+
+        Factory.Clock.UtcNow = FixedUtc.AddHours(24);
+        await NotFoundBodyAsync(await CookieGetAsync(bare, id.ToString(), cookie)); // still presented: the API refuses, not the browser
+        Assert.Equal(written, await WrittenAsync());
     }
 }
