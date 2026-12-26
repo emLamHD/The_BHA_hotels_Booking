@@ -20,6 +20,9 @@ public sealed class RefundRequestStore(TheBhaDbContext dbContext, TimeProvider t
     public async Task<CreateRefundRequestResult> CreateRefundRequestAsync(CreateRefundRequest command, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(command);
+        RequireId(command.PropertyId, nameof(command.PropertyId));
+        RequireId(command.ChargeId, nameof(command.ChargeId));
+        RequireId(command.RequesterStaffId, nameof(command.RequesterStaffId));
         var key = command.RequestKey;
         if (!Guid.TryParseExact(key, "D", out var parsed) || parsed == Guid.Empty || parsed.ToString("D") != key)
         {
@@ -99,6 +102,9 @@ public sealed class RefundRequestStore(TheBhaDbContext dbContext, TimeProvider t
     public async Task<ApproveRefundRequestStatus> ApproveRefundRequestAsync(ApproveRefundRequest command, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(command);
+        RequireId(command.PropertyId, nameof(command.PropertyId));
+        RequireId(command.RefundId, nameof(command.RefundId));
+        RequireId(command.ApproverStaffId, nameof(command.ApproverStaffId));
         var basis = RefundApproval.NormalizeBasis(command.Basis);
         if (await ApproveGrantAsync(command.PropertyId, command.ApproverStaffId, cancellationToken) is null)
         {
@@ -163,6 +169,15 @@ public sealed class RefundRequestStore(TheBhaDbContext dbContext, TimeProvider t
 
         await transaction.CommitAsync(cancellationToken);
         return ApproveRefundRequestStatus.Approved;
+    }
+
+    // DomainGuard.RequiredId is internal to the Domain project.
+    private static void RequireId(Guid value, string name)
+    {
+        if (value == Guid.Empty)
+        {
+            throw new DomainException($"{name} is required.");
+        }
     }
 
     /// <summary>The Charge's attempt and provider identity, only when the Charge's own Property (through that attempt) is <paramref name="propertyId"/>.</summary>

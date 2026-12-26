@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using TheBha.Application.Payments;
+using TheBha.Domain.Common;
 using TheBha.Domain.Payments;
 using TheBha.Domain.Properties;
 using TheBha.Infrastructure.Identity;
@@ -395,6 +396,56 @@ public sealed class RefundRequestStoreTests(PostgreSqlWebApplicationFactory fact
         Assert.Equal(before, await StateAsync());
     }
 
+    // ---------- malformed commands ----------
+
+    [Theory]
+    [InlineData("Create.PropertyId")]
+    [InlineData("Create.ChargeId")]
+    [InlineData("Create.RequesterStaffId")]
+    [InlineData("Approve.PropertyId")]
+    [InlineData("Approve.RefundId")]
+    [InlineData("Approve.ApproverStaffId")]
+    public async Task An_empty_required_id_is_refused_before_any_database_use(string field)
+    {
+        var world = await WorldAsync();
+        var create = new CreateRefundRequest(PropertyId, world.ChargeId, world.Manager, NewKey(), Part, "duplicate payment");
+        var approve = new ApproveRefundRequest(PropertyId, field.StartsWith("Approve", StringComparison.Ordinal) ? await RequestedAsync(world) : Guid.NewGuid(), world.Approver, "checked the statement");
+        Func<RefundRequestStore, Task> malformed = field switch
+        {
+            "Create.PropertyId" => store => store.CreateRefundRequestAsync(create with { PropertyId = Guid.Empty }, CancellationToken.None),
+            "Create.ChargeId" => store => store.CreateRefundRequestAsync(create with { ChargeId = Guid.Empty }, CancellationToken.None),
+            "Create.RequesterStaffId" => store => store.CreateRefundRequestAsync(create with { RequesterStaffId = Guid.Empty }, CancellationToken.None),
+            "Approve.PropertyId" => store => store.ApproveRefundRequestAsync(approve with { PropertyId = Guid.Empty }, CancellationToken.None),
+            "Approve.RefundId" => store => store.ApproveRefundRequestAsync(approve with { RefundId = Guid.Empty }, CancellationToken.None),
+            "Approve.ApproverStaffId" => store => store.ApproveRefundRequestAsync(approve with { ApproverStaffId = Guid.Empty }, CancellationToken.None),
+            _ => throw new ArgumentOutOfRangeException(nameof(field))
+        };
+
+        var refusedUse = new DatabaseUse();
+        await using (var context = NewContext(refusedUse))
+        {
+            var refused = await Assert.ThrowsAsync<DomainException>(() => malformed(new RefundRequestStore(context, Factory.Clock)));
+            Assert.Equal($"{field[(field.IndexOf('.') + 1)..]} is required.", refused.Message);
+        }
+
+        Assert.Equal(0, refusedUse.Count);
+
+        // The control: the unaltered command succeeds, and the same observer does see its database use.
+        var validUse = new DatabaseUse();
+        if (field.StartsWith("Create", StringComparison.Ordinal))
+        {
+            await using var context = NewContext(validUse);
+            Assert.Equal(CreateRefundRequestStatus.Created, (await new RefundRequestStore(context, Factory.Clock).CreateRefundRequestAsync(create, CancellationToken.None)).Status);
+        }
+        else
+        {
+            await using var context = NewContext(validUse);
+            Assert.Equal(ApproveRefundRequestStatus.Approved, await new RefundRequestStore(context, Factory.Clock).ApproveRefundRequestAsync(approve, CancellationToken.None));
+        }
+
+        Assert.True(validUse.Count > 0);
+    }
+
     // ---------- neither ----------
 
     [Fact]
@@ -563,6 +614,30 @@ public sealed class RefundRequestStoreTests(PostgreSqlWebApplicationFactory fact
 
         await holder.RollbackAsync();
         return await Task.WhenAll(calls);
+    }
+
+    /// <summary>Counts every connection opening, transaction start and command of the context it is added to.</summary>
+    private sealed class DatabaseUse : DbCommandInterceptor, IDbConnectionInterceptor, IDbTransactionInterceptor
+    {
+        private int _count;
+
+        public int Count => _count;
+
+        private T Seen<T>(T value)
+        {
+            Interlocked.Increment(ref _count);
+            return value;
+        }
+
+        public ValueTask<InterceptionResult> ConnectionOpeningAsync(DbConnection connection, ConnectionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default) => ValueTask.FromResult(Seen(result));
+
+        public ValueTask<InterceptionResult<DbTransaction>> TransactionStartingAsync(DbConnection connection, TransactionStartingEventData eventData, InterceptionResult<DbTransaction> result, CancellationToken cancellationToken = default) => ValueTask.FromResult(Seen(result));
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default) => ValueTask.FromResult(Seen(result));
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command, CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default) => ValueTask.FromResult(Seen(result));
+
+        public override ValueTask<InterceptionResult<object>> ScalarExecutingAsync(DbCommand command, CommandEventData eventData, InterceptionResult<object> result, CancellationToken cancellationToken = default) => ValueTask.FromResult(Seen(result));
     }
 
     private sealed class LockLog : DbCommandInterceptor
