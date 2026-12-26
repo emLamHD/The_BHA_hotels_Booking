@@ -277,6 +277,17 @@ public sealed class PaymentAttemptStore(TheBhaDbContext dbContext, TimeProvider 
             : new PaymentAttemptReadResult(PaymentAttemptReadStatus.Found, Map(attempt));
     }
 
+    public async Task<PaymentAttemptReadResult> ReadGuestBoundAsync(Guid attemptId, long readDeadlineUnixSeconds, CancellationToken cancellationToken)
+    {
+        var attempt = await dbContext.PaymentAttempts
+            .AsNoTracking()
+            .SingleOrDefaultAsync(row => row.Id == attemptId && row.CustomerAccountId == null && row.GuestAccessTokenHash != null, cancellationToken);
+        return attempt is null || GuestWindowClosed(attempt, timeProvider.GetUtcNow().ToUniversalTime()) ||
+               (attempt.CreatedAtUtc + PaymentAttemptLimits.GuestAccessWindow).ToUnixTimeSeconds() != readDeadlineUnixSeconds
+            ? PaymentAttemptReadResult.NotFound
+            : new PaymentAttemptReadResult(PaymentAttemptReadStatus.Found, Map(attempt));
+    }
+
     /// <summary>Owner on the row itself, then the guest window, then the fingerprint: an expired guest gets the same answer whatever they send, and the identified tuple is never created again.</summary>
     private static PaymentAttemptCreationResult Replay(PaymentAttempt existing, PreparedPaymentAttempt request, DateTimeOffset now)
     {

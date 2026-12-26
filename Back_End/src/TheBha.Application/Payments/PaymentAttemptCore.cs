@@ -195,6 +195,9 @@ public interface IPaymentAttemptStore
     Task<PaymentSessionRecordResult> RecordSessionAsync(Guid attemptId, string providerSessionRef, StoredCheckoutLink? link, CancellationToken cancellationToken, string? providerMerchant = null);
 
     Task<PaymentAttemptReadResult> ReadAsync(Guid attemptId, Guid? customerAccountId, string? guestAccessTokenHash, CancellationToken cancellationToken);
+
+    /// <summary>R16-01A: the read of a verified guest binding, not of a bare id: the row must be guest-owned, inside the guest window, and end it at exactly <paramref name="readDeadlineUnixSeconds"/>.</summary>
+    Task<PaymentAttemptReadResult> ReadGuestBoundAsync(Guid attemptId, long readDeadlineUnixSeconds, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -398,4 +401,13 @@ public sealed class PaymentAttemptRead(ICurrentCustomer currentCustomer, IPaymen
             ? store.ReadAsync(attemptId, null, tokenHash, cancellationToken)
             : Task.FromResult(PaymentAttemptReadResult.NotFound);
     }
+}
+
+/// <summary>R16-01A: the read a verified guest binding allows, for its one attempt. Built only after the binding was validated; never registered.</summary>
+public sealed class PaymentAttemptBoundRead(IPaymentAttemptStore store, Guid boundAttemptId, long readDeadlineUnixSeconds) : IPaymentAttemptRead
+{
+    public Task<PaymentAttemptReadResult> GetAsync(Guid attemptId, string? guestAttemptToken, CancellationToken cancellationToken) =>
+        attemptId == boundAttemptId && guestAttemptToken is null
+            ? store.ReadGuestBoundAsync(attemptId, readDeadlineUnixSeconds, cancellationToken)
+            : Task.FromResult(PaymentAttemptReadResult.NotFound);
 }

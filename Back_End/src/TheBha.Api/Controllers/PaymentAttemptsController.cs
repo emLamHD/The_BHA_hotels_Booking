@@ -74,6 +74,11 @@ public sealed class PaymentAttemptsController(
             cancellationToken,
             // The socket address as the forwarded-headers middleware left it (it only rewrites it for a configured proxy); no header, query or body is read for it.
             HttpContext.Connection.RemoteIpAddress);
+        if (!currentCustomer.IsAuthenticated && result.Status is PaymentAttemptCreationStatus.Created or PaymentAttemptCreationStatus.Replayed)
+        {
+            await PaymentAttemptGuestReadCookie.IssueAsync(HttpContext, result.Attempt!);
+        }
+
         // Every status has one answer, chosen from the status (and, for a conflict, from the reason the store reported as a value) with a fixed public detail: nothing is classified from a message.
         switch (result.Status)
         {
@@ -161,7 +166,11 @@ public sealed class PaymentAttemptsController(
             return NotFoundProblem();
         }
 
-        var result = await read.GetAsync(id, token, cancellationToken);
+        // The read cookie counts only for a guest who sent no token header at all: a wrong or empty one never falls back to it.
+        var bound = !currentCustomer.IsAuthenticated && Request.Headers[PaymentAttemptRoutes.TokenHeader].Count == 0
+            ? PaymentAttemptGuestReadCookie.ReadFor(HttpContext, attemptId)
+            : null;
+        var result = await (bound ?? read).GetAsync(id, token, cancellationToken);
         return result.Status == PaymentAttemptReadStatus.Found ? Ok(ToDto(result.Attempt!, result.CheckoutUrl)) : NotFoundProblem();
     }
 
