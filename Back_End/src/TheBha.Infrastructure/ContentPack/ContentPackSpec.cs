@@ -75,6 +75,7 @@ public static class ContentPackSpec
     {
         ["StaffAccounts"] = "people and credentials; the operator names an existing Staff at import",
         ["StaffPropertyMemberships"] = "people; created with the Staff CLI",
+        ["StaffRefundGrants"] = "who may act on refunds in one environment (tied to Staff accounts a pack never carries)",
         ["BlogAudits"] = "history of the source's Staff actions",
         ["PromotionAudits"] = "history of the source's Staff actions",
         ["BlogMediaVariants"] = "derived from the originals; the picture pipeline rebuilds them at import (--blog-media-maintain's backfill)",
@@ -106,7 +107,7 @@ public static class ContentPackSpec
     public static readonly IReadOnlyList<string> Transactional =
     [
         "Reservations", "ReservationUnits", "ReservationUnitNights", "InventoryHolds", "InventoryHoldItems", "InventoryHoldItemNights", "RoomBlocks",
-        "RoomOccupancySegments", "RoomOccupancySegmentAudits", "BookingPromotionApplications", "FolioEntries", "PaymentAttempts", "PaymentTransactions", "PaymentProviderEvents", "PaymentChargeEvidence", "PaymentIpnObservations", "ReservationCreationRequests", "ReservationManagementLinks", "ReservationManagementSessions", "ReservationArrivalEstimates", "AdminCatalogCreateOperations", "CatalogContentAudits", "CatalogUploads",
+        "RoomOccupancySegments", "RoomOccupancySegmentAudits", "BookingPromotionApplications", "FolioEntries", "PaymentAttempts", "PaymentTransactions", "PaymentProviderEvents", "PaymentChargeEvidence", "PaymentIpnObservations", "RefundRequests", "RefundApprovals", "ReservationCreationRequests", "ReservationManagementLinks", "ReservationManagementSessions", "ReservationArrivalEstimates", "AdminCatalogCreateOperations", "CatalogContentAudits", "CatalogUploads",
     ];
 
     /// <summary>

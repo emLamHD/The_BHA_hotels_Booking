@@ -6181,3 +6181,225 @@ BEGIN
     END IF;
 END $EF$;
 COMMIT;
+
+START TRANSACTION;
+
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE TABLE "RefundRequests" (
+        "RefundId" uuid NOT NULL,
+        "RefundKind" character varying(10) NOT NULL,
+        "ChargeId" uuid NOT NULL,
+        "ChargeKind" character varying(10) NOT NULL,
+        "PropertyId" uuid NOT NULL,
+        "Amount" bigint NOT NULL,
+        "CurrencyCode" character(3) NOT NULL,
+        "Reason" character varying(500) NOT NULL,
+        "RequesterStaffId" uuid NOT NULL,
+        "ContentDigest" character(64) NOT NULL,
+        "CreatedAtUtc" timestamp with time zone NOT NULL,
+        CONSTRAINT "PK_RefundRequests" PRIMARY KEY ("RefundId"),
+        CONSTRAINT "AK_RefundRequests_RefundId_PropertyId_RequesterStaffId_Content~" UNIQUE ("RefundId", "PropertyId", "RequesterStaffId", "ContentDigest"),
+        CONSTRAINT "CK_RefundRequests_Amount" CHECK ("Amount" > 0),
+        CONSTRAINT "CK_RefundRequests_Currency" CHECK ("CurrencyCode" = 'VND'),
+        CONSTRAINT "CK_RefundRequests_Digest" CHECK ("ContentDigest" ~ '^[0-9a-f]{64}$'),
+        CONSTRAINT "CK_RefundRequests_Kinds" CHECK ("RefundKind" = 'Refund' AND "ChargeKind" = 'Charge'),
+        CONSTRAINT "CK_RefundRequests_Reason" CHECK (btrim("Reason") <> ''),
+        CONSTRAINT "FK_RefundRequests_PaymentTransactions_ChargeId_ChargeKind" FOREIGN KEY ("ChargeId", "ChargeKind") REFERENCES "PaymentTransactions" ("Id", "Kind") ON DELETE RESTRICT,
+        CONSTRAINT "FK_RefundRequests_PaymentTransactions_RefundId_RefundKind" FOREIGN KEY ("RefundId", "RefundKind") REFERENCES "PaymentTransactions" ("Id", "Kind") ON DELETE RESTRICT,
+        CONSTRAINT "FK_RefundRequests_Properties_PropertyId" FOREIGN KEY ("PropertyId") REFERENCES "Properties" ("Id") ON DELETE RESTRICT,
+        CONSTRAINT "FK_RefundRequests_StaffAccounts_RequesterStaffId" FOREIGN KEY ("RequesterStaffId") REFERENCES "StaffAccounts" ("Id") ON DELETE RESTRICT
+    );
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE TABLE "StaffRefundGrants" (
+        "Id" uuid NOT NULL,
+        "StaffAccountId" uuid NOT NULL,
+        "PropertyId" uuid NOT NULL,
+        "Action" character varying(10) NOT NULL,
+        "GrantedAtUtc" timestamp with time zone NOT NULL,
+        "RevokedAtUtc" timestamp with time zone,
+        CONSTRAINT "PK_StaffRefundGrants" PRIMARY KEY ("Id"),
+        CONSTRAINT "AK_StaffRefundGrants_Id_StaffAccountId_PropertyId_Action" UNIQUE ("Id", "StaffAccountId", "PropertyId", "Action"),
+        CONSTRAINT "CK_StaffRefundGrants_Action" CHECK ("Action" IN ('Approve', 'Execute')),
+        CONSTRAINT "CK_StaffRefundGrants_Revoked" CHECK ("RevokedAtUtc" IS NULL OR "RevokedAtUtc" >= "GrantedAtUtc"),
+        CONSTRAINT "FK_StaffRefundGrants_Properties_PropertyId" FOREIGN KEY ("PropertyId") REFERENCES "Properties" ("Id") ON DELETE RESTRICT,
+        CONSTRAINT "FK_StaffRefundGrants_StaffAccounts_StaffAccountId" FOREIGN KEY ("StaffAccountId") REFERENCES "StaffAccounts" ("Id") ON DELETE RESTRICT
+    );
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE TABLE "RefundApprovals" (
+        "RefundId" uuid NOT NULL,
+        "PropertyId" uuid NOT NULL,
+        "RequesterStaffId" uuid NOT NULL,
+        "ContentDigest" character(64) NOT NULL,
+        "ApproverStaffId" uuid NOT NULL,
+        "GrantId" uuid NOT NULL,
+        "GrantAction" character varying(10) NOT NULL,
+        "Basis" character varying(500) NOT NULL,
+        "ApprovedAtUtc" timestamp with time zone NOT NULL,
+        CONSTRAINT "PK_RefundApprovals" PRIMARY KEY ("RefundId"),
+        CONSTRAINT "CK_RefundApprovals_Action" CHECK ("GrantAction" = 'Approve'),
+        CONSTRAINT "CK_RefundApprovals_Approver" CHECK ("ApproverStaffId" <> "RequesterStaffId"),
+        CONSTRAINT "CK_RefundApprovals_Basis" CHECK (btrim("Basis") <> ''),
+        CONSTRAINT "FK_RefundApprovals_RefundRequests_RefundId_PropertyId_Requeste~" FOREIGN KEY ("RefundId", "PropertyId", "RequesterStaffId", "ContentDigest") REFERENCES "RefundRequests" ("RefundId", "PropertyId", "RequesterStaffId", "ContentDigest") ON DELETE RESTRICT,
+        CONSTRAINT "FK_RefundApprovals_StaffAccounts_ApproverStaffId" FOREIGN KEY ("ApproverStaffId") REFERENCES "StaffAccounts" ("Id") ON DELETE RESTRICT,
+        CONSTRAINT "FK_RefundApprovals_StaffRefundGrants_GrantId_ApproverStaffId_P~" FOREIGN KEY ("GrantId", "ApproverStaffId", "PropertyId", "GrantAction") REFERENCES "StaffRefundGrants" ("Id", "StaffAccountId", "PropertyId", "Action") ON DELETE RESTRICT
+    );
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE INDEX "IX_RefundApprovals_ApproverStaffId" ON "RefundApprovals" ("ApproverStaffId");
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE INDEX "IX_RefundApprovals_GrantId_ApproverStaffId_PropertyId_GrantAct~" ON "RefundApprovals" ("GrantId", "ApproverStaffId", "PropertyId", "GrantAction");
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE INDEX "IX_RefundApprovals_RefundId_PropertyId_RequesterStaffId_Conten~" ON "RefundApprovals" ("RefundId", "PropertyId", "RequesterStaffId", "ContentDigest");
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE INDEX "IX_RefundRequests_ChargeId_ChargeKind" ON "RefundRequests" ("ChargeId", "ChargeKind");
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE INDEX "IX_RefundRequests_PropertyId" ON "RefundRequests" ("PropertyId");
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE INDEX "IX_RefundRequests_RefundId_RefundKind" ON "RefundRequests" ("RefundId", "RefundKind");
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE INDEX "IX_RefundRequests_RequesterStaffId" ON "RefundRequests" ("RequesterStaffId");
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE INDEX "IX_StaffRefundGrants_PropertyId" ON "StaffRefundGrants" ("PropertyId");
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE UNIQUE INDEX "IX_StaffRefundGrants_StaffAccountId_PropertyId_Action" ON "StaffRefundGrants" ("StaffAccountId", "PropertyId", "Action") WHERE "RevokedAtUtc" IS NULL;
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE FUNCTION thebha_refund_request_insert_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NOT EXISTS (
+            SELECT 1
+            FROM "PaymentTransactions" refund
+            JOIN "PaymentTransactions" charge ON charge."Id" = refund."OriginalTransactionId"
+            JOIN "PaymentAttempts" attempt ON attempt."Id" = charge."AttemptId"
+            WHERE refund."Id" = NEW."RefundId" AND refund."RefundStatus" = 'Requested' AND refund."OriginalTransactionId" = NEW."ChargeId"
+              AND refund."Amount" = NEW."Amount" AND refund."CurrencyCode" = NEW."CurrencyCode" AND refund."RequestFingerprint" = NEW."ContentDigest"
+              AND attempt."PropertyId" = NEW."PropertyId") THEN
+            RAISE EXCEPTION 'thebha_refund_request_binding_violation: request % does not match its refund row, charge and Property', NEW."RefundId" USING ERRCODE = '23514';
+        END IF;
+        RETURN NEW;
+    END $$;
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE FUNCTION thebha_refund_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        RAISE EXCEPTION 'thebha_refund_append_only: % rows are never updated or deleted', TG_TABLE_NAME USING ERRCODE = '23514';
+    END $$;
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE FUNCTION thebha_refund_grant_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF TG_OP = 'UPDATE' THEN
+            IF OLD."RevokedAtUtc" IS NULL AND NEW."RevokedAtUtc" IS NOT NULL AND (to_jsonb(NEW) - 'RevokedAtUtc') = (to_jsonb(OLD) - 'RevokedAtUtc') THEN
+                RETURN NEW;
+            END IF;
+        END IF;
+        RAISE EXCEPTION 'thebha_refund_grant_guard: a grant is only ever revoked, once' USING ERRCODE = '23514';
+    END $$;
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE TRIGGER trg_refund_requests_insert_guard BEFORE INSERT ON "RefundRequests" FOR EACH ROW EXECUTE FUNCTION thebha_refund_request_insert_guard();
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE TRIGGER trg_refund_requests_append_only BEFORE UPDATE OR DELETE ON "RefundRequests" FOR EACH ROW EXECUTE FUNCTION thebha_refund_append_only();
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE TRIGGER trg_refund_approvals_append_only BEFORE UPDATE OR DELETE ON "RefundApprovals" FOR EACH ROW EXECUTE FUNCTION thebha_refund_append_only();
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    CREATE TRIGGER trg_staff_refund_grants_guard BEFORE UPDATE OR DELETE ON "StaffRefundGrants" FOR EACH ROW EXECUTE FUNCTION thebha_refund_grant_guard();
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261226063119_AddRefundRequestApproval') THEN
+    INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion")
+    VALUES ('20261226063119_AddRefundRequestApproval', '8.0.29');
+    END IF;
+END $EF$;
+COMMIT;
