@@ -241,6 +241,7 @@ public sealed class PostgreSqlWebApplicationFactory : WebApplicationFactory<Prog
                 "PaymentIpnObservations",
                 "PaymentProviderEvents",
                 "PaymentChargeEvidence",
+                "RefundCancellations",
                 "RefundApprovals",
                 "RefundRequests",
                 "StaffRefundGrants",

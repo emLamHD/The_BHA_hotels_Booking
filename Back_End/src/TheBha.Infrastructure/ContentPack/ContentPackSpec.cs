@@ -107,7 +107,7 @@ public static class ContentPackSpec
     public static readonly IReadOnlyList<string> Transactional =
     [
         "Reservations", "ReservationUnits", "ReservationUnitNights", "InventoryHolds", "InventoryHoldItems", "InventoryHoldItemNights", "RoomBlocks",
-        "RoomOccupancySegments", "RoomOccupancySegmentAudits", "BookingPromotionApplications", "FolioEntries", "PaymentAttempts", "PaymentTransactions", "PaymentProviderEvents", "PaymentChargeEvidence", "PaymentIpnObservations", "RefundRequests", "RefundApprovals", "ReservationCreationRequests", "ReservationManagementLinks", "ReservationManagementSessions", "ReservationArrivalEstimates", "AdminCatalogCreateOperations", "CatalogContentAudits", "CatalogUploads",
+        "RoomOccupancySegments", "RoomOccupancySegmentAudits", "BookingPromotionApplications", "FolioEntries", "PaymentAttempts", "PaymentTransactions", "PaymentProviderEvents", "PaymentChargeEvidence", "PaymentIpnObservations", "RefundRequests", "RefundApprovals", "RefundCancellations", "ReservationCreationRequests", "ReservationManagementLinks", "ReservationManagementSessions", "ReservationArrivalEstimates", "AdminCatalogCreateOperations", "CatalogContentAudits", "CatalogUploads",
     ];
 
     /// <summary>

@@ -2485,6 +2485,84 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         });
                 });
 
+            modelBuilder.Entity("TheBha.Domain.Payments.RefundCancellation", b =>
+                {
+                    b.Property<Guid>("RefundId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Action")
+                        .IsRequired()
+                        .HasMaxLength(10)
+                        .HasColumnType("character varying(10)");
+
+                    b.Property<Guid>("ActorStaffId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("CancellationKey")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<DateTimeOffset>("CancelledAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("ChargeId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ContentDigest")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character(64)")
+                        .IsFixedLength();
+
+                    b.Property<string>("GrantAction")
+                        .HasMaxLength(10)
+                        .HasColumnType("character varying(10)");
+
+                    b.Property<Guid?>("GrantId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Note")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)");
+
+                    b.Property<Guid>("PropertyId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ReasonCode")
+                        .IsRequired()
+                        .HasMaxLength(40)
+                        .HasColumnType("character varying(40)");
+
+                    b.Property<Guid>("RequesterStaffId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("RefundId");
+
+                    b.HasIndex("ActorStaffId");
+
+                    b.HasIndex("CancellationKey")
+                        .IsUnique();
+
+                    b.HasIndex("GrantId", "ActorStaffId", "PropertyId", "GrantAction");
+
+                    b.HasIndex("RefundId", "PropertyId", "RequesterStaffId", "ContentDigest");
+
+                    b.ToTable("RefundCancellations", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_RefundCancellations_Action", "\"Action\" IN ('Withdraw', 'Reject', 'Cancel')");
+
+                            t.HasCheckConstraint("CK_RefundCancellations_Actor", "(\"Action\" = 'Withdraw') = (\"ActorStaffId\" = \"RequesterStaffId\")");
+
+                            t.HasCheckConstraint("CK_RefundCancellations_Grant", "(\"Action\" = 'Withdraw') = (\"GrantId\" IS NULL) AND (\"GrantId\" IS NULL) = (\"GrantAction\" IS NULL) AND (\"GrantAction\" IS NULL OR \"GrantAction\" = 'Approve')");
+
+                            t.HasCheckConstraint("CK_RefundCancellations_Note", "btrim(\"Note\") <> ''");
+
+                            t.HasCheckConstraint("CK_RefundCancellations_ReasonCode", "\"ReasonCode\" ~ '^[A-Z][A-Z0-9_]{0,39}$'");
+                        });
+                });
+
             modelBuilder.Entity("TheBha.Domain.Payments.RefundRequest", b =>
                 {
                     b.Property<Guid>("RefundId")
@@ -5646,6 +5724,28 @@ namespace TheBha.Infrastructure.Persistence.Migrations
                         .HasPrincipalKey("Id", "StaffAccountId", "PropertyId", "Action")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
+
+                    b.HasOne("TheBha.Domain.Payments.RefundRequest", null)
+                        .WithMany()
+                        .HasForeignKey("RefundId", "PropertyId", "RequesterStaffId", "ContentDigest")
+                        .HasPrincipalKey("RefundId", "PropertyId", "RequesterStaffId", "ContentDigest")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("TheBha.Domain.Payments.RefundCancellation", b =>
+                {
+                    b.HasOne("TheBha.Infrastructure.Identity.StaffAccount", null)
+                        .WithMany()
+                        .HasForeignKey("ActorStaffId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("TheBha.Infrastructure.Identity.StaffRefundGrant", null)
+                        .WithMany()
+                        .HasForeignKey("GrantId", "ActorStaffId", "PropertyId", "GrantAction")
+                        .HasPrincipalKey("Id", "StaffAccountId", "PropertyId", "Action")
+                        .OnDelete(DeleteBehavior.Restrict);
 
                     b.HasOne("TheBha.Domain.Payments.RefundRequest", null)
                         .WithMany()

@@ -1,3 +1,5 @@
+using TheBha.Domain.Payments;
+
 namespace TheBha.Application.Payments;
 
 /// <param name="PropertyId">The Property the caller is acting in. Never stored from here: the store resolves the charge's own Property through its attempt and requires the two to be equal.</param>
@@ -5,6 +7,28 @@ namespace TheBha.Application.Payments;
 public sealed record CreateRefundRequest(Guid PropertyId, Guid ChargeId, Guid RequesterStaffId, string RequestKey, long Amount, string Reason);
 
 public sealed record ApproveRefundRequest(Guid PropertyId, Guid RefundId, Guid ApproverStaffId, string Basis);
+
+/// <param name="PropertyId">As for <see cref="CreateRefundRequest"/>.</param>
+/// <param name="CancellationKey">A non-empty GUID in lower-case "D" form, kept by the caller across retries.</param>
+/// <param name="ReasonCode">Must match <see cref="RefundCancellation.ReasonCodePattern"/> exactly; there is no reason catalog yet.</param>
+/// <param name="Note">Required, at most 500 characters once trimmed.</param>
+public sealed record CancelRefundRequest(Guid PropertyId, Guid RefundId, Guid ActorStaffId, RefundCancellationAction Action, string CancellationKey, string ReasonCode, string Note);
+
+public enum CancelRefundRequestStatus
+{
+    Cancelled,
+    Replayed,
+    Forbidden,
+    NotFound,
+    KeyConflict,
+    SelfDisposition,
+    AlreadyCancelled,
+    NotCancellable,
+    AlreadyApproved,
+    NotApproved,
+    ContentMismatch,
+    ReserveMismatch
+}
 
 public enum CreateRefundRequestStatus
 {
@@ -39,4 +63,11 @@ public interface IRefundRequestStore
     Task<CreateRefundRequestResult> CreateRefundRequestAsync(CreateRefundRequest command, CancellationToken cancellationToken);
 
     Task<ApproveRefundRequestStatus> ApproveRefundRequestAsync(ApproveRefundRequest command, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Closes a request nothing has been started for and releases its reserve, once: <c>Withdraw</c> (unapproved) by its requester while an active Manager; <c>Reject</c> (unapproved) or <c>Cancel</c> (approved) by someone else under an Approve grant.
+    /// The identical command, with the right still held, returns <c>Replayed</c> and writes nothing. If the outcome of a commit is unknown, send the identical command again: it reads the stored outcome under the same locks before it writes anything.
+    /// A refusal writes nothing. A future step that starts a refund must take these locks, require <c>Requested</c> and commit before it dispatches; any start record it adds must be checked here too.
+    /// </summary>
+    Task<CancelRefundRequestStatus> CancelRefundRequestAsync(CancelRefundRequest command, CancellationToken cancellationToken);
 }

@@ -89,3 +89,40 @@ internal sealed class RefundApprovalConfiguration : IEntityTypeConfiguration<Ref
         builder.HasOne<StaffAccount>().WithMany().HasForeignKey(approval => approval.ApproverStaffId).OnDelete(DeleteBehavior.Restrict);
     }
 }
+
+/// <summary>That the refund row is this Charge's Cancelled one, and that only <c>Cancel</c> closes an approved request, is checked by an insert trigger of the migration.</summary>
+internal sealed class RefundCancellationConfiguration : IEntityTypeConfiguration<RefundCancellation>
+{
+    public void Configure(EntityTypeBuilder<RefundCancellation> builder)
+    {
+        builder.ToTable("RefundCancellations", table =>
+        {
+            table.HasCheckConstraint("CK_RefundCancellations_Action", "\"Action\" IN ('Withdraw', 'Reject', 'Cancel')");
+            table.HasCheckConstraint("CK_RefundCancellations_Actor", "(\"Action\" = 'Withdraw') = (\"ActorStaffId\" = \"RequesterStaffId\")");
+            table.HasCheckConstraint("CK_RefundCancellations_Grant",
+                $"(\"Action\" = 'Withdraw') = (\"GrantId\" IS NULL) AND (\"GrantId\" IS NULL) = (\"GrantAction\" IS NULL) AND (\"GrantAction\" IS NULL OR \"GrantAction\" = '{RefundApproval.ApproveAction}')");
+            table.HasCheckConstraint("CK_RefundCancellations_ReasonCode", $"\"ReasonCode\" ~ '{RefundCancellation.ReasonCodePattern}'");
+            table.HasCheckConstraint("CK_RefundCancellations_Note", "btrim(\"Note\") <> ''");
+        });
+        builder.HasKey(cancellation => cancellation.RefundId); // at most one outcome per request
+        builder.Property(cancellation => cancellation.ContentDigest).HasMaxLength(BookingFieldLimits.Sha256Hash).IsFixedLength().IsRequired();
+        builder.Property(cancellation => cancellation.Action).HasConversion<string>().HasMaxLength(10).IsRequired();
+        builder.Property(cancellation => cancellation.GrantAction).HasMaxLength(10);
+        builder.Property(cancellation => cancellation.CancellationKey).HasMaxLength(PaymentFieldLimits.RefundRequestKey).IsRequired();
+        builder.Property(cancellation => cancellation.ReasonCode).HasMaxLength(40).IsRequired();
+        builder.Property(cancellation => cancellation.Note).HasMaxLength(BookingFieldLimits.FolioReason).IsRequired();
+        builder.Property(cancellation => cancellation.CancelledAtUtc).HasColumnType("timestamp with time zone");
+        builder.HasIndex(cancellation => cancellation.CancellationKey).IsUnique();
+        builder.HasOne<RefundRequest>().WithMany()
+            .HasForeignKey(cancellation => new { cancellation.RefundId, cancellation.PropertyId, cancellation.RequesterStaffId, cancellation.ContentDigest })
+            .HasPrincipalKey(request => new { request.RefundId, request.PropertyId, request.RequesterStaffId, request.ContentDigest })
+            .OnDelete(DeleteBehavior.Restrict);
+        // A withdrawal has no grant; a rejection or cancellation names one of this actor, Property and action.
+        builder.HasOne<StaffRefundGrant>().WithMany()
+            .HasForeignKey(cancellation => new { cancellation.GrantId, cancellation.ActorStaffId, cancellation.PropertyId, cancellation.GrantAction })
+            .HasPrincipalKey(grant => new { grant.Id, grant.StaffAccountId, grant.PropertyId, grant.Action })
+            .IsRequired(false)
+            .OnDelete(DeleteBehavior.Restrict);
+        builder.HasOne<StaffAccount>().WithMany().HasForeignKey(cancellation => cancellation.ActorStaffId).OnDelete(DeleteBehavior.Restrict);
+    }
+}
