@@ -8,12 +8,13 @@ using TheBha.Infrastructure.Identity;
 namespace TheBha.Infrastructure.Persistence;
 
 /// <summary>
-/// Request and approve a refund (contract on <see cref="IRefundRequestStore"/>). Deliberately not registered in DI. Each call runs its own transaction, takes <see cref="BookingAdvisoryLockKeys.ForPaymentAttempt"/> then
+/// Request, approve and close a refund request (contract on <see cref="IRefundRequestStore"/>). Deliberately not registered in DI. Each call runs its own transaction, takes <see cref="BookingAdvisoryLockKeys.ForPaymentAttempt"/> then
 /// <see cref="BookingAdvisoryLockKeys.ForPaymentTransaction"/> of the Charge, and only then the <c>FOR SHARE</c> row locks on the right being used: a revocation either is seen or waits for the commit.
 /// </summary>
 public sealed class RefundRequestStore(TheBhaDbContext dbContext, TimeProvider timeProvider) : IRefundRequestStore
 {
     private const string RequestKeyIndex = "IX_PaymentTransactions_RefundRequestKey";
+    private const string CancellationKeyIndex = "IX_RefundCancellations_CancellationKey";
 
     private sealed record ChargeTarget(Guid AttemptId, string Provider, string ProviderTransactionId);
 
@@ -169,6 +170,139 @@ public sealed class RefundRequestStore(TheBhaDbContext dbContext, TimeProvider t
 
         await transaction.CommitAsync(cancellationToken);
         return ApproveRefundRequestStatus.Approved;
+    }
+
+    public async Task<CancelRefundRequestStatus> CancelRefundRequestAsync(CancelRefundRequest command, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        RequireId(command.PropertyId, nameof(command.PropertyId));
+        RequireId(command.RefundId, nameof(command.RefundId));
+        RequireId(command.ActorStaffId, nameof(command.ActorStaffId));
+        if (!Enum.IsDefined(command.Action))
+        {
+            throw new DomainException("action is not a refund cancellation action.");
+        }
+
+        var key = command.CancellationKey;
+        if (!Guid.TryParseExact(key, "D", out var parsed) || parsed == Guid.Empty || parsed.ToString("D") != key)
+        {
+            throw new DomainException("cancellationKey must be a non-empty GUID in lower-case D form.");
+        }
+
+        var reasonCode = RefundCancellation.RequireReasonCode(command.ReasonCode);
+        var note = RefundCancellation.NormalizeNote(command.Note);
+        if (!(await CancellationRightAsync(command, cancellationToken)).Held)
+        {
+            return CancelRefundRequestStatus.Forbidden;
+        }
+
+        var found = await dbContext.RefundRequests.AsNoTracking()
+            .Where(row => row.RefundId == command.RefundId && row.PropertyId == command.PropertyId)
+            .Select(row => (Guid?)row.ChargeId)
+            .SingleOrDefaultAsync(cancellationToken);
+        if (found is not { } chargeId || await ResolveAsync(command.PropertyId, chargeId, cancellationToken) is not { } target)
+        {
+            return CancelRefundRequestStatus.NotFound;
+        }
+
+        await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
+        if (!await LockAsync(target, command.PropertyId, chargeId, cancellationToken))
+        {
+            return CancelRefundRequestStatus.NotFound;
+        }
+
+        var right = await CancellationRightAsync(command, cancellationToken);
+        if (!right.Held)
+        {
+            return CancelRefundRequestStatus.Forbidden;
+        }
+
+        // Replay before any state rule: the outcome being replayed is what changed the state.
+        var stored = await dbContext.RefundCancellations.AsNoTracking().SingleOrDefaultAsync(row => row.CancellationKey == key, cancellationToken);
+        if (stored is not null)
+        {
+            return (stored.RefundId, stored.PropertyId, stored.ActorStaffId, stored.Action, stored.ReasonCode, stored.Note)
+                == (command.RefundId, command.PropertyId, command.ActorStaffId, command.Action, reasonCode, note)
+                ? CancelRefundRequestStatus.Replayed
+                : CancelRefundRequestStatus.KeyConflict;
+        }
+
+        var request = await dbContext.RefundRequests.AsNoTracking().SingleAsync(row => row.RefundId == command.RefundId, cancellationToken);
+        var withdraw = command.Action == RefundCancellationAction.Withdraw;
+        if (withdraw != (command.ActorStaffId == request.RequesterStaffId))
+        {
+            return withdraw ? CancelRefundRequestStatus.Forbidden : CancelRefundRequestStatus.SelfDisposition;
+        }
+
+        var refund = await dbContext.PaymentTransactions.SingleAsync(row => row.Id == command.RefundId, cancellationToken);
+        if (refund.RefundStatus == PaymentRefundStatus.Cancelled)
+        {
+            return CancelRefundRequestStatus.AlreadyCancelled;
+        }
+
+        // Nothing begins or dispatches a refund yet. Whatever does must move the row off Requested, or record its start, under these same locks, and be checked here.
+        if (refund.RefundStatus != PaymentRefundStatus.Requested || refund.ProviderTransactionId is not null)
+        {
+            return CancelRefundRequestStatus.NotCancellable;
+        }
+
+        var approved = await dbContext.RefundApprovals.AnyAsync(row => row.RefundId == command.RefundId, cancellationToken);
+        if (approved != (command.Action == RefundCancellationAction.Cancel))
+        {
+            return approved ? CancelRefundRequestStatus.AlreadyApproved : CancelRefundRequestStatus.NotApproved;
+        }
+
+        // The same integrity check as Approve: the refund row must still be what was asked.
+        var digest = RefundRequest.Digest(refund.OriginalTransactionId!.Value, command.PropertyId, refund.Amount, request.RequesterStaffId, request.Reason);
+        if (digest != request.ContentDigest || digest != refund.RequestFingerprint)
+        {
+            return CancelRefundRequestStatus.ContentMismatch;
+        }
+
+        var charge = await dbContext.PaymentTransactions.SingleAsync(row => row.Id == chargeId, cancellationToken);
+        var reserved = await dbContext.PaymentTransactions
+            .Where(row => row.OriginalTransactionId == chargeId
+                && (row.RefundStatus == PaymentRefundStatus.Requested || row.RefundStatus == PaymentRefundStatus.Submitted || row.RefundStatus == PaymentRefundStatus.Succeeded))
+            .SumAsync(row => row.Amount, cancellationToken);
+        if (charge.RefundReservedTotal != reserved)
+        {
+            return CancelRefundRequestStatus.ReserveMismatch;
+        }
+
+        var now = timeProvider.GetUtcNow().ToUniversalTime(); // after the last lock
+        refund.Cancel(charge, now);
+        try
+        {
+            await dbContext.SaveChangesAsync(cancellationToken); // the payment rows first: the insert guard requires the refund to be Cancelled
+            dbContext.RefundCancellations.Add(new RefundCancellation(request, command.Action, command.ActorStaffId, right.GrantId, key, reasonCode, note, now));
+            await dbContext.SaveChangesAsync(cancellationToken);
+        }
+        catch (Exception exception)
+        {
+            dbContext.ChangeTracker.Clear();
+            // The same key on another Charge holds other locks, so it can pass the lookup; the unique index stops the second.
+            if (exception is DbUpdateException { InnerException: PostgresException { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: CancellationKeyIndex } })
+            {
+                return CancelRefundRequestStatus.KeyConflict;
+            }
+
+            throw;
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return CancelRefundRequestStatus.Cancelled;
+    }
+
+    /// <summary>The right the action needs, locked <c>FOR SHARE</c> when a transaction is open: Manager membership to withdraw, an Approve grant to reject or cancel.</summary>
+    private async Task<(bool Held, Guid? GrantId)> CancellationRightAsync(CancelRefundRequest command, CancellationToken cancellationToken)
+    {
+        if (command.Action == RefundCancellationAction.Withdraw)
+        {
+            return (await IsManagerAsync(command.PropertyId, command.ActorStaffId, cancellationToken), null);
+        }
+
+        var grantId = await ApproveGrantAsync(command.PropertyId, command.ActorStaffId, cancellationToken);
+        return (grantId is not null, grantId);
     }
 
     // DomainGuard.RequiredId is internal to the Domain project.

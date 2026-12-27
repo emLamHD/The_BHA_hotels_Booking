@@ -17,7 +17,7 @@ namespace TheBha.IntegrationTests;
 /// Grants and memberships are fixtures; nothing registers the store.
 /// </summary>
 [Collection(PostgreSqlCollection.Name)]
-public sealed class RefundRequestStoreTests(PostgreSqlWebApplicationFactory factory) : PaymentAttemptCoreSupport(factory)
+public sealed partial class RefundRequestStoreTests(PostgreSqlWebApplicationFactory factory) : PaymentAttemptCoreSupport(factory)
 {
     private const long Paid = 1_500_000;
     private const long Part = 400_000;
@@ -661,7 +661,7 @@ public sealed class RefundRequestStoreTests(PostgreSqlWebApplicationFactory fact
     }
 
     /// <summary>Holds each caller right after its lookup of the request key until <paramref name="callers"/> have done it.</summary>
-    private sealed class AfterKeyLookup(int callers) : DbCommandInterceptor
+    private sealed class AfterKeyLookup(int callers, string column = "RefundRequestKey") : DbCommandInterceptor
     {
         private readonly TaskCompletionSource _all = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _arrived;
@@ -670,7 +670,7 @@ public sealed class RefundRequestStoreTests(PostgreSqlWebApplicationFactory fact
 
         public override async ValueTask<DbDataReader> ReaderExecutedAsync(DbCommand command, CommandExecutedEventData eventData, DbDataReader result, CancellationToken cancellationToken = default)
         {
-            if (command.CommandText.Contains("\"RefundRequestKey\" = ", StringComparison.Ordinal))
+            if (command.CommandText.Contains($"\"{column}\" = ", StringComparison.Ordinal))
             {
                 if (Interlocked.Increment(ref _arrived) == callers) _all.SetResult();
                 await _all.Task.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
@@ -680,15 +680,15 @@ public sealed class RefundRequestStoreTests(PostgreSqlWebApplicationFactory fact
         }
     }
 
-    /// <summary>With the approval written but not committed, revokes the grant on another connection and records whether that revocation had to wait.</summary>
-    private sealed class RevokeDuringInsert(string connectionString, Guid grantId) : DbCommandInterceptor
+    /// <summary>With the row written but not committed, revokes the grant on another connection and records whether that revocation had to wait.</summary>
+    private sealed class RevokeDuringInsert(string connectionString, Guid grantId, string table = "RefundApprovals") : DbCommandInterceptor
     {
         public Task? Revoking { get; private set; }
         public bool WasWaiting { get; private set; }
 
         public override async ValueTask<DbDataReader> ReaderExecutedAsync(DbCommand command, CommandExecutedEventData eventData, DbDataReader result, CancellationToken cancellationToken = default)
         {
-            if (command.CommandText.Contains("INSERT INTO \"RefundApprovals\"", StringComparison.Ordinal))
+            if (command.CommandText.Contains($"INSERT INTO \"{table}\"", StringComparison.Ordinal))
             {
                 Revoking = Task.Run(async () =>
                 {

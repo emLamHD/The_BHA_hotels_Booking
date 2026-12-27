@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using TheBha.Domain.Bookings;
 using TheBha.Domain.Common;
 
@@ -105,4 +106,75 @@ public sealed class RefundApproval
     public DateTimeOffset ApprovedAtUtc { get; private set; }
 
     public static string NormalizeBasis(string basis) => DomainGuard.Required(basis, nameof(basis), BookingFieldLimits.FolioReason);
+}
+
+public enum RefundCancellationAction
+{
+    Withdraw,
+    Reject,
+    Cancel
+}
+
+/// <summary>
+/// How one <see cref="RefundRequest"/> was closed before anything was started for it: withdrawn by its requester, or rejected (unapproved) or cancelled (approved) by someone else under the Approve grant it names.
+/// At most one per request, written with the refund row's move to Cancelled and never changed. The request and any approval stay as they were.
+/// </summary>
+public sealed class RefundCancellation
+{
+    public const string ReasonCodePattern = "^[A-Z][A-Z0-9_]{0,39}$";
+
+    private RefundCancellation()
+    {
+    }
+
+    public RefundCancellation(RefundRequest request, RefundCancellationAction action, Guid actorStaffId, Guid? grantId, string cancellationKey, string reasonCode, string note, DateTimeOffset utcNow)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ActorStaffId = DomainGuard.RequiredId(actorStaffId, nameof(actorStaffId));
+        var withdraw = action == RefundCancellationAction.Withdraw;
+        if (!Enum.IsDefined(action) || withdraw != (actorStaffId == request.RequesterStaffId))
+        {
+            throw new DomainException("Only the requester withdraws a refund request, and only someone else rejects or cancels it.");
+        }
+
+        if (withdraw == grantId.HasValue)
+        {
+            throw new DomainException("A rejection or cancellation names its Approve grant; a withdrawal names none.");
+        }
+
+        RefundId = request.RefundId;
+        ChargeId = request.ChargeId;
+        PropertyId = request.PropertyId;
+        RequesterStaffId = request.RequesterStaffId;
+        ContentDigest = request.ContentDigest;
+        Action = action;
+        GrantId = grantId is { } grant ? DomainGuard.RequiredId(grant, nameof(grantId)) : null;
+        GrantAction = withdraw ? null : RefundApproval.ApproveAction;
+        CancellationKey = DomainGuard.Required(cancellationKey, nameof(cancellationKey), PaymentFieldLimits.RefundRequestKey);
+        ReasonCode = RequireReasonCode(reasonCode);
+        Note = NormalizeNote(note);
+        CancelledAtUtc = BookingGuard.RequireUtc(utcNow, nameof(utcNow));
+    }
+
+    public Guid RefundId { get; private set; }
+    public Guid ChargeId { get; private set; }
+    public Guid PropertyId { get; private set; }
+    public Guid RequesterStaffId { get; private set; }
+    public string ContentDigest { get; private set; } = string.Empty;
+    public RefundCancellationAction Action { get; private set; }
+    public Guid ActorStaffId { get; private set; }
+    public Guid? GrantId { get; private set; }
+    public string? GrantAction { get; private set; }
+    public string CancellationKey { get; private set; } = string.Empty;
+    public string ReasonCode { get; private set; } = string.Empty;
+    public string Note { get; private set; } = string.Empty;
+    public DateTimeOffset CancelledAtUtc { get; private set; }
+
+    /// <summary>Taken exactly as given. <c>\z</c>, not <c>$</c>: in .NET <c>$</c> also matches before a final line break.</summary>
+    public static string RequireReasonCode(string reasonCode) =>
+        reasonCode is not null && Regex.IsMatch(reasonCode, @"\A[A-Z][A-Z0-9_]{0,39}\z")
+            ? reasonCode
+            : throw new DomainException("reasonCode must be 1 to 40 of A-Z, 0-9 and _, starting with a letter.");
+
+    public static string NormalizeNote(string note) => DomainGuard.Required(note, nameof(note), BookingFieldLimits.FolioReason);
 }

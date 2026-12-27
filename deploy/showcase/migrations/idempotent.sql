@@ -6403,3 +6403,101 @@ BEGIN
     END IF;
 END $EF$;
 COMMIT;
+
+START TRANSACTION;
+
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261227003929_AddRefundCancellation') THEN
+    CREATE TABLE "RefundCancellations" (
+        "RefundId" uuid NOT NULL,
+        "ChargeId" uuid NOT NULL,
+        "PropertyId" uuid NOT NULL,
+        "RequesterStaffId" uuid NOT NULL,
+        "ContentDigest" character(64) NOT NULL,
+        "Action" character varying(10) NOT NULL,
+        "ActorStaffId" uuid NOT NULL,
+        "GrantId" uuid,
+        "GrantAction" character varying(10),
+        "CancellationKey" character varying(128) NOT NULL,
+        "ReasonCode" character varying(40) NOT NULL,
+        "Note" character varying(500) NOT NULL,
+        "CancelledAtUtc" timestamp with time zone NOT NULL,
+        CONSTRAINT "PK_RefundCancellations" PRIMARY KEY ("RefundId"),
+        CONSTRAINT "CK_RefundCancellations_Action" CHECK ("Action" IN ('Withdraw', 'Reject', 'Cancel')),
+        CONSTRAINT "CK_RefundCancellations_Actor" CHECK (("Action" = 'Withdraw') = ("ActorStaffId" = "RequesterStaffId")),
+        CONSTRAINT "CK_RefundCancellations_Grant" CHECK (("Action" = 'Withdraw') = ("GrantId" IS NULL) AND ("GrantId" IS NULL) = ("GrantAction" IS NULL) AND ("GrantAction" IS NULL OR "GrantAction" = 'Approve')),
+        CONSTRAINT "CK_RefundCancellations_Note" CHECK (btrim("Note") <> ''),
+        CONSTRAINT "CK_RefundCancellations_ReasonCode" CHECK ("ReasonCode" ~ '^[A-Z][A-Z0-9_]{0,39}$'),
+        CONSTRAINT "FK_RefundCancellations_RefundRequests_RefundId_PropertyId_Requ~" FOREIGN KEY ("RefundId", "PropertyId", "RequesterStaffId", "ContentDigest") REFERENCES "RefundRequests" ("RefundId", "PropertyId", "RequesterStaffId", "ContentDigest") ON DELETE RESTRICT,
+        CONSTRAINT "FK_RefundCancellations_StaffAccounts_ActorStaffId" FOREIGN KEY ("ActorStaffId") REFERENCES "StaffAccounts" ("Id") ON DELETE RESTRICT,
+        CONSTRAINT "FK_RefundCancellations_StaffRefundGrants_GrantId_ActorStaffId_~" FOREIGN KEY ("GrantId", "ActorStaffId", "PropertyId", "GrantAction") REFERENCES "StaffRefundGrants" ("Id", "StaffAccountId", "PropertyId", "Action") ON DELETE RESTRICT
+    );
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261227003929_AddRefundCancellation') THEN
+    CREATE INDEX "IX_RefundCancellations_ActorStaffId" ON "RefundCancellations" ("ActorStaffId");
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261227003929_AddRefundCancellation') THEN
+    CREATE UNIQUE INDEX "IX_RefundCancellations_CancellationKey" ON "RefundCancellations" ("CancellationKey");
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261227003929_AddRefundCancellation') THEN
+    CREATE INDEX "IX_RefundCancellations_GrantId_ActorStaffId_PropertyId_GrantAc~" ON "RefundCancellations" ("GrantId", "ActorStaffId", "PropertyId", "GrantAction");
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261227003929_AddRefundCancellation') THEN
+    CREATE INDEX "IX_RefundCancellations_RefundId_PropertyId_RequesterStaffId_Co~" ON "RefundCancellations" ("RefundId", "PropertyId", "RequesterStaffId", "ContentDigest");
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261227003929_AddRefundCancellation') THEN
+    CREATE FUNCTION thebha_refund_cancellation_insert_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NOT EXISTS (SELECT 1 FROM "PaymentTransactions" refund WHERE refund."Id" = NEW."RefundId" AND refund."RefundStatus" = 'Cancelled' AND refund."OriginalTransactionId" = NEW."ChargeId")
+            OR (NEW."Action" = 'Cancel') <> EXISTS (SELECT 1 FROM "RefundApprovals" WHERE "RefundId" = NEW."RefundId") THEN
+            RAISE EXCEPTION 'thebha_refund_cancellation_violation: outcome of request % does not match its refund row, charge and approval', NEW."RefundId" USING ERRCODE = '23514';
+        END IF;
+        RETURN NEW;
+    END $$;
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261227003929_AddRefundCancellation') THEN
+    CREATE TRIGGER trg_refund_cancellations_insert_guard BEFORE INSERT ON "RefundCancellations" FOR EACH ROW EXECUTE FUNCTION thebha_refund_cancellation_insert_guard();
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261227003929_AddRefundCancellation') THEN
+    CREATE TRIGGER trg_refund_cancellations_append_only BEFORE UPDATE OR DELETE ON "RefundCancellations" FOR EACH ROW EXECUTE FUNCTION thebha_refund_append_only();
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261227003929_AddRefundCancellation') THEN
+    INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion")
+    VALUES ('20261227003929_AddRefundCancellation', '8.0.29');
+    END IF;
+END $EF$;
+COMMIT;
