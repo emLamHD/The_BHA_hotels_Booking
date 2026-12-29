@@ -28,6 +28,7 @@
       "ContentPackScopeTests",
       "NewsletterLiveTests",
       "NewsletterVerificationTests",
+      "NoShowReminderDigestTests",
       "OperationalBlockMutationStoreTests",
       "PaymentAttemptCoreTests",
       "PaymentAttemptTerminationStoreTests",
@@ -35,6 +36,8 @@
       "PaymentReconciliationLookupTests",
       "PaymentReconciliationOverdueTests",
       "PaymentReconciliationPageRunnerTests",
+      "ReservationCheckInMigrationTests",
+      "ReservationCheckInTests",
       "WebsiteCurrenciesApiTests",
       "WebsiteSettingsMigrationTests"
     ],
