@@ -156,7 +156,7 @@ Theo kế hoạch của Owner, G-01 mở khóa R15-03, R15-05, R15-06, R16-01 v�
 | Điều khẳng định | Nguồn |
 |---|---|
 | Khách vãng lai sở hữu attempt bằng token do client sinh; header `X-Payment-Attempt-Token`, 32 byte base64url chuẩn tắc 43 ký tự; server chỉ lưu SHA-256 và **không cấp lại** token. | `PaymentAttemptApiContracts.cs:51`; `PaymentAttemptCore.cs:234-250`; D10 ở §2.1 |
-| Không có route công khai nào tìm attempt theo token hay email: `GET /api/v1/payment-attempts/{attemptId}` cần cả `attemptId` và token (`POST` trả `Location` tương đối với id). Muốn khôi phục bằng GET, trình duyệt phải còn **cả hai**; hoặc còn đúng key, body và token để replay POST (trả lại cả `attemptId`). | `PaymentAttemptsController.cs:139-166`, `:82` |
+| Không có route công khai nào tìm attempt theo token hay email: `GET /api/v1/payment-attempts/{attemptId}` cần cả `attemptId` và token (`POST` trả `Location` tương đối với id). Muốn khôi phục bằng GET, trình duyệt phải còn **cả hai**; hoặc còn đúng key, body và token để replay POST (trả lại cả `attemptId`). **Sau #287:** GET của khách còn nhận cookie chỉ đọc thay cho header token (vẫn cần `attemptId`); xem mục G-01B. | `PaymentAttemptsController.cs:139-166`, `:82` |
 | "24 giờ" là quyền đọc/replay của **khách**, tính từ `CreatedAtUtc` của attempt, **không** phải TTL của token. Hết `CreatedAtUtc + 24h` thì GET và replay là `404 payment.attempt-not-found`, giống id lạ. **Chủ tài khoản đăng nhập không có cửa sổ này** (điều kiện `customerAccountId is null`). | `PaymentAttemptCore.cs:13`; `PaymentAttemptStore.cs:275`, `:286`, `:296` |
 | Hold 15 phút; `ExpiresAtUtc` của attempt = hạn của Hold (D4). Token còn hạn không có nghĩa Hold còn hiệu lực. | §2.1 D4; `PaymentAttemptSession.cs:34` (`now >= ExpiresAtUtc` là hết, không mở lại) |
 | GET **không gọi cổng**, không ghi. `checkoutUrl` chỉ có khi: trạng thái lưu là `AwaitingPayment`, `now < ExpiresAtUtc`, có `ProviderSessionRef`, provider của cổng đã đăng ký khớp attempt, merchant đã gắn (nếu cổng gắn merchant) và, với cổng lưu link, link lưu qua `TryPublishStored`. Ngoài ra `200` với `checkoutUrl = null`. Trạng thái trả về là trạng thái **đã lưu**: sau 15 phút nó vẫn có thể là `AwaitingPayment`, nên UI phải dựa vào `expiresAtUtc`, không dựa riêng vào trạng thái. | `PaymentAttemptSession.cs:139-156`; runbook `BHA-CHECKOUT-001-payment-attempt-http.md` mục GET |
@@ -171,19 +171,27 @@ Ngoài bảng `[CODE]` (`[DOC]`): tiền đến sau khi khách rời hoặc Hold
 
 | Tình huống | Kết quả theo `[CODE]` | Hành vi khôi phục | Nhãn |
 |---|---|---|---|
-| **Cùng trình duyệt, còn hiệu lực**: còn giữ `attemptId` và token, `now < ExpiresAtUtc`, trạng thái lưu `AwaitingPayment` | GET `200` + `checkoutUrl` (khi có cổng đăng ký) | Khôi phục: mở lại cùng phiên thanh toán trong 15 phút. Việc VNPAY cho trả lại cùng `vnp_TxnRef` đang dở hay đã trả hay không: chưa xác minh | Quyết định `[OWNER]`; cơ chế `[PROPOSED]`; hành vi VNPAY `OPEN` (OPEN-6) |
-| **Cùng trình duyệt, chỉ còn quyền đọc**: `now >= ExpiresAtUtc` hoặc trạng thái đã tiến xa, và còn `< CreatedAtUtc + 24h` | GET `200`, `checkoutUrl = null`; POST replay `409 payment.attempt-expired` (hoặc `200` snapshot nếu đã tiến xa) | Chỉ đọc trạng thái. **Không** hiện link, không giả định còn giữ phòng, không gia hạn. Tiền đến muộn theo D5 | `[CODE]`; cách diễn đạt UI `OPEN` |
+| **Cùng trình duyệt, còn hiệu lực**: còn giữ `attemptId` và token, `now < ExpiresAtUtc`, trạng thái lưu `AwaitingPayment` | GET `200` + `checkoutUrl` (khi có cổng đăng ký) | Khôi phục: mở lại cùng phiên thanh toán trong 15 phút. Việc VNPAY cho trả lại cùng `vnp_TxnRef` đang dở hay đã trả hay không: chưa xác minh | Quyết định `[OWNER]`; cơ chế theo mục G-01B (cookie #287 thay được token khi đọc; storefront chưa cài); hành vi VNPAY `OPEN` (OPEN-6) |
+| **Cùng trình duyệt, chỉ còn quyền đọc**: `now >= ExpiresAtUtc` hoặc trạng thái đã tiến xa, và còn `< CreatedAtUtc + 24h` | GET `200`, `checkoutUrl = null`; POST replay `409 payment.attempt-expired` (hoặc `200` snapshot nếu đã tiến xa) | Chỉ đọc trạng thái. **Không** hiện link, không giả định còn giữ phòng, không gia hạn. Tiền đến muộn theo D5 | `[CODE]`; hiển thị chỉ đọc theo mục G-01B (OPEN-8) |
 | **Hết guest access**: `now >= CreatedAtUtc + 24h` | GET và replay `404 payment.attempt-not-found`, giống id lạ; tuple key không tạo lại | Không khôi phục. Nếu đã chốt, dùng link quản lý qua email (D10) | `[CODE]` |
-| **Mất phiên**: cookie/bộ nhớ trình duyệt bị xóa hoặc token mất | Server chỉ có hash, không cấp lại, không có route tìm theo token/email | Không khôi phục. Attempt tự hết khi Hold hết (D10) | `[CODE]`; Owner: không suy rộng |
-| **Khác trình duyệt** (khách vãng lai) | Không có token thì GET `404` giống id lạ | Không khôi phục. Chủ tài khoản đăng nhập đọc được bằng phiên và **không** có cửa sổ 24 giờ ở API, nhưng Owner chưa quyết định hành vi sản phẩm này, nên không được suy ra là đã cam kết | `[CODE]`; sản phẩm `OPEN` (OPEN-7) |
+| **Mất phiên**: cookie/bộ nhớ trình duyệt bị xóa hoặc token mất | Server chỉ có hash, không cấp lại, không có route tìm theo token/email | Không khôi phục. Attempt tự hết khi Hold hết (D10). **Sau #287 (khi công tắc bật):** nếu chỉ mất token mà cookie chỉ đọc và `attemptId` còn thì GET vẫn đọc được (mục G-01B) | `[CODE]`; Owner: không suy rộng |
+| **Khác trình duyệt** (khách vãng lai) | Không có token thì GET `404` giống id lạ | Không khôi phục. Chủ tài khoản đăng nhập đọc được bằng phiên và **không** có cửa sổ 24 giờ ở API, nhưng Owner chưa quyết định hành vi sản phẩm này, nên không được suy ra là đã cam kết | `[CODE]`; UI khác trình duyệt hoãn (mục G-01B, OPEN-7) |
 
-#### Cơ chế khôi phục `[PROPOSED]` (chưa duyệt; không phải chính sách)
+#### G-01B (2026-12-29, docs-only): cơ chế khôi phục cùng trình duyệt
 
-- **Tiền lệ `[CODE]`:** cookie quản lý đặt phòng do API đặt sau một lần exchange: `HttpOnly`, `Secure`, `SameSite` cấu hình, **không** có `Domain` (host-only), `Path` giới hạn theo tài nguyên, `Expires` cố định, không gia hạn trượt (`ReservationManagementController.cs:46-58`). Đó là link quản lý đã chốt, không phải attempt.
-- **Đề xuất:** mẫu first-party exchange/binding và cookie `Secure`, `HttpOnly`, host-only, `Path` hẹp. Nếu cần BFF, token thô nằm ngoài URL, log và bộ nhớ bền đọc được bằng JS (`localStorage`, `sessionStorage`, IndexedDB); BFF gắn header `X-Payment-Attempt-Token` khi gọi API.
-- **TTL đề xuất:** không vượt thời gian guest access còn lại (`CreatedAtUtc + 24h`) và **không gia hạn khi mở lại tab**. Phần hữu ích cho việc **thanh toán** chỉ tới `ExpiresAtUtc`; phần sau đó chỉ để đọc kết quả.
-- **Ràng buộc hợp đồng:** API chỉ nhận credential qua header; cookie không phải credential. Cho API nhận cookie thay header là đổi hợp đồng API/auth, cần lát được ủy quyền riêng (`AGENTS.md` §7).
-- **OPEN:** cách bootstrap (ai sinh token và đặt cookie, thứ tự với POST); cookie qua origin Customer_Web và API (`SameSite`, proxy cùng origin hay không); TTL cuối; cookie phiên hay bền; fallback khi trình duyệt chặn cookie; nơi giữ `attemptId`; khi nào xóa sau `Confirmed` (OPEN-2 đến OPEN-5).
+**Nguồn và quyền.** Work item G-01B, baseline `2537c2f317773ed6de208daa031316f04d7d42d5`. Các lựa chọn dưới đây do OC chốt theo quyền Owner đã giao (bảng quyết định `G01B-DEC`), không phải quyết định `[OWNER]` mới. Hiện trạng storefront dựa trên `R16-01B-P0` (chỉ đọc mã: không build, không test, không chạy trình duyệt). Mục này thay đề xuất "Cơ chế khôi phục" của G-01 và **không** đổi mã, API, quyền hay cấu hình. ADR 0012 Amendment 3 (mục 4) không sửa: các điểm khôi phục còn mở ở đó được theo dõi tại đây, và lát được ủy quyền riêng cho cookie là #287 (R16-01A).
+
+Nhãn trạng thái của mục này: **[ĐÃ CÀI]** đã có trong mã (ghi PR); **[CHỌN, CHỜ CÀI]** thiết kế đã chọn, chưa cài hoặc chưa được chứng minh; **[HOÃN]** chưa làm.
+
+- **[ĐÃ CÀI #287] Cookie chỉ đọc, opt-in.** `Booking:OnlinePayment:GuestReadCookie:Enabled` mặc định tắt. Khi bật, API đặt cookie sau POST của khách được trả `201` hoặc `200` replay, và chỉ khi request mang đúng một `Sec-Fetch-Site: same-origin` cùng một `Origin` được CORS của route tạo cho phép. Cookie host-only, `Secure`, `HttpOnly`, `SameSite=Lax`, `Path` theo từng attempt. Nó chỉ cho đọc đúng attempt đó, qua GET có đúng một `Sec-Fetch-Site: same-origin` và không gửi header `X-Payment-Attempt-Token`; nó **không** xác thực POST. Client vẫn tự sinh token (D10).
+- **[ĐÃ CÀI #287] Hạn cookie.** Cookie bền, `Expires` = `CreatedAtUtc + 24h` (giây nguyên). Không GET hay replay nào dời hạn; trước hạn chỉ thu hồi được bằng cách tắt công tắc. Cần key ring Data Protection bền.
+- **[CHỌN, CHỜ CÀI] Cùng origin.** Storefront gọi qua rewrite `/api` (bản thân rewrite là opt-in lúc build). Việc rewrite giữ đủ header và cookie trên trình duyệt thật **chưa được chứng minh**, phải test ở lát runtime.
+- **[CHỌN, CHỜ CÀI] Retry trong trang.** Controller checkout được mount là client component và giữ bộ retry (`Idempotency-Key`, token, body gốc) **chỉ trong bộ nhớ JS, không ghi bền**, để gửi lại đúng thao tác đó khi trang còn mounted. Reload hoặc đóng tab làm mất bộ này. Storefront hiện chưa gọi route attempt nào.
+- **[CHỌN, CHỜ CÀI] Locator.** Chỉ `attemptId`, **không cấp quyền**, giới hạn theo storefront và từng attempt. Mọi lần khôi phục đọc qua GET xác thực bằng cookie của chính attempt đó; không có đường dự phòng gửi token. Bản lưu hết hạn không muộn hơn `CreatedAtUtc + 24h`. Nơi lưu cụ thể chưa chọn.
+- **Phụ thuộc thiết kế: chưa có nguồn deadline.** `PaymentAttemptDto` có `expiresAtUtc` (hạn thanh toán) nhưng không có `CreatedAtUtc` hay hạn đọc của khách, còn hạn của cookie thì JS không đọc được. Storefront vì vậy **chưa** có nguồn deadline có thẩm quyền, và **không** được suy ngược từ `expiresAtUtc`. Chừng nào chưa có nguồn đó, locator chỉ giữ trong bộ nhớ, nên G4 (mở lại cùng trình duyệt) **chưa được đáp ứng sau reload**; chỉ đáp ứng khi trang còn mounted. Đưa deadline tới storefront cần một lát được ủy quyền riêng.
+- **[CHỌN, CHỜ CÀI] Marker pending.** Một đánh dấu có kiểu rõ ràng, **ghi trước POST**, để sau reload không tự gửi lại. Không cấp quyền, phạm vi và thời hạn có giới hạn (chưa chọn con số), không chứa key, token, payload hay dữ liệu khách. Marker **không** giúp tìm lại attempt, và marker hết hạn cũng **không** tự kích hoạt POST. Khách chủ động đặt lại sau reload sẽ mang key và token mới, tức là một attempt và Hold thứ hai; giao diện chặn hay cảnh báo gì khi marker còn đặt chưa được G-01B quyết.
+- **Giới hạn khi mất phản hồi rồi reload.** Nếu POST có thể đã thành công mà locator chưa tới, reload làm mất cả bộ retry: trang không GET được (không có `attemptId`; cookie, nếu đã đặt, nằm dưới path của attempt) và không replay được (không còn key, token, body). Không route nào tìm attempt theo cookie, token hay email. Trang chỉ biết là kết quả chưa xác định: không tự gửi POST mới, hiển thị trạng thái trung tính. Hold tự hết sau 15 phút; tiền đến muộn theo D5.
+- **Return URL cố định không phải nguồn locator.** `vnp_ReturnUrl` lấy từ cấu hình, không gắn theo attempt; `ProviderReference` không phải `attemptId` và không có route công khai tìm theo nó. Trang return không phải nguồn sự thật (§4.6 mục 3).
 
 #### Ma trận kênh (G3): bằng chứng còn thiếu
 
@@ -199,14 +207,16 @@ Không kênh nào "đủ bằng chứng". Một kênh chỉ đủ khi có **cả
 
 #### Danh sách OPEN của G-01
 
+Mục 1 và 6 còn `OPEN` (chờ G-02/G-05). Mục 2–5, 7 và 8 được G-01B cập nhật; nhãn theo mục G-01B ở trên.
+
 1. Entitlement merchant Riverside theo từng kênh (sản phẩm, merchant/terminal, loại thẻ, phí). Tài liệu công khai không xác nhận; cần văn bản của VNPAY (G-02).
-2. Cách bootstrap token/cookie và nơi giữ `attemptId`.
-3. Cookie qua origin (Customer_Web, API, proxy cùng origin) và `SameSite`.
-4. TTL cuối và cookie phiên hay bền; xóa sau `Confirmed`.
-5. Fallback khi cookie bị chặn.
+2. Bootstrap và nơi giữ `attemptId`. **[ĐÃ CÀI #287]** API đặt cookie sau POST của khách (tạo hoặc replay), client sinh token. **[CHỌN, CHỜ CÀI]** bộ retry và locator trong bộ nhớ; marker pending trước POST. **Phụ thuộc:** chưa lưu bền locator khi chưa có nguồn deadline.
+3. Cookie qua origin và `SameSite`. **[ĐÃ CÀI #287]** host-only, `SameSite=Lax`, chỉ same-origin; gọi API khác origin không được hỗ trợ cho cookie. **[CHỌN, CHỜ CÀI]** rewrite `/api` cùng origin, chờ chứng minh trên trình duyệt thật.
+4. TTL và loại cookie. **[ĐÃ CÀI #287]** cookie bền tới `CreatedAtUtc + 24h`, không gia hạn. Xóa cookie hoặc locator sau `Confirmed`: G-01B chưa quyết, còn `OPEN`.
+5. Fallback khi cookie bị chặn, hoặc thiếu locator đáng tin cậy, hoặc kết quả chưa xác định. **[CHỌN, CHỜ CÀI]** hiển thị trạng thái trung tính; không tự gửi POST mới, không lưu bền token.
 6. Hành vi VNPAY khi mở lại link của giao dịch đang dở hoặc đã trả; API/SDK in-page hiện hành, mobile, xác thực ngân hàng/3DS, phạm vi PCI theo từng kênh.
-7. Có mở cho chủ tài khoản đọc từ trình duyệt khác như một hành vi sản phẩm hay không.
-8. Chính sách hiển thị cho khách ở trạng thái "chỉ còn quyền đọc" và sau hết guest access.
+7. Chủ tài khoản và trình duyệt khác. **[ĐÃ CÀI, API có sẵn từ trước #287]** phiên đăng nhập đọc được attempt do chính tài khoản sở hữu, không có cửa sổ 24 giờ. **[HOÃN]** UI danh sách/tra cứu và khôi phục xuyên trình duyệt.
+8. Hiển thị sau hạn thanh toán. **[CHỌN, CHỜ CÀI]** khi GET còn cho đọc thì hiển thị trạng thái nội bộ ở chế độ chỉ đọc, dựa vào `expiresAtUtc` chứ không riêng trạng thái lưu; hết cửa sổ đọc thì trung tính. Câu chữ UI do lát runtime.
 
 Chưa liệt kê (ngoài lát này, chờ riêng): hóa đơn/VAT, thuế, lưu giữ dữ liệu theo quy định, điều khoản người tiêu dùng cho cọc `[UNVERIFIED]`.
 
