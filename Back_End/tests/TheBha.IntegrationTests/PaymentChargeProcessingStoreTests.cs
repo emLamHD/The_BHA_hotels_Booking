@@ -288,6 +288,61 @@ public sealed class PaymentChargeProcessingStoreTests(PostgreSqlWebApplicationFa
         await AssertQuietAsync();
     }
 
+    [Fact]
+    public async Task Late_money_with_stock_left_goes_through_the_processor_to_one_booking_and_a_replay_adds_nothing()
+    {
+        var attempt = await AttemptAsync();
+        var holdId = await ScalarAsync<Guid>($"""SELECT "HoldId" AS "Value" FROM "PaymentAttempts" WHERE "Id" = '{attempt.AttemptId}' """);
+        // No control on the night (the seeder's are on other days), so the room the expired Hold no longer keeps is sellable. The NoStockLate case below differs by setting the limit to 0.
+        Assert.Equal(0, await ScalarAsync<long>($"""SELECT count(*) AS "Value" FROM "DailyInventoryControls" WHERE "RoomTypeId" = '{DeluxeId}' AND "StayDate" = '{CheckIn:yyyy-MM-dd}' """));
+        await ReceiveAsync("evt_1", attempt.ProviderReference);
+
+        var latePaid = attempt.ExpiresAtUtc.AddMinutes(1);
+        var processAt = attempt.ExpiresAtUtc.AddMinutes(5);
+        var holdExpires = DateTimeOffset.Parse(await ScalarAsync<string>($"""SELECT to_json("ExpiresAtUtc") #>> ARRAY[]::text[] AS "Value" FROM "InventoryHolds" WHERE "Id" = '{holdId}' """));
+        Assert.True(holdExpires < latePaid && latePaid < processAt && processAt < attempt.ExpiresAtUtc + PaymentChargeTriageRules.Window);
+        var gateway = Gateway(attempt.ProviderReference, new GatewayCharge("txn_1", GatewayChargeState.Paid, attempt.PayableAmount, "VND", Merchant, latePaid));
+
+        Task<string> HoldStatusAsync() => ScalarAsync<string>($"""SELECT "Status" AS "Value" FROM "InventoryHolds" WHERE "Id" = '{holdId}' """);
+
+        Assert.Equal(("Active", 0L, "Initiated"), (await HoldStatusAsync(), await CountAsync("PaymentTransactions"), await AttemptStatusAsync(attempt.AttemptId)));
+
+        var entry = Assert.Single((await ProcessAsync(gateway, processAt)).Entries);
+
+        Assert.Equal((PaymentChargeCaptureOutcome.ChargeRecorded, PaymentChargeProcessingStatus.Settlement, PaymentChargeSettlementStatus.Settled), (entry.Capture, entry.Status, entry.Settlement!.Status));
+        Assert.Equal((PaymentChargeTriageStatus.AwaitingApply, null), (entry.Triage!.Status, entry.Settlement.Wait));
+        var reservationId = entry.Settlement.ReservationId;
+        Assert.Equal("Applied|-|-", await ChargeAsync("txn_1"));
+        Assert.Equal("Cancelled", await HoldStatusAsync());
+
+        // Every durable effect of this booking, tied to this attempt: its link, the Payment with the provider's late paid-at, the confirmation e-mail and the Calendar event of each unit.
+        async Task<string> BookingAsync() => await ScalarAsync<string>(
+            $"""
+            SELECT concat_ws('|', a."Status", a."ReservationId",
+                (SELECT count(*) FROM "Reservations" r WHERE r."Id" = a."ReservationId"),
+                (SELECT count(*) FROM "FolioEntries" f WHERE f."ReservationId" = a."ReservationId" AND f."Kind" = 'Payment' AND f."Amount" = {attempt.PayableAmount}
+                    AND f."OccurredAtUtc" = '{PaymentChargeEvidence.NormalizeInstant(latePaid):O}'::timestamptz AND f."PostingKey" = '{PaymentSettlementRules.PostingKey(FakeProvider, "txn_1")}'),
+                (SELECT count(*) FROM "EmailOutboxEvents" e WHERE e."EventType" = 'ReservationConfirmed' AND e."Payload" ->> 'reservationId' = a."ReservationId"::text),
+                (SELECT count(*) FROM "ReservationUnits" u JOIN "AdminActivities" c ON c."MenuKey" = 'calendar' AND lower(c."EntityKey") = u."Id"::text WHERE u."ReservationId" = a."ReservationId")) AS "Value"
+            FROM "PaymentAttempts" a WHERE a."Id" = '{attempt.AttemptId}'
+            """);
+
+        var booked = await BookingAsync();
+        Assert.Equal($"Confirmed|{reservationId}|1|1|1|1", booked);
+        await AssertOneBookingAsync();
+        await AssertQuietAsync();
+        var before = await RowsAsync();
+
+        var again = Assert.Single((await ProcessAsync(gateway, processAt.AddMinutes(2))).Entries);
+
+        Assert.Equal((PaymentChargeCaptureOutcome.Replayed, PaymentChargeProcessingStatus.Settlement, PaymentChargeSettlementStatus.AlreadySettled), (again.Capture, again.Status, again.Settlement!.Status));
+        Assert.Equal((PaymentChargeTriageStatus.AlreadyDecided, reservationId), (again.Triage!.Status, again.Settlement.ReservationId));
+        Assert.Equal(booked, await BookingAsync());
+        Assert.Equal(before, await RowsAsync());
+        await AssertOneBookingAsync();
+        await AssertQuietAsync();
+    }
+
     // ---------- what is not settled ----------
 
     [Fact]
