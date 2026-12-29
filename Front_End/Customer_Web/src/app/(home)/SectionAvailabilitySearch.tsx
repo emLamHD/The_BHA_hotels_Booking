@@ -9,6 +9,9 @@ import ButtonSecondary from "@/shared/ButtonSecondary";
 import AvailabilityOfferCard from "@/components/AvailabilityOfferCard";
 import BookingHoldPanel from "@/components/BookingHoldPanel";
 import BookingMethodDialog from "@/components/BookingMethodDialog";
+import { PendingOnlinePaymentNotice, useOnlinePaymentPending } from "@/components/OnlinePaymentPanel";
+import { useCustomerSession } from "@/app/CustomerSessionProvider";
+import { isOnlinePaymentOffered } from "@/lib/api/onlinePayment";
 import { isDirectBookingEnabled } from "@/lib/api/directBookingRollout";
 import { useBookingHoldFlow } from "@/app/BookingHoldProvider";
 import { runIfAvailabilitySearchAllowed } from "@/lib/api/bookingHoldFlowController";
@@ -227,9 +230,23 @@ const SectionAvailabilitySearch: FC<SectionAvailabilitySearchProps> = ({
 
   // BHA-CHECKOUT-001-PR08: for a pilot property "Book" first asks how to pay; the offer waits here, selecting nothing.
   const [choiceOffer, setChoiceOffer] = useState<AvailabilityOfferDto | null>(null);
-  const chosenDirectOffer = useRef<AvailabilityOfferDto | null>(null);
+  const chosenBooking = useRef<{ offer: AvailabilityOfferDto; channel: "direct" | "online" } | null>(null);
+  // BHA-CHECKOUT-001-R16-01B: "pay in full online" is offered inside that same choice, only to a guest and only when opted in.
+  const { state: customerSession } = useCustomerSession();
+  const onlinePending = useOnlinePaymentPending();
+  const onlineChoice =
+    choiceOffer && submittedQuery && isOnlinePaymentOffered(submittedQuery.propertyId, quoteOfOffer(choiceOffer), customerSession)
+      ? onlinePending
+        ? "pending"
+        : "available"
+      : "off";
 
-  const handleSelectOffer = (offer: AvailabilityOfferDto, channel?: "direct") => {
+  const chooseBooking = (channel: "direct" | "online") => {
+    chosenBooking.current = choiceOffer ? { offer: choiceOffer, channel } : null;
+    setChoiceOffer(null);
+  };
+
+  const handleSelectOffer = (offer: AvailabilityOfferDto, channel?: "direct" | "online") => {
     if (flowLocked || !submittedQuery) {
       return;
     }
@@ -611,18 +628,19 @@ const SectionAvailabilitySearch: FC<SectionAvailabilitySearchProps> = ({
         <BookingMethodDialog
           open={choiceOffer !== null}
           onClose={() => setChoiceOffer(null)}
-          onChooseDirect={() => {
-            chosenDirectOffer.current = choiceOffer;
-            setChoiceOffer(null);
-          }}
+          onChooseDirect={() => chooseBooking("direct")}
+          online={onlineChoice}
+          onChooseOnline={() => chooseBooking("online")}
           // The selection is made once the dialog has left and focus is back, so the form's heading can take focus last.
           onClosed={() => {
-            const offer = chosenDirectOffer.current;
-            chosenDirectOffer.current = null;
+            const chosen = chosenBooking.current;
+            chosenBooking.current = null;
             // Headless UI hands focus back to the "Book" button a frame after it unmounts; selecting after that lets the form's heading keep focus.
-            if (offer) requestAnimationFrame(() => requestAnimationFrame(() => handleSelectOffer(offer, "direct")));
+            if (chosen) requestAnimationFrame(() => requestAnimationFrame(() => handleSelectOffer(chosen.offer, chosen.channel)));
           }}
         />
+
+        {onlinePending && !holdFlowState.online.active && <PendingOnlinePaymentNotice className="mt-8" />}
 
         {holdPhase !== "idle" &&
           (!lockedRoomType || sameId(bookingFlowRoomTypeId(holdFlowState), lockedRoomType.id)) && (

@@ -11,17 +11,23 @@ export interface BookingMethodDialogProps {
   onClose: () => void;
   /** The guest chose "pay at the property". Called once; the dialog is closing. */
   onChooseDirect: () => void;
+  /**
+   * R16-01B "pay in full online". `off` (default) keeps the unavailable card; `pending` blocks it because an earlier
+   * online payment of this tab may still be open.
+   */
+  online?: "off" | "available" | "pending";
+  onChooseOnline?: () => void;
   /** Runs after the closing transition ended and focus went back (a following panel may then take focus). */
   onClosed?: () => void;
 }
 
 /**
  * BHA-CHECKOUT-001-PR08: the two-way choice shown when "Book" is pressed for a property whose Direct booking is on.
- * Headless UI's Dialog supplies the focus trap, Escape and focus return to the button that opened it. "Pay or leave a
- * deposit" is visible but unavailable in PR08: it is focusable (so keyboard and screen-reader users find it), announces
- * itself as disabled and does nothing.
+ * Headless UI's Dialog supplies the focus trap, Escape and focus return to the button that opened it. While online
+ * payment is not available, its card is still focusable (so keyboard and screen-reader users find it), announces itself
+ * as disabled and does nothing.
  */
-const BookingMethodDialog: FC<BookingMethodDialogProps> = ({ open, onClose, onChooseDirect, onClosed }) => {
+const BookingMethodDialog: FC<BookingMethodDialogProps> = ({ open, onClose, onChooseDirect, online = "off", onChooseOnline, onClosed }) => {
   const { t } = useI18n();
   const directRef = useRef<HTMLButtonElement>(null);
 
@@ -68,6 +74,17 @@ const BookingMethodDialog: FC<BookingMethodDialogProps> = ({ open, onClose, onCh
                   <span className="text-base font-semibold">{t("customer.direct.dialog.payAtProperty.title")}</span>
                   <span className="text-sm text-neutral-6000 dark:text-neutral-300">{t("customer.direct.dialog.payAtProperty.body")}</span>
                 </button>
+                {online === "available" ? (
+                  <button
+                    type="button"
+                    data-testid="choose-online"
+                    onClick={onChooseOnline}
+                    className="flex h-full flex-col items-start gap-2 rounded-2xl border border-neutral-200 p-4 text-left hover:border-primary-6000 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-6000 dark:border-neutral-700"
+                  >
+                    <span className="text-base font-semibold">{t("customer.online.dialog.title")}</span>
+                    <span className="text-sm text-neutral-6000 dark:text-neutral-300">{t("customer.online.dialog.body")}</span>
+                  </button>
+                ) : (
                 <button
                   type="button"
                   data-testid="choose-online-unavailable"
@@ -76,15 +93,18 @@ const BookingMethodDialog: FC<BookingMethodDialogProps> = ({ open, onClose, onCh
                   onClick={(event) => event.preventDefault()}
                   className="flex h-full cursor-not-allowed flex-col items-start gap-2 rounded-2xl border border-dashed border-neutral-300 bg-neutral-50 p-4 text-left text-neutral-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-neutral-400 dark:border-neutral-600 dark:bg-neutral-900 dark:text-neutral-400"
                 >
-                  <span className="text-base font-semibold">{t("customer.direct.dialog.online.title")}</span>
-                  <span className="text-sm">{t("customer.direct.dialog.online.body")}</span>
+                  <span className="text-base font-semibold">
+                    {t(online === "pending" ? "customer.online.dialog.title" : "customer.direct.dialog.online.title")}
+                  </span>
+                  <span className="text-sm">{t(online === "pending" ? "customer.online.pending" : "customer.direct.dialog.online.body")}</span>
                   <span
                     id="booking-method-online-unavailable"
                     className="rounded-full bg-neutral-200 px-2.5 py-0.5 text-xs font-medium text-neutral-700 dark:bg-neutral-700 dark:text-neutral-200"
                   >
-                    {t("customer.direct.dialog.online.unavailable")}
+                    {t(online === "pending" ? "customer.online.dialog.paused" : "customer.direct.dialog.online.unavailable")}
                   </span>
                 </button>
+                )}
               </div>
               <div className="flex justify-end">
                 <ButtonSecondary type="button" onClick={onClose}>

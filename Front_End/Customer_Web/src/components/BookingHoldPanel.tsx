@@ -8,6 +8,7 @@ import { useBookingHoldFlow } from "@/app/BookingHoldProvider";
 import PriceBreakdown from "@/components/PriceBreakdown";
 import ConfirmedPrice from "@/components/ConfirmedPrice";
 import DirectBookingPanel from "@/components/DirectBookingPanel";
+import OnlinePaymentPanel from "./OnlinePaymentPanel";
 import { useApiMessage } from "@/lib/i18n/apiMessage";
 import { ActiveHoldSession } from "@/lib/api/bookingHoldAttempt";
 import { ReservationDto } from "@/lib/api/bookingHoldTypes";
@@ -142,6 +143,11 @@ const BookingHoldPanel: FC<BookingHoldPanelProps> = ({ className = "" }) => {
   // "Pay at the property" selection (submitting / uncertain / known errors included): its own form, never the Hold's.
   if (state.direct.active) {
     return <DirectBookingPanel className={className} />;
+  }
+
+  // "Pay in full online": also its own form, and it stays on checkout.
+  if (state.online.active) {
+    return <OnlinePaymentPanel className={className} />;
   }
 
   if (phase === "reservation-result" && reservationResult) {

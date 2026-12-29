@@ -11,6 +11,7 @@ import {
   createBookingHoldFlowController,
 } from "@/lib/api/bookingHoldFlowController";
 import { getDirectAttemptMarker } from "@/lib/api/directAttemptMarker";
+import { getOnlinePaymentMarker } from "@/lib/api/onlinePayment";
 import { LOADING_SESSION } from "@/lib/customerSession";
 import { useCustomerIdentityBinding } from "./CustomerSessionProvider";
 
@@ -65,6 +66,7 @@ export function BookingHoldProvider({ children }: { children: React.ReactNode })
       getSession: () => identityBindingRef.current?.getSession() ?? LOADING_SESSION,
       requestSessionRefresh: () => identityBindingRef.current?.requestRefresh(),
       marker: getDirectAttemptMarker(),
+      onlineMarker: getOnlinePaymentMarker(),
     });
   }
   const { identityGuard, ...publicController } = controllerRef.current;
