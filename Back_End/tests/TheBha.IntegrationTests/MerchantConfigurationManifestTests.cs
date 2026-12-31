@@ -177,11 +177,23 @@ public sealed class MerchantConfigurationManifestTests
         {
             var resolver = new FakeResolver(new Dictionary<string, string> { [RefA] = SecretA, [RefB] = SecretB });
             var result = Build(manifest, [Need(PropertyA, NewMerchant, Issue)], resolver);
+            Assert.Equal(MerchantManifestFailure.InvalidManifest, result.Failure);
             Assert.False(result.Succeeded);
             Assert.Null(result.Selectors);
             Assert.Empty(resolver.Asked);
             AssertSanitized(result.Diagnostic, SecretA, RefA, SecretB, RefB);
         }
+
+        var unknownProperty = Guid.Parse("33333333-3333-3333-3333-333333333333");
+        var outsideResolver = new FakeResolver(new Dictionary<string, string> { [RefA] = SecretA });
+        var outside = new MerchantConfigurationMaterializer().Materialize(
+            new MerchantConfigurationManifest([Entry(unknownProperty, NewMerchant, Issue, RefA)]),
+            [PropertyA, PropertyB], [Need(unknownProperty, NewMerchant, Issue)], outsideResolver);
+        Assert.Equal(MerchantManifestFailure.InvalidManifest, outside.Failure);
+        Assert.False(outside.Succeeded);
+        Assert.Null(outside.Selectors);
+        Assert.Empty(outsideResolver.Asked);
+        AssertSanitized(outside.Diagnostic, SecretA, RefA);
     }
 
     [Fact]
@@ -205,6 +217,18 @@ public sealed class MerchantConfigurationManifestTests
         Assert.False(bad.Succeeded);
         Assert.Empty(resolver.Asked);
         AssertSanitized(bad.Diagnostic, SecretA, RefA);
+
+        foreach (var propertyIds in new[] { new[] { PropertyA, PropertyA }, new[] { PropertyA, Guid.Empty } })
+        {
+            var authorityResolver = new FakeResolver(new Dictionary<string, string> { [RefA] = SecretA });
+            var invalidAuthority = new MerchantConfigurationMaterializer().Materialize(
+                manifest, propertyIds, [Need(PropertyA, NewMerchant, Ipn)], authorityResolver);
+            Assert.Equal(MerchantManifestFailure.InvalidInput, invalidAuthority.Failure);
+            Assert.False(invalidAuthority.Succeeded);
+            Assert.Null(invalidAuthority.Selectors);
+            Assert.Empty(authorityResolver.Asked);
+            AssertSanitized(invalidAuthority.Diagnostic, SecretA, RefA);
+        }
     }
 
     [Fact]
@@ -250,6 +274,14 @@ public sealed class MerchantConfigurationManifestTests
         Assert.Null(noDeclaration.Selectors);
         Assert.Empty(emptyResolver.Asked);
         AssertSanitized(noDeclaration.Diagnostic, SecretA, RefA);
+
+        var orderedResolver = new FakeResolver(new Dictionary<string, string> { [RefA] = SecretA });
+        var validThenMissing = Build(manifest, [Need(PropertyA, NewMerchant, Issue), Need(PropertyB, OldMerchant, Ipn)], orderedResolver);
+        Assert.Equal(MerchantManifestFailure.MissingRequiredMerchant, validThenMissing.Failure);
+        Assert.False(validThenMissing.Succeeded);
+        Assert.Null(validThenMissing.Selectors);
+        Assert.Empty(orderedResolver.Asked);
+        AssertSanitized(validThenMissing.Diagnostic, SecretA, RefA);
     }
 
     [Fact]

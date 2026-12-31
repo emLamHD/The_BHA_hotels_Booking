@@ -41,6 +41,11 @@ IPN and QueryDR operations. This fixture contract does not establish that
 charge verification or the Known-with-NoAttempt path now implements a stored
 merchant binding.
 
+Each current consumer receives one selector. Future wiring must determine the
+Property and provider before choosing the selector for that scope. Keep
+selectors separate: different Properties can use the same merchant code, so
+flattening them into a global code lookup would lose the Property boundary.
+
 ## Separate runtime proof required
 
 Offline fixture validation proves only the manifest-to-resolver-to-selector
