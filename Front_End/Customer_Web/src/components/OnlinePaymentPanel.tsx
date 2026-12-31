@@ -19,6 +19,12 @@ export function useOnlinePaymentPending(): boolean {
   return useSyncExternalStore(marker.subscribe, marker.isActive, () => false);
 }
 
+/** Whether the server's time for the attempt this page read back has run out. */
+function useOnlinePaymentElapsed(): boolean {
+  const marker = getOnlinePaymentMarker();
+  return useSyncExternalStore(marker.subscribe, marker.hasElapsed, () => false);
+}
+
 /** Neutral status after a reload: nothing is resent and no new online payment starts while the marker is active. */
 export const PendingOnlinePaymentNotice: FC<{ className?: string }> = ({ className = "" }) => {
   const { t } = useI18n();
@@ -44,6 +50,7 @@ const OnlinePaymentPanel: FC<{ className?: string }> = ({ className = "" }) => {
   const message = useApiMessage();
   const dates = useDateFormat();
   const pending = useOnlinePaymentPending();
+  const elapsed = useOnlinePaymentElapsed();
   const { phase, offer, offerLabel, contact, fieldErrors, errorMessage, online } = state;
   const headingRef = useRef<HTMLHeadingElement>(null);
 
@@ -70,15 +77,18 @@ const OnlinePaymentPanel: FC<{ className?: string }> = ({ className = "" }) => {
   );
 
   if (online.ready) {
+    // Past the server's deadline nothing is presented as payable or held any more.
     return (
-      <div data-testid="online-ready" className={card}>
-        {heading(t("customer.online.ready.title"))}
+      <div data-testid={elapsed ? "online-elapsed" : "online-ready"} className={card}>
+        {heading(t(elapsed ? "customer.online.heading" : "customer.online.ready.title"))}
         <p className="text-sm text-neutral-500 dark:text-neutral-400">{offerLabel}</p>
         <p role="status" className="text-sm text-neutral-600 dark:text-neutral-300">
-          {t("customer.online.ready.body", {
-            total: formatAsGiven(Number(online.ready.totalAmount), "VND", formatLocale),
-            time: dates.instant(online.ready.expiresAtUtc),
-          })}
+          {elapsed
+            ? t("customer.online.error.expired")
+            : t("customer.online.ready.body", {
+                total: formatAsGiven(Number(online.ready.totalAmount), "VND", formatLocale),
+                time: dates.instant(online.ready.expiresAtUtc),
+              })}
         </p>
       </div>
     );

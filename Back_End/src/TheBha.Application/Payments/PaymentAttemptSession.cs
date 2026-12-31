@@ -141,8 +141,16 @@ public sealed class PaymentAttemptSessionRead(IPaymentAttemptRead inner, IPaymen
     public async Task<PaymentAttemptReadResult> GetAsync(Guid attemptId, string? guestAttemptToken, CancellationToken cancellationToken)
     {
         var read = await inner.GetAsync(attemptId, guestAttemptToken, cancellationToken);
+        if (read.Attempt is null)
+        {
+            return read;
+        }
+
+        // One sample judges the expiry and is what the client is told, so the two can never disagree.
+        var now = clock.GetUtcNow().ToUniversalTime();
+        read = read with { ServerTimeUtc = now };
         if (read.Attempt is not { Status: PaymentAttemptStatus.AwaitingPayment, ProviderSessionRef: { } reference } attempt || gateway is null ||
-            !string.Equals(gateway.Provider, attempt.Provider, StringComparison.Ordinal) || clock.GetUtcNow().ToUniversalTime() >= attempt.ExpiresAtUtc ||
+            !string.Equals(gateway.Provider, attempt.Provider, StringComparison.Ordinal) || now >= attempt.ExpiresAtUtc ||
             (gateway.BindsMerchant && attempt.ProviderMerchant is null))
         {
             return read;

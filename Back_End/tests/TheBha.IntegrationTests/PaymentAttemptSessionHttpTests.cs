@@ -431,13 +431,17 @@ public sealed partial class PaymentAttemptHttpTests
             Factory.Clock.UtcNow = FixedUtc.AddMinutes(15).AddSeconds(-1);
             var (before, replay) = await PostJsonAsync(client, key, token);
             Assert.Equal(HttpStatusCode.OK, before.StatusCode);
+            Assert.Equal(PublicFields, replay.EnumerateObject().Select(property => property.Name).Order().ToArray()); // a replayed POST carries no server time
             Assert.Equal(Url(created), Url(replay));
-            Assert.Equal(Url(created), Url(await JsonAsync(await GetAsync(client, id, token))));
+            var last = await JsonAsync(await GetAsync(client, id, token));
+            Assert.Equal(Url(created), Url(last));
+            Assert.Equal((FixedUtc.AddMinutes(15).AddSeconds(-1), FixedUtc.AddMinutes(15)), (last.GetProperty("serverTimeUtc").GetDateTimeOffset(), last.GetProperty("expiresAtUtc").GetDateTimeOffset()));
 
             Factory.Clock.UtcNow = FixedUtc.AddMinutes(15);
             await AssertProblemAsync((await PostJsonAsync(client, key, token)).Response, HttpStatusCode.Conflict, "payment.attempt-expired");
             var read = await JsonAsync(await GetAsync(client, id, token));
             Assert.Equal(("AwaitingPayment", JsonValueKind.Null), (read.GetProperty("status").GetString(), read.GetProperty("checkoutUrl").ValueKind)); // the stored status, no link
+            Assert.Equal(read.GetProperty("expiresAtUtc").GetDateTimeOffset(), read.GetProperty("serverTimeUtc").GetDateTimeOffset()); // at the instant itself the server says elapsed
             Assert.Equal(1, hosted.Fake.Calls);
         }
         finally
@@ -1044,7 +1048,9 @@ public sealed partial class PaymentAttemptHttpTests
         Assert.Equal(HttpStatusCode.OK, read.StatusCode);
         AssertNoStore(read);
         Assert.Empty(GuestCookies(read)); // a read never renews it
-        Assert.Equal(Url(json), Url(await JsonAsync(read)));
+        var cookieRead = await JsonAsync(read);
+        Assert.Equal(Url(json), Url(cookieRead));
+        Assert.Equal(Factory.Clock.UtcNow, cookieRead.GetProperty("serverTimeUtc").GetDateTimeOffset()); // the cookie path gives it too
         Assert.Equal((written, 1), (await WrittenAsync(), fake.Calls));
 
         using var off = PayHostWith(fake);
@@ -1256,5 +1262,33 @@ public sealed partial class PaymentAttemptHttpTests
         var (accountCreated, accountJson) = await PostJsonAsync(account, NewKey(), null, Body(offset: 9));
         Assert.Equal(HttpStatusCode.Created, accountCreated.StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await GetAsync(account, accountJson.GetProperty("attemptId").GetString()!, null)).StatusCode);
+    }
+
+    [Fact]
+    public async Task The_read_samples_the_clock_once_for_the_expiry_decision_and_the_instant_it_reports()
+    {
+        await SeedAsync();
+        using var hosted = PayHostWith();
+        using var client = hosted.Host.CreateClient();
+        var token = NewToken();
+        var (_, created) = await PostJsonAsync(client, NewKey(), token);
+        var stored = await ReadAsync(created.GetProperty("attemptId").GetGuid(), token);
+        var clock = new SteppingClock(FixedUtc); // every further sample is an hour later, past the attempt's life
+
+        var read = await new TheBha.Application.Payments.PaymentAttemptSessionRead(new Answers(stored), hosted.Fake, clock).GetAsync(stored.Attempt!.AttemptId, token, default);
+
+        Assert.Equal((1, (DateTimeOffset?)FixedUtc), (clock.Samples, read.ServerTimeUtc));
+        Assert.Equal(Url(created), read.CheckoutUrl);
+    }
+
+    private sealed class SteppingClock(DateTimeOffset start) : TimeProvider
+    {
+        public int Samples { get; private set; }
+        public override DateTimeOffset GetUtcNow() => start.AddHours(Samples++);
+    }
+
+    private sealed class Answers(TheBha.Application.Payments.PaymentAttemptReadResult result) : TheBha.Application.Payments.IPaymentAttemptRead
+    {
+        public Task<TheBha.Application.Payments.PaymentAttemptReadResult> GetAsync(Guid attemptId, string? guestAttemptToken, CancellationToken cancellationToken) => Task.FromResult(result);
     }
 }

@@ -372,6 +372,9 @@ export function createBookingHoldFlowController(
       });
   }
 
+  // The marker's tag for the one online operation in hand: every retry of it keeps the record its first send wrote.
+  let onlineTag = 0;
+
   function runOnlineAttempt(attempt: OnlinePaymentAttempt, kind: "submit" | "retry"): void {
     const thisOperationId = ++operationId;
     dispatch(
@@ -384,12 +387,19 @@ export function createBookingHoldFlowController(
     onAttemptStart?.(controller);
 
     startOnlinePayment(attempt, { signal: controller.signal })
-      .then((ready) => {
+      .then(({ remainingMs, ...ready }) => {
         if (operationId !== thisOperationId) {
           return;
         }
-        dispatch({ type: "online-succeeded", operationId: thisOperationId, ready });
-        onlineMarker?.clear();
+        if (remainingMs <= 0) {
+          onlineMarker?.release(onlineTag);
+          dispatch({ type: "online-ended", operationId: thisOperationId, message: "customer.online.error.expired", priceChanged: false });
+        } else if (onlineMarker?.verify(onlineTag, remainingMs)) {
+          dispatch({ type: "online-succeeded", operationId: thisOperationId, ready });
+        } else {
+          // Not shown as payable without the tab's guard recorded for it.
+          dispatch({ type: "online-uncertain", operationId: thisOperationId, message: null });
+        }
       })
       .catch((error) => {
         if (operationId !== thisOperationId || isRequestCancelledError(error)) {
@@ -541,10 +551,12 @@ export function createBookingHoldFlowController(
         return;
       }
       // Written and read back before the first byte leaves: a reload from here on must know a payment may be pending.
-      if (!onlineMarker?.set()) {
+      const tag = onlineMarker?.set() ?? null;
+      if (tag === null) {
         dispatch({ type: "online-blocked", message: "customer.online.storageUnavailable" });
         return;
       }
+      onlineTag = tag;
       inFlight = true;
       runOnlineAttempt(attempt, "submit");
     },

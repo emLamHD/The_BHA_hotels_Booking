@@ -45,6 +45,9 @@ export interface OnlinePaymentReady {
   expiresAtUtc: string;
 }
 
+/** `remainingMs` is the server's own time left at that read; 0 or less means it holds the attempt elapsed. */
+export type OnlinePaymentRead = OnlinePaymentReady & { remainingMs: number };
+
 const isPayableQuote = (quote: PriceQuote): boolean =>
   quote.currencyCode === "VND" && Number.isSafeInteger(quote.totalAmount) && quote.totalAmount > 0;
 
@@ -103,19 +106,23 @@ export class OnlinePaymentUnconfirmedError extends Error {
 }
 
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** A time without an offset would be read in the browser's zone. */
+const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
 
 const asRecord = (value: unknown): Record<string, unknown> =>
   typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+const isInstant = (value: unknown): value is string => typeof value === "string" && INSTANT.test(value) && !Number.isNaN(Date.parse(value));
 
 /**
  * POSTs the attempt, then reads that attempt id back with the cookie alone (no token header). Only a read of exactly
- * that id, awaiting the confirmed amount, is ready. The API shows `checkoutUrl` only while the attempt has not
- * expired; it is checked and dropped here, never followed.
+ * that id, awaiting the confirmed amount, counts. Whether its time has run out comes from the two server instants,
+ * never from this device's clock. While it has not, the API also shows `checkoutUrl`; it is checked and dropped here,
+ * never followed.
  */
 export async function startOnlinePayment(
   attempt: OnlinePaymentAttempt,
   options: { signal?: AbortSignal } = {}
-): Promise<OnlinePaymentReady> {
+): Promise<OnlinePaymentRead> {
   const created = await submitCsrfProtectedRequest<unknown>(ATTEMPTS_PATH, "POST", attempt.request, {
     signal: options.signal,
     headers: { "Idempotency-Key": attempt.idempotencyKey, "X-Payment-Attempt-Token": attempt.guestAccessToken },
@@ -133,21 +140,23 @@ export async function startOnlinePayment(
     throw new OnlinePaymentUnconfirmedError(); // never a proof that nothing was created
   }
   const amount = attempt.request.expectedTotalAmount;
-  const { expiresAtUtc, checkoutUrl } = read;
+  const { expiresAtUtc, serverTimeUtc, checkoutUrl } = read;
   if (
     read.attemptId !== attemptId ||
     read.status !== "AwaitingPayment" ||
     read.currencyCode !== "VND" ||
     read.totalAmount !== amount ||
     read.payableAmount !== amount ||
-    typeof expiresAtUtc !== "string" ||
-    Number.isNaN(Date.parse(expiresAtUtc)) ||
-    typeof checkoutUrl !== "string" ||
-    checkoutUrl === ""
+    !isInstant(expiresAtUtc) ||
+    !isInstant(serverTimeUtc)
   ) {
     throw new OnlinePaymentUnconfirmedError();
   }
-  return { attemptId, totalAmount: amount, expiresAtUtc };
+  const remainingMs = Date.parse(expiresAtUtc) - Date.parse(serverTimeUtc);
+  if (remainingMs > 0 && (typeof checkoutUrl !== "string" || checkoutUrl === "")) {
+    throw new OnlinePaymentUnconfirmedError();
+  }
+  return { attemptId, totalAmount: amount, expiresAtUtc, remainingMs };
 }
 
 /**
@@ -216,64 +225,117 @@ export const ONLINE_MARKER_TTL_MS = 24 * 60 * 60 * 1000;
 /** Longest single wait for the expiry notice: timers can stall while a device sleeps, the deadline does not. */
 const MARKER_RECHECK_MS = 60_000;
 
-/** "An online payment of this tab may be pending." Version and timestamps only; it authorizes nothing. */
+/**
+ * "An online payment of this tab may be pending." Stored: kind, version and timestamps only, and it authorizes nothing.
+ * What is stored always ends at the original bound from the first send, which is all a reload knows. The mounted page
+ * also holds, in memory, the time the server said was left, counted on a monotonic clock: the device's wall clock
+ * cannot end that early, and once it has run out that operation's record no longer blocks.
+ */
 export interface OnlinePaymentMarker {
   isActive: () => boolean;
-  /** False when it could not be written and read back: the caller must then send nothing. */
-  set: () => boolean;
+  /** The operation's tag, or null when it could not be written and read back: the caller must then send nothing. */
+  set: () => number | null;
+  /**
+   * The read found the attempt payable for `remainingMs` more. False when no verified record could be stored for this
+   * operation (the earlier guard, if any, stays): it is then not to be shown as payable.
+   */
+  verify: (tag: number, remainingMs: number) => boolean;
+  /** The server says this operation's time has run out: removes its record, never another operation's. */
+  release: (tag: number) => void;
+  /** The verified time of this page's attempt has run out. */
+  hasElapsed: () => boolean;
   clear: () => void;
   subscribe: (listener: () => void) => () => void;
 }
 
 export function createOnlinePaymentMarker(
   storage: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null,
-  now: () => number = Date.now
+  now: () => number = Date.now,
+  // shortcut: a monotonic clock may pause while the device sleeps, so the release can come late, never early.
+  monotonic: () => number = () => performance.now()
 ): OnlinePaymentMarker {
   const listeners = new Set<() => void>();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = (): number => {
+  let verified: { tag: number; until: number } | undefined;
+  const read = (): { startedAt: number; deadline: number } | null => {
     try {
       const { version, startedAt, expiresAt } = asRecord(JSON.parse(storage?.getItem(MARKER_KEY) ?? "null"));
       return version === 1 && typeof startedAt === "number" && typeof expiresAt === "number"
-        ? Math.min(expiresAt, startedAt + ONLINE_MARKER_TTL_MS)
-        : 0;
+        ? { startedAt, deadline: Math.min(expiresAt, startedAt + ONLINE_MARKER_TTL_MS) }
+        : null;
     } catch {
-      return 0;
+      return null;
     }
   };
-  const isActive = () => now() < deadline();
-  /** One timer, only while someone listens: it tells them to re-read `isActive`, and does nothing else. */
+  const deadline = () => read()?.deadline ?? 0;
+  const hasElapsed = () => verified !== undefined && monotonic() >= verified.until;
+  const isActive = () => {
+    if (verified && !hasElapsed()) return true;
+    const current = read();
+    return current !== null && current.startedAt !== verified?.tag && now() < current.deadline;
+  };
+  const remove = () => {
+    try {
+      storage?.removeItem(MARKER_KEY);
+    } catch {
+      // left in place: a reload stays blocked until the original bound
+    }
+  };
+  /** One timer: for the verified time (listened to or not), else for the stored bound while someone listens. */
   const watch = () => {
     clearTimeout(timer);
-    const left = deadline() - now();
-    if (!listeners.size || left <= 0) return;
-    timer = setTimeout(() => (isActive() ? watch() : notify()), Math.min(left, MARKER_RECHECK_MS));
+    const counting = verified && !hasElapsed() ? verified : undefined;
+    const left = counting ? counting.until - monotonic() : listeners.size && isActive() ? deadline() - now() : 0;
+    if (left <= 0) return;
+    timer = setTimeout(() => {
+      if (counting && hasElapsed()) {
+        if (read()?.startedAt === counting.tag) remove();
+        notify();
+      } else if (!counting && !isActive()) notify();
+      else watch();
+    }, Math.min(Math.ceil(left), MARKER_RECHECK_MS));
   };
   const notify = () => {
     watch();
     listeners.forEach((listener) => listener());
   };
+  /** One write over the same key: if it fails, what was there stays. */
+  const write = (record: object): boolean => {
+    const text = JSON.stringify(record);
+    try {
+      if (!storage) return false;
+      storage.setItem(MARKER_KEY, text);
+      return storage.getItem(MARKER_KEY) === text;
+    } catch {
+      return false;
+    }
+  };
   return {
     isActive,
+    hasElapsed,
     set() {
       const startedAt = now();
-      const text = JSON.stringify({ version: 1, startedAt, expiresAt: startedAt + ONLINE_MARKER_TTL_MS });
-      try {
-        if (!storage) return false;
-        storage.setItem(MARKER_KEY, text);
-        if (storage.getItem(MARKER_KEY) !== text) return false;
-      } catch {
-        return false;
-      }
+      if (!write({ version: 1, startedAt, expiresAt: startedAt + ONLINE_MARKER_TTL_MS })) return null;
+      verified = undefined;
+      notify();
+      return startedAt;
+    },
+    verify(tag, remainingMs) {
+      const current = read();
+      if (!current || current.startedAt !== tag || now() >= current.deadline) return false;
+      if (!write({ version: 1, kind: "verified-active", startedAt: tag, expiresAt: current.deadline })) return false;
+      verified = { tag, until: monotonic() + Math.min(remainingMs, ONLINE_MARKER_TTL_MS) };
       notify();
       return true;
     },
+    release(tag) {
+      if (read()?.startedAt !== tag) return;
+      remove();
+      notify();
+    },
     clear() {
-      try {
-        storage?.removeItem(MARKER_KEY);
-      } catch {
-        // left in place: the tab stays blocked until it expires
-      }
+      remove();
+      verified = undefined;
       notify();
     },
     subscribe(listener) {
