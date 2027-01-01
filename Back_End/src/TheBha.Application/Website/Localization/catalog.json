@@ -3346,6 +3346,96 @@
    "placeholders": []
   },
   {
+   "key": "customer.online.confirm",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.online.dialog.body",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.online.dialog.paused",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.online.dialog.title",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.online.error.expired",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.online.error.quota",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.online.error.unavailable",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.online.guestOnly",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.online.heading",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.online.note",
+   "scope": "customer",
+   "placeholders": [
+    "total"
+   ]
+  },
+  {
+   "key": "customer.online.pending",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.online.priceChanged",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.online.ready.body",
+   "scope": "customer",
+   "placeholders": [
+    "time",
+    "total"
+   ]
+  },
+  {
+   "key": "customer.online.ready.title",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.online.sending",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.online.storageUnavailable",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
+   "key": "customer.online.uncertain",
+   "scope": "customer",
+   "placeholders": []
+  },
+  {
    "key": "customer.experienceListings.layout.1599Experiences",
    "scope": "customer",
    "placeholders": []

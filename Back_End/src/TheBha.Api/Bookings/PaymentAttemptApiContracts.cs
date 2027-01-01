@@ -33,6 +33,17 @@ public sealed record PaymentAttemptDto(
     DateTimeOffset ExpiresAtUtc,
     string? CheckoutUrl);
 
+/// <summary>The body of the GET alone: <see cref="PaymentAttemptDto"/> plus the server's instant for this read, the one that judged <c>checkoutUrl</c>'s expiry, so a browser never needs its own clock for that. The POST body stays <see cref="PaymentAttemptDto"/>.</summary>
+public sealed record PaymentAttemptReadDto(
+    Guid AttemptId,
+    string Status,
+    string CurrencyCode,
+    string TotalAmount,
+    string PayableAmount,
+    DateTimeOffset ExpiresAtUtc,
+    string? CheckoutUrl,
+    DateTimeOffset ServerTimeUtc);
+
 /// <summary>The limit on <c>POST /api/v1/payment-attempts</c>, per client address the trusted-proxy settings resolve. Bound from <c>Booking:OnlinePayment:RateLimiting</c>; the GET is not limited.</summary>
 public sealed class PaymentAttemptRateLimitOptions
 {

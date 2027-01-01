@@ -19,6 +19,7 @@ public sealed partial class PaymentAttemptHttpTests(PostgreSqlWebApplicationFact
     private const string Route = "/api/v1/payment-attempts";
     private const string CustomerOrigin = "https://customer.example";
     private static readonly string[] PublicFields = ["attemptId", "checkoutUrl", "currencyCode", "expiresAtUtc", "payableAmount", "status", "totalAmount"];
+    private static readonly string[] ReadFields = [.. PublicFields.Append("serverTimeUtc").Order()]; // the GET alone
 
     private WebApplicationFactory<Program> PayHost(Action<IWebHostBuilder>? configure = null, bool realLimit = false, params (string Key, string Value)[] settings) =>
         Host(
@@ -137,7 +138,8 @@ public sealed partial class PaymentAttemptHttpTests(PostgreSqlWebApplicationFact
         AssertNoStore(read);
         var raw = await read.Content.ReadAsStringAsync();
         var json = JsonDocument.Parse(raw).RootElement;
-        Assert.Equal(PublicFields, json.EnumerateObject().Select(property => property.Name).Order().ToArray());
+        Assert.Equal(ReadFields, json.EnumerateObject().Select(property => property.Name).Order().ToArray());
+        Assert.Equal(Factory.Clock.UtcNow, json.GetProperty("serverTimeUtc").GetDateTimeOffset());
         Assert.Equal((id, "Initiated", "VND", "1500000", "450000", JsonValueKind.Null), (json.GetProperty("attemptId").GetGuid(), json.GetProperty("status").GetString(),
             json.GetProperty("currencyCode").GetString(), json.GetProperty("totalAmount").GetString(), json.GetProperty("payableAmount").GetString(), json.GetProperty("checkoutUrl").ValueKind));
         Assert.Equal(FixedUtc.AddMinutes(15), json.GetProperty("expiresAtUtc").GetDateTimeOffset());
@@ -593,6 +595,8 @@ public sealed partial class PaymentAttemptHttpTests(PostgreSqlWebApplicationFact
         Assert.Equal(["string", "string", "string"], new[] { "option", "expectedTotalAmount", "expectedPayableAmount" }.Select(name => request.GetProperty(name).GetProperty("type").GetString()!).ToArray());
         var dto = schemas.GetProperty("PaymentAttemptDto").GetProperty("properties");
         Assert.Equal(PublicFields, dto.EnumerateObject().Select(property => property.Name).Order().ToArray());
+        Assert.EndsWith("/PaymentAttemptReadDto", get.GetProperty("responses").GetProperty("200").GetProperty("content").GetProperty("application/json").GetProperty("schema").GetProperty("$ref").GetString());
+        Assert.Equal(ReadFields, schemas.GetProperty("PaymentAttemptReadDto").GetProperty("properties").EnumerateObject().Select(property => property.Name).Order().ToArray());
         Assert.True(dto.GetProperty("checkoutUrl").GetProperty("nullable").GetBoolean()); // null whenever no session can be paid
         Assert.Equal(["string", "string"], new[] { "totalAmount", "payableAmount" }.Select(name => dto.GetProperty(name).GetProperty("type").GetString()!).ToArray());
         Assert.Equal("uuid", get.GetProperty("parameters").EnumerateArray().Single(p => p.GetProperty("in").GetString() == "path").GetProperty("schema").GetProperty("format").GetString());

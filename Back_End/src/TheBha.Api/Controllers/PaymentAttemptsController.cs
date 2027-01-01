@@ -144,11 +144,11 @@ public sealed class PaymentAttemptsController(
     [HttpGet("{attemptId}")]
     [AllowAnonymous]
     [EnableCors(PaymentAttemptRoutes.ReadCorsPolicy)]
-    [ProducesResponseType(typeof(PaymentAttemptDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(PaymentAttemptReadDto), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
-    public async Task<ActionResult<PaymentAttemptDto>> Get(string attemptId, CancellationToken cancellationToken)
+    public async Task<ActionResult<PaymentAttemptReadDto>> Get(string attemptId, CancellationToken cancellationToken)
     {
         if (InvalidSession())
         {
@@ -171,7 +171,7 @@ public sealed class PaymentAttemptsController(
             ? PaymentAttemptGuestReadCookie.ReadFor(HttpContext, attemptId)
             : null;
         var result = await (bound ?? read).GetAsync(id, token, cancellationToken);
-        return result.Status == PaymentAttemptReadStatus.Found ? Ok(ToDto(result.Attempt!, result.CheckoutUrl)) : NotFoundProblem();
+        return result.Status == PaymentAttemptReadStatus.Found ? Ok(ToReadDto(result)) : NotFoundProblem();
     }
 
     private bool InvalidSession() => Request.Cookies.ContainsKey(".TheBha.Customer") && !currentCustomer.IsAuthenticated;
@@ -203,4 +203,10 @@ public sealed class PaymentAttemptsController(
 
     private static PaymentAttemptDto ToDto(PaymentAttemptView view, string? checkoutUrl) =>
         new(view.AttemptId, view.Status.ToString(), view.CurrencyCode, Money(view.TotalAmount), Money(view.PayableAmount), view.ExpiresAtUtc, checkoutUrl);
+
+    private static PaymentAttemptReadDto ToReadDto(PaymentAttemptReadResult result)
+    {
+        var dto = ToDto(result.Attempt!, result.CheckoutUrl);
+        return new(dto.AttemptId, dto.Status, dto.CurrencyCode, dto.TotalAmount, dto.PayableAmount, dto.ExpiresAtUtc, dto.CheckoutUrl, result.ServerTimeUtc!.Value);
+    }
 }

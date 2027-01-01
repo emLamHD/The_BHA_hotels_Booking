@@ -13,6 +13,7 @@ import { DirectAttemptSnapshot, buildDirectReservationRequest, ownerKeyOf, verif
 import { generateDirectIdempotencyKey, generateGuestAccessToken } from "./directBookingCredentials";
 import { createDirectReservation } from "./directReservationService";
 import type { DirectAttemptMarker } from "./directAttemptMarker";
+import { OnlinePaymentAttempt, OnlinePaymentMarker, buildOnlinePaymentAttempt, classifyOnlineFailure, startOnlinePayment } from "./onlinePayment";
 import type { CustomerSessionState } from "@/lib/customerSession";
 import { ApiConfigError, ApiHttpError, ApiNetworkError, ApiValidationError } from "./errors";
 import { apiErrorKey, directApiErrorKey } from "./errorMessages";
@@ -26,8 +27,8 @@ function describeError(error: unknown): string {
 const describeDirectError = directApiErrorKey;
 
 export interface BookingHoldFlowController {
-  /** `channel: "direct"` starts a "pay at the property" booking instead of a Hold; the Hold path is the default. */
-  selectOffer: (offer: SelectedOfferSnapshot, label: string, options?: { channel?: "direct" }) => void;
+  /** `channel: "direct"` is "pay at the property", `"online"` is "pay in full online"; the Hold path is the default. */
+  selectOffer: (offer: SelectedOfferSnapshot, label: string, options?: { channel?: "direct" | "online" }) => void;
   updateContact: (contact: ContactInput) => void;
   submit: () => void;
   /**
@@ -38,6 +39,13 @@ export interface BookingHoldFlowController {
   submitDirect: () => void;
   /** Resends EXACTLY the retained attempt (owner, token, key, body) from `uncertain`, only while the session still is that owner. */
   retryDirectExact: () => void;
+  /**
+   * BHA-CHECKOUT-001-R16-01B: creates the guest's Full payment attempt and reads it back. Refused with no request for a
+   * signed-in or unverified session, while this tab has a pending marker, or when the marker cannot be written.
+   */
+  submitOnline: () => void;
+  /** Resends EXACTLY the retained key, token and body from `uncertain`. */
+  retryOnlineExact: () => void;
   /**
    * The guest has seen the new price after `hold.price-changed` and accepts it: the offer's confirmed price becomes the new one. It
    * sends nothing; the guest then asks for the hold again (a new attempt with a new Idempotency-Key and the new expected price).
@@ -122,6 +130,8 @@ export interface CreateBookingHoldFlowControllerOptions {
   requestSessionRefresh?: () => void;
   /** The tab's "an attempt may be unresolved" flag. Written before the first send, cleared only on a resolution. */
   marker?: DirectAttemptMarker;
+  /** The tab's "an online payment may be pending" marker; without one nothing is ever sent online. */
+  onlineMarker?: OnlinePaymentMarker;
 }
 
 /**
@@ -136,7 +146,7 @@ export interface CreateBookingHoldFlowControllerOptions {
 export function createBookingHoldFlowController(
   options: CreateBookingHoldFlowControllerOptions
 ): BookingHoldFlowControllerInternal {
-  const { getState, dispatch: dispatchToReact, onAttemptStart, isIdentityChangeLocked, getSession, requestSessionRefresh, marker } = options;
+  const { getState, dispatch: dispatchToReact, onAttemptStart, isIdentityChangeLocked, getSession, requestSessionRefresh, marker, onlineMarker } = options;
   const identityLocked = () => isIdentityChangeLocked?.() === true;
 
   // CUST-WEB-001-CP01b: the controller's own synchronous view of the flow. `getState()` is a React
@@ -362,6 +372,64 @@ export function createBookingHoldFlowController(
       });
   }
 
+  // The marker's tag for the one online operation in hand: every retry of it keeps the record its first send wrote.
+  let onlineTag = 0;
+
+  function runOnlineAttempt(attempt: OnlinePaymentAttempt, kind: "submit" | "retry"): void {
+    const thisOperationId = ++operationId;
+    dispatch(
+      kind === "submit"
+        ? { type: "online-submit-requested", attempt, operationId: thisOperationId }
+        : { type: "online-retry-requested", operationId: thisOperationId }
+    );
+
+    const controller = new AbortController();
+    onAttemptStart?.(controller);
+
+    startOnlinePayment(attempt, { signal: controller.signal })
+      .then(({ remainingMs, ...ready }) => {
+        if (operationId !== thisOperationId) {
+          return;
+        }
+        if (remainingMs <= 0) {
+          onlineMarker?.release(onlineTag);
+          dispatch({ type: "online-ended", operationId: thisOperationId, message: "customer.online.error.expired", priceChanged: false });
+        } else if (onlineMarker?.verify(onlineTag, remainingMs)) {
+          dispatch({ type: "online-succeeded", operationId: thisOperationId, ready });
+        } else {
+          // Not shown as payable without the tab's guard recorded for it.
+          dispatch({ type: "online-uncertain", operationId: thisOperationId, message: null });
+        }
+      })
+      .catch((error) => {
+        if (operationId !== thisOperationId || isRequestCancelledError(error)) {
+          return;
+        }
+        if (error instanceof ApiHttpError && error.problem.code === "auth.session-invalid") {
+          requestSessionRefresh?.();
+        }
+        const failure = classifyOnlineFailure(error, live.online.unresolved);
+        if (failure.kind === "keep") {
+          dispatch({ type: "online-uncertain", operationId: thisOperationId, message: failure.message });
+          return;
+        }
+        dispatch({
+          type: "online-ended",
+          operationId: thisOperationId,
+          message: failure.message,
+          priceChanged: failure.kind === "not-created" && failure.priceChanged,
+        });
+        if (failure.kind === "not-created") {
+          onlineMarker?.clear();
+        }
+      })
+      .finally(() => {
+        if (operationId === thisOperationId) {
+          inFlight = false;
+        }
+      });
+  }
+
   return {
     selectOffer(offer, label, options) {
       if (identityLocked()) {
@@ -375,7 +443,7 @@ export function createBookingHoldFlowController(
       dispatch(
         options?.channel === "direct"
           ? { type: "offer-selected", offer, label, direct: { ownerKey: verifiedOwnerKey(getSession?.()) } }
-          : { type: "offer-selected", offer, label }
+          : { type: "offer-selected", offer, label, online: options?.channel === "online" ? true : undefined }
       );
     },
 
@@ -452,6 +520,65 @@ export function createBookingHoldFlowController(
       runDirectAttempt(attempt, "retry");
     },
 
+    submitOnline() {
+      if (inFlight || identityLocked() || !offerSelectionActive) {
+        return;
+      }
+      const current = getState();
+      const { online, offer } = current;
+      if ((current.phase !== "selected" && current.phase !== "known-error") || !offer || !online.active || online.ready || online.priceChanged) {
+        return;
+      }
+      const errors = validateContact(current.contact);
+      if (errors) {
+        dispatch({ type: "validation-failed", errors });
+        return;
+      }
+      if (getSession?.()?.status !== "anonymous") {
+        dispatch({ type: "online-blocked", message: "customer.online.guestOnly" });
+        requestSessionRefresh?.();
+        return;
+      }
+      if (onlineMarker?.isActive()) {
+        dispatch({ type: "online-blocked", message: "customer.online.pending" });
+        return;
+      }
+      let attempt: OnlinePaymentAttempt;
+      try {
+        attempt = buildOnlinePaymentAttempt(offer, current.contact);
+      } catch {
+        dispatch({ type: "online-blocked", message: "customer.direct.credentialUnavailable" });
+        return;
+      }
+      // Written and read back before the first byte leaves: a reload from here on must know a payment may be pending.
+      const tag = onlineMarker?.set() ?? null;
+      if (tag === null) {
+        dispatch({ type: "online-blocked", message: "customer.online.storageUnavailable" });
+        return;
+      }
+      onlineTag = tag;
+      inFlight = true;
+      runOnlineAttempt(attempt, "submit");
+    },
+
+    retryOnlineExact() {
+      if (inFlight || identityLocked()) {
+        return;
+      }
+      const current = getState();
+      const attempt = current.online.attempt;
+      if (current.phase !== "uncertain" || !attempt) {
+        return;
+      }
+      if (getSession?.()?.status !== "anonymous") {
+        dispatch({ type: "online-blocked", message: "customer.online.guestOnly" });
+        requestSessionRefresh?.();
+        return;
+      }
+      inFlight = true;
+      runOnlineAttempt(attempt, "retry");
+    },
+
     updateContact(contact) {
       if (identityLocked()) {
         return;
@@ -474,7 +601,7 @@ export function createBookingHoldFlowController(
         return;
       }
       const current = getState();
-      if ((current.phase !== "selected" && current.phase !== "known-error") || !current.offer || current.direct.active) {
+      if ((current.phase !== "selected" && current.phase !== "known-error") || !current.offer || current.direct.active || current.online.active) {
         return;
       }
       // A price the guest has not yet confirmed again: no hold can be asked for until they accept it.

@@ -147,8 +147,8 @@ public enum PaymentAttemptReadStatus
     NotFound
 }
 
-/// <summary>The attempt for its owner and, only while a session can still be paid, the checkout link (rebuilt, never stored; null otherwise).</summary>
-public sealed record PaymentAttemptReadResult(PaymentAttemptReadStatus Status, PaymentAttemptView? Attempt, string? CheckoutUrl = null)
+/// <summary>The attempt for its owner and, only while a session can still be paid, the checkout link (rebuilt, never stored; null otherwise). <c>ServerTimeUtc</c> is the instant <see cref="PaymentAttemptSessionRead"/> judged the expiry at.</summary>
+public sealed record PaymentAttemptReadResult(PaymentAttemptReadStatus Status, PaymentAttemptView? Attempt, string? CheckoutUrl = null, DateTimeOffset? ServerTimeUtc = null)
 {
     public static PaymentAttemptReadResult NotFound { get; } = new(PaymentAttemptReadStatus.NotFound, null);
 }

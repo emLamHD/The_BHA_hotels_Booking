@@ -11,6 +11,7 @@ import { ConfirmBookingHoldResult, CreateBookingHoldResult } from "./bookingHold
 import type { PriceQuote } from "./availabilityTypes";
 import { DirectAttemptSnapshot, ownerKeyOf } from "./directBookingAttempt";
 import type { DirectReservationResult } from "./directReservationService";
+import type { OnlinePaymentAttempt, OnlinePaymentReady } from "./onlinePayment";
 
 /**
  * The authoritative Booking Hold mutation phases. Equivalent to
@@ -64,6 +65,31 @@ export const initialDirectFlowState: DirectFlowState = {
   receiptOwnerKey: null,
 };
 
+/**
+ * BHA-CHECKOUT-001-R16-01B: the "pay in full online" side. It reuses selected / submitting / known-error / uncertain;
+ * a created and read-back attempt is `selected` with `ready` set, so search and offer switching are free again.
+ */
+export interface OnlineFlowState {
+  active: boolean;
+  /** The frozen key, token and body in flight or unresolved; tab memory only, dropped on every resolution. */
+  attempt: OnlinePaymentAttempt | null;
+  /** A send of `attempt` had no usable answer: only an exact resend is possible until one answers. */
+  unresolved: boolean;
+  retryErrorMessage: string | null;
+  /** The confirmed price was refused: nothing more is sent from this selection. */
+  priceChanged: boolean;
+  ready: OnlinePaymentReady | null;
+}
+
+export const initialOnlineFlowState: OnlineFlowState = {
+  active: false,
+  attempt: null,
+  unresolved: false,
+  retryErrorMessage: null,
+  priceChanged: false,
+  ready: null,
+};
+
 export interface BookingHoldFlowState {
   phase: BookingHoldFlowPhase;
   offer: SelectedOfferSnapshot | null;
@@ -85,6 +111,7 @@ export interface BookingHoldFlowState {
   confirmationAttempt: BookingHoldConfirmationAttemptSnapshot | null;
   reservationResult: ConfirmBookingHoldResult | null;
   direct: DirectFlowState;
+  online: OnlineFlowState;
 }
 
 export const initialContact: ContactInput = { fullName: "", email: "", phone: "" };
@@ -103,11 +130,20 @@ export const initialBookingHoldFlowState: BookingHoldFlowState = {
   confirmationAttempt: null,
   reservationResult: null,
   direct: initialDirectFlowState,
+  online: initialOnlineFlowState,
 };
 
 export type BookingHoldFlowAction =
   /** `direct` present: the guest chose "pay at the property"; `ownerKey` is the verified owner at that moment. */
-  | { type: "offer-selected"; offer: SelectedOfferSnapshot; label: string; direct?: { ownerKey: string | null } }
+  | { type: "offer-selected"; offer: SelectedOfferSnapshot; label: string; direct?: { ownerKey: string | null }; online?: true }
+  | { type: "online-submit-requested"; attempt: OnlinePaymentAttempt; operationId: number }
+  | { type: "online-retry-requested"; operationId: number }
+  | { type: "online-succeeded"; operationId: number; ready: OnlinePaymentReady }
+  /** The attempt is over without a read-back one: refused before anything was created, or expired. */
+  | { type: "online-ended"; operationId: number; message: string; priceChanged: boolean }
+  | { type: "online-uncertain"; operationId: number; message: string | null }
+  /** Nothing was sent. */
+  | { type: "online-blocked"; message: string }
   | { type: "direct-submit-requested"; attempt: DirectAttemptSnapshot; operationId: number }
   | { type: "direct-retry-requested"; operationId: number }
   | { type: "direct-succeeded"; operationId: number; result: DirectReservationResult }
@@ -178,6 +214,7 @@ export function bookingHoldFlowReducer(
         errorMessage: null,
         priceChange: null,
         direct: action.direct ? { ...initialDirectFlowState, active: true, ownerKey: action.direct.ownerKey } : initialDirectFlowState,
+        online: action.online ? { ...initialOnlineFlowState, active: true } : initialOnlineFlowState,
       };
     }
 
@@ -196,7 +233,7 @@ export function bookingHoldFlowReducer(
     }
 
     case "submit-requested": {
-      if (!EDITABLE_PHASES.has(state.phase) || state.direct.active) {
+      if (!EDITABLE_PHASES.has(state.phase) || state.direct.active || state.online.active) {
         return state;
       }
       return {
@@ -242,6 +279,7 @@ export function bookingHoldFlowReducer(
         confirmationAttempt: null,
         reservationResult: null,
         direct: initialDirectFlowState,
+        online: initialOnlineFlowState,
       };
     }
 
@@ -291,6 +329,7 @@ export function bookingHoldFlowReducer(
         errorMessage: null,
         priceChange: null,
         direct: initialDirectFlowState,
+        online: initialOnlineFlowState,
       };
     }
 
@@ -348,6 +387,7 @@ export function bookingHoldFlowReducer(
         confirmationAttempt: null,
         reservationResult: action.result,
         direct: initialDirectFlowState,
+        online: initialOnlineFlowState,
       };
     }
 
@@ -449,6 +489,69 @@ export function bookingHoldFlowReducer(
         return state;
       }
       return { ...state, direct: { ...state.direct, retryErrorMessage: action.message } };
+    }
+
+    case "online-submit-requested": {
+      if (!EDITABLE_PHASES.has(state.phase) || !state.online.active || state.online.ready || state.online.priceChanged) {
+        return state;
+      }
+      return {
+        ...state,
+        phase: "submitting",
+        operationId: action.operationId,
+        fieldErrors: null,
+        errorMessage: null,
+        online: { ...state.online, attempt: action.attempt, retryErrorMessage: null },
+      };
+    }
+
+    case "online-retry-requested": {
+      if (state.phase !== "uncertain" || !state.online.attempt) {
+        return state;
+      }
+      return { ...state, phase: "submitting", operationId: action.operationId, online: { ...state.online, retryErrorMessage: null } };
+    }
+
+    case "online-succeeded": {
+      if (state.phase !== "submitting" || action.operationId !== state.operationId || !state.online.attempt) {
+        return state;
+      }
+      // The key, token, body and contact are scrubbed; the guest stays on checkout with the id of the read-back attempt.
+      return {
+        ...state,
+        phase: "selected",
+        contact: initialContact,
+        online: { ...initialOnlineFlowState, active: true, ready: action.ready },
+      };
+    }
+
+    case "online-ended": {
+      if (state.phase !== "submitting" || action.operationId !== state.operationId || !state.online.attempt) {
+        return state;
+      }
+      return {
+        ...state,
+        phase: "known-error",
+        errorMessage: action.message,
+        online: { ...initialOnlineFlowState, active: true, priceChanged: action.priceChanged },
+      };
+    }
+
+    case "online-uncertain": {
+      if (state.phase !== "submitting" || action.operationId !== state.operationId || !state.online.attempt) {
+        return state;
+      }
+      return { ...state, phase: "uncertain", errorMessage: null, online: { ...state.online, unresolved: true, retryErrorMessage: action.message } };
+    }
+
+    case "online-blocked": {
+      if (!state.online.active) {
+        return state;
+      }
+      if (state.phase === "uncertain") {
+        return { ...state, online: { ...state.online, retryErrorMessage: action.message } };
+      }
+      return EDITABLE_PHASES.has(state.phase) ? { ...state, phase: "known-error", errorMessage: action.message } : state;
     }
 
     case "identity-change-scrub": {
